@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.21",
+  "date": "2026-12-01",
+  "title": "Signing in to X works with X's new login page",
+  "highlights": [
+    "X moved sign-in to a single page, and the node now finds its form straight away instead of waiting for the old pop-up",
+    "When X's login page fails to load, the node reloads it and carries on",
+    "Your password only goes into X's real password box"
+  ]
+}
