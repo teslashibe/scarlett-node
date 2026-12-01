@@ -1522,10 +1522,10 @@ function Check-XLoginRuntime([string]$Phase) {
         $headed = "const{pathToFileURL}=await import('node:url');const{chromium}=await import(pathToFileURL(process.argv[1]).href);const b=await chromium.launch({executablePath:process.env.CAP_BROWSER_EXECUTABLE_PATH,headless:false});try{const p=await b.newPage();await p.goto('about:blank')}finally{await b.close()}"
         $null = Invoke-XLoginAcceptanceProcess $node @('--input-type=module', '-e', $headed, $playwright) 45000 'headed-chrome'
         $browserOutput = Invoke-XLoginAcceptanceProcess $node @('--test', '--test-reporter=tap', $browserTest) 180000 'browser-fixtures'
-        if ($browserOutput -notmatch '(?m)^# tests 7\r?$' -or
-            $browserOutput -notmatch '(?m)^# pass 7\r?$' -or
+        if ($browserOutput -notmatch '(?m)^# tests 9\r?$' -or
+            $browserOutput -notmatch '(?m)^# pass 9\r?$' -or
             $browserOutput -notmatch '(?m)^# skipped 0\r?$') {
-            throw 'Installed browser fixtures did not execute all seven cases'
+            throw 'Installed browser fixtures did not execute all nine cases'
         }
         New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
         @{ phase = $Phase; installedRuntimeBytes = 'passed'; privateStateAndBearer = 'passed'

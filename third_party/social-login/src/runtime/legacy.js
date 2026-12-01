@@ -796,6 +796,10 @@ async function loginMeta(platform, { username, password, verificationCode }, pro
 // explicitly so the caller can tell the user to retry later instead of
 // surfacing a generic credential failure.
 const X_RATE_LIMIT_RE = /temporarily limited your login|try again later/i;
+// X's single-page login (/i/jf/onboarding/web, late 2026) builds each step from
+// api.x.com/1.1/flow/timeline.json and jf.x.com/onboarding/web. When a slow
+// connection aborts one of those calls the page shows only this line.
+const X_FLOW_ERROR_RE = /something went wrong\.?\s*(?:please\s+)?try again/i;
 // X's new-device confirmation-code screen. Detected by on-screen copy so the
 // challenge is recognized even when the input selector varies by flow variant.
 const X_CODE_CHALLENGE_RE = /security code|sent you a code|enter the code|confirmation code|check your email|we sent|verification code/i;
@@ -927,12 +931,64 @@ async function humanWarm(page) {
 // base page outside #layers — scoping only to the modal there silently finds
 // nothing, so the step is skipped and the login stalls. Returns null if neither
 // scope yields a visible field within the timeouts.
+// X's single-page login has no #layers modal, so both scopes are polled
+// together instead of waiting out the modal first. It also keeps an inert,
+// transparent password input on the username step that Playwright counts as
+// visible; xUsable rejects fields a person could not type into.
+async function xUsable(field) {
+  if (typeof field?.evaluate !== "function") return true;
+  return field.evaluate(el => {
+    if (el.closest("[inert], [aria-hidden='true']")) return false;
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility !== "visible" || Number(style.opacity) === 0) return false;
+    }
+    return true;
+  }).catch(() => false);
+}
+
 async function xField(page, modal, selector, timeoutMs) {
-  let f = modal.locator(selector).first();
-  try { await f.waitFor({ state: "visible", timeout: timeoutMs }); return f; } catch {}
-  f = page.locator(selector).first();
-  try { await f.waitFor({ state: "visible", timeout: 4000 }); return f; } catch {}
+  const deadline = Date.now() + (currentLoginBudget()?.timeout(timeoutMs) ?? timeoutMs);
+  do {
+    currentLoginBudget()?.check();
+    for (const root of [modal, page]) {
+      const fields = root.locator(`:is(${selector}):visible:enabled`);
+      const count = await fields.count().catch(() => 0);
+      for (let i = 0; i < count; i++) {
+        const field = fields.nth(i);
+        if (await xUsable(field)) return field;
+      }
+    }
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(Math.max(1, Math.min(100, deadline - Date.now())));
+  } while (Date.now() < deadline);
   return null;
+}
+
+// xLoginForm waits for the username field. Nothing has been typed yet, so when
+// X answers "Something went wrong" the step is reloaded, at most three times.
+async function xLoginForm(page, modal, selector, timeoutMs) {
+  const deadline = Date.now() + (currentLoginBudget()?.timeout(timeoutMs) ?? timeoutMs);
+  let reloads = 0;
+  let flowFailed = false;
+  for (;;) {
+    currentLoginBudget()?.check();
+    const field = await xField(page, modal, selector, 0);
+    if (field) return field;
+    if (X_FLOW_ERROR_RE.test(await page.locator("body").innerText().catch(() => ""))) {
+      flowFailed = true;
+      if (reloads >= 3 || Date.now() >= deadline) break;
+      reloads++;
+      await page.reload({ waitUntil: "domcontentloaded", timeout: Math.max(1, deadline - Date.now()) }).catch(error => {
+        currentLoginBudget()?.check();
+        if (error?.name !== "TimeoutError") throw error;
+      });
+      continue;
+    }
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(Math.max(1, Math.min(250, deadline - Date.now())));
+  }
+  throw new Error(flowFailed ? "X sign-in page kept failing to load" : "username field not found");
 }
 
 // xClick clicks the first enabled button in `scope` matching any pattern,
@@ -945,7 +1001,7 @@ async function xClick(page, scope, patterns, beforeSubmit = () => {}) {
     for (const re of patterns) {
       const btn = root.getByRole("button", { name: re }).first();
       if (await btn.count().catch(() => 0)) {
-        if (await btn.isDisabled().catch(() => false)) continue;
+        if (await btn.isDisabled().catch(() => false) || !await xUsable(btn)) continue;
         beforeSubmit();
         try { await btn.click({ timeout: 8000 }); return true; } catch { currentLoginBudget()?.check(); }
       }
@@ -1065,19 +1121,9 @@ async function loginX({ username, password, verificationCode, challengeHold }, p
     // Step 1 — username/email. The current flow redirects to
     // /i/jf/onboarding/web and labels the field name="username_or_email"; older
     // variants use name="text". Accept both.
-    const userSel = 'input[name="username_or_email"], input[name="text"], input[autocomplete~="username"], input[type="text"]';
-    let userField = modal.locator(userSel).first();
-    try {
-      await userField.waitFor({ state: "visible", timeout: 45000 });
-    } catch {
-      // Fallback: no modal layer (old single-page flow) — use page scope.
-      userField = page.locator(userSel).first();
-      try {
-        await userField.waitFor({ state: "visible", timeout: 15000 });
-      } catch {
-        throw new Error("username field not found");
-      }
-    }
+    // The single-page login (no #layers) is polled on the base page at once.
+    const userSel = 'input[name="username_or_email"], input[name="username"], input[name="text"], input[autocomplete~="username"], input[type="text"]';
+    const userField = await xLoginForm(page, modal, userSel, 90000);
     // Small human beat before the first keystroke so the username step isn't
     // entered the instant the field renders.
     await page.mouse.move(200 + Math.random() * 300, 200 + Math.random() * 200, { steps: 5 }).catch(() => {});
@@ -1086,6 +1132,7 @@ async function loginX({ username, password, verificationCode, challengeHold }, p
     await xClick(page, modal, [/^next$/i, /^continue$/i, /^log in$/i]);
     await page.waitForTimeout(2500);
 
+    if (X_FLOW_ERROR_RE.test(await bodyText())) throw new Error("X sign-in page failed to load the password step");
     let limited = X_RATE_LIMIT_RE.test(await bodyText());
 
     // Optional interstitial: X asks to re-enter the username/email/phone to
@@ -1128,7 +1175,7 @@ async function xVisibleCodeField(page) {
   const fields = page.locator(X_CODE_SELECTOR);
   for (let i = 0; i < await fields.count(); i++) {
     const field = fields.nth(i);
-    if (await field.isVisible()) return field;
+    if (await field.isVisible() && await xUsable(field)) return field;
   }
   return null;
 }

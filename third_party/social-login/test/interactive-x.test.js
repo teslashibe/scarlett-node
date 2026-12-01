@@ -15,13 +15,13 @@ const launch = chromium.launchPersistentContext.bind(chromium);
 const req = (key = "fixture") => ({ platform: "x", profile_key: key, username: "synthetic-user", password: "synthetic-password", operation_owner: "owner".repeat(10), connection_id: "connection", generation: "1", revision: "1", recovery_claim: "claim", budget: { max_browser_attempts: 1, max_credential_attempts: 1, max_solver_attempts: 0, deadline_at: new Date(Date.now()+40000).toISOString() } });
 const continuation = (input, challenge, code) => ({ ...input, username: "", password: "", challenge_id: challenge.id, verification_code: code, budget: { max_browser_attempts: 0, max_credential_attempts: 0, max_solver_attempts: 0 } });
 
-async function fixture(t, {validDelayMs=0}={}) {
- const observed = { navigations: 0, passwords: 0, codes: [], launches: 0, closes: 0, requests: [], context: null, page: null, runtimeFailure: null, nativeWait: null };
+async function fixture(t, {validDelayMs=0, singlePage=false, flowErrorLoads=0}={}) {
+ const observed = { navigations: 0, loginLoads: 0, passwords: 0, passwordValues: [], codes: [], launches: 0, closes: 0, requests: [], context: null, page: null, runtimeFailure: null, nativeWait: null };
  t.mock.method(chromium, "launchPersistentContext", async (dir, options) => {
   observed.launches++;
   const context = await launch(dir, options); observed.context = context;
   context.once("close", () => observed.closes++);
-  await context.exposeFunction("recordPassword", () => observed.passwords++);
+  await context.exposeFunction("recordPassword", value => { observed.passwords++; observed.passwordValues.push(value); });
   await context.exposeFunction("recordCode", async code => {
    observed.codes.push(code);
    if (code === "123456" && validDelayMs) await new Promise(resolve=>setTimeout(resolve,validDelayMs));
@@ -38,7 +38,18 @@ async function fixture(t, {validDelayMs=0}={}) {
    async function submitPassword(){window.fixtureState="submitting-password";await window.recordPassword();document.querySelector('#layers').innerHTML='<p>Enter your verification code</p><input name=code autocomplete=one-time-code><button onclick=submitCode()>Verify</button>';window.fixtureState="challenge";}
    async function submitCode(){window.fixtureState="submitting-code";const code=document.querySelector('input[name=code]').value;await window.recordCode(code);if(code==='123456')location.href='/home';else {document.querySelector('p').textContent='Incorrect verification code';window.fixtureState="invalid-code";}}
    </script></body></html>`;
-   const body = new URL(request.url()).pathname === "/" ? '<html><body><a href="/i/flow/login">Sign in</a></body></html>' : login;
+   // X's late-2026 single-page login: no #layers, a Continue button, the
+   // password step on the base page, and an inert transparent password decoy
+   // on the username step.
+   const single = `<html><body><main id="step"><input name="username_or_email"><button onclick="setTimeout(showPassword,500)">Continue</button></main><div id="decoy" style="height:0"><input name=password type=password inert style="opacity:0"></div><script>
+   function showPassword(){document.querySelector('#decoy').remove();document.querySelector('#step').innerHTML='<input name=username value=synthetic-user readonly><input name=password type=password><button onclick=submitPassword()>Continue</button>';}
+   async function submitPassword(){window.fixtureState="submitting-password";await window.recordPassword(document.querySelector('#step input[name=password]').value);document.querySelector('#step').innerHTML='<p>Enter your verification code</p><input name=code autocomplete=one-time-code><button onclick=submitCode()>Verify</button>';window.fixtureState="challenge";}
+   async function submitCode(){window.fixtureState="submitting-code";const code=document.querySelector('input[name=code]').value;await window.recordCode(code);if(code==='123456')location.href='/home';else {document.querySelector('p').textContent='Incorrect verification code';window.fixtureState="invalid-code";}}
+   </script></body></html>`;
+   const home = new URL(request.url()).pathname === "/";
+   if (!home && request.isNavigationRequest()) observed.loginLoads++;
+   const failedFlow = '<html><body><span>Something went wrong. Please try again.</span></body></html>';
+   const body = home ? (singlePage ? single : '<html><body><a href="/i/flow/login">Sign in</a></body></html>') : observed.loginLoads <= flowErrorLoads ? failedFlow : singlePage ? single : login;
    await route.fulfill({ contentType: "text/html", body });
   });
   const page = context.pages()[0]; observed.page = page;
@@ -152,6 +163,23 @@ for (const reason of ["cancel", "expiry", "shutdown", "crash", "budget"]) {
  });
 }
 
+
+test("real Chromium signs in through X's single-page login without #layers and never types into the decoy", async t => {
+ const seen=await fixture(t,{singlePage:true});const service=serviceFor(t,seen);
+ const input=req("single-page");const started=Date.now();const first=await service.login(input);
+ assert.equal(first.result.failureType,"verification_required");assert.equal(seen.passwords,1);
+ assert.deepEqual(seen.passwordValues,["synthetic-password"]);assert.ok(Date.now()-started<30000,"waited out a modal X no longer renders");
+ const result=await service.login(continuation(input,first.result.challenge,"123456"));
+ assert.equal(result.result.ok,true);assert.equal(seen.passwords,1);
+});
+
+test("real Chromium reloads an X login page that failed to load and signs in with one password", async t => {
+ const seen=await fixture(t,{singlePage:true,flowErrorLoads:1});const service=serviceFor(t,seen);
+ const input=req("flow-error");const first=await service.login(input);
+ assert.equal(first.result.failureType,"verification_required");assert.equal(seen.loginLoads,2);assert.equal(seen.passwords,1);
+ const result=await service.login(continuation(input,first.result.challenge,"123456"));
+ assert.equal(result.result.ok,true);assert.equal(seen.passwords,1);
+});
 
 test("real Chromium warm authenticated profile returns a candidate without another password",async t=>{
  const seen=await fixture(t);const original=chromium.launchPersistentContext;
