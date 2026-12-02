@@ -570,10 +570,7 @@ func TestQuotaExpiryDoesNotRepairAuthoritativeAuthentication(t *testing.T) {
 				t.Fatal("authentication-blocked account accepted work")
 			}
 			// An actual credential change after expiry can repair authentication.
-			path := filepath.Join(l.config.CodexHome, "auth.json")
-			if err := writePrivateFixture(path, syntheticCodexAuth(time.Now().Add(366*24*time.Hour)), 0600); err != nil {
-				t.Fatal(err)
-			}
+			replaceCredentialFixture(t, filepath.Join(l.config.CodexHome, "auth.json"), syntheticCodexAuth(time.Now().Add(366*24*time.Hour)))
 			refreshAccount(l.account, reset.Add(2*time.Second), false)
 			if l.account.entry.state != "configured" {
 				t.Fatal("credential change did not restore configuration")
