@@ -475,10 +475,7 @@ func TestCodexRenewalGlobalJournalFailureBlocksAndProviderDenialRepairsOnlyOnSta
 	if l.account.entry.localAuthInvalid {
 		t.Fatal("provider denial reclassified")
 	}
-	path := filepath.Join(l.config.CodexHome, "auth.json")
-	if err := writePrivateFixture(path, freshSyntheticCodexAuth(), 0600); err != nil {
-		t.Fatal(err)
-	}
+	replaceCredentialFixture(t, filepath.Join(l.config.CodexHome, "auth.json"), freshSyntheticCodexAuth())
 	p.health()
 	if l.account.entry.state == "auth_required" {
 		t.Fatal("genuine credential change did not repair")
@@ -1148,9 +1145,7 @@ func TestLegacyBlockedHealthDoesNotPersistLocalMarker(t *testing.T) {
 	if err != nil || bytes.Contains(raw, []byte("local_auth_invalid")) {
 		t.Fatal("inconsistent local marker persisted")
 	}
-	if err := writePrivateFixture(filepath.Join(p.config.CodexHome, "auth.json"), freshSyntheticCodexAuth(), 0600); err != nil {
-		t.Fatal(err)
-	}
+	replaceCredentialFixture(t, filepath.Join(p.config.CodexHome, "auth.json"), freshSyntheticCodexAuth())
 	restarted := newServicePool(p.config)
 	if s := healthKind(t, restarted, "codex"); restarted.healthError || s.State != "configured" {
 		t.Fatal("restart with a fresh credential stayed blocked", s.State)

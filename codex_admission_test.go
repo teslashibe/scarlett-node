@@ -43,6 +43,27 @@ func freshSyntheticCodexAuth() []byte {
 	return syntheticCodexAuth(time.Now().Add(365 * 24 * time.Hour))
 }
 
+// replaceCredentialFixture replaces a credential file as a later login does:
+// new contents with a modification time after the file it replaces. The pool
+// notices a replaced credential only by its stamp (modification time, size and
+// mode). Synthetic credentials share one size and mode, and a test can write
+// two of them within one coarse filesystem timestamp tick, so the explicit
+// time keeps the replacement observable however fast the test runs.
+func replaceCredentialFixture(t *testing.T, path string, raw []byte) {
+	t.Helper()
+	replaced, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFixture(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	later := replaced.ModTime().Add(time.Minute)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCodexExpiryFormatsFailClosed(t *testing.T) {
 	valid := int64(2000000000)
 	for _, tc := range []struct {
