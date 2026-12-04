@@ -109,6 +109,9 @@ type xIdentityDomain struct {
 	pacing   *x.RequestPacing
 	accounts map[*xAccount]bool
 	jobs     int
+	// refusal holds the rests X's refusals of this identity started; see
+	// xrefusal.go.
+	refusal xRefusal
 }
 
 // pacingFor binds only the pacing state of authenticated identities. Retired
