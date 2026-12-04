@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.23",
+  "date": "2026-12-04",
+  "title": "Suspended and locked X accounts stop taking jobs they can't serve",
+  "highlights": [
+    "When X stops answering an account's searches, as it does for suspended accounts, the account rests from searches and keeps serving other X reads",
+    "When X locks an account, the node rests it for an hour instead of retrying, and the log says to unlock it on x.com",
+    "The node log names the account and X's reason each time one of these rests starts"
+  ]
+}

@@ -685,6 +685,7 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 		if e == nil && code == "" && binding.proven() != len(plan.Exchanges) {
 			code = "x_incomplete"
 		}
+		noteXRefusal(clients, account, warm, l.XRequest.Operation, binding.lastVerdict(), e == nil && code == "")
 		if e == nil {
 			return code
 		}
@@ -723,6 +724,23 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 			}
 		}
 		return w.failure(ctx, e)
+	}
+}
+
+// noteXRefusal applies what the job's last proven answer said about its
+// account (xrefusal.go) and logs the rest it starts. A search X answered with
+// data ends the identity's search backoff.
+func noteXRefusal(clients *XClients, account *xAccount, warm *xWarm, operation string, answer xVerdict, served bool) {
+	id := warm.identity.ID
+	if id == "" {
+		return
+	}
+	if served && operation == "search" {
+		clients.noteXSearchServed(id)
+		return
+	}
+	if until := clients.noteXVerdict(id, answer, time.Now()); !until.IsZero() {
+		account.logf("%s", xRefusalLine(account.id, warm.identity.Username, answer, until))
 	}
 }
 

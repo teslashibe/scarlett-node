@@ -847,6 +847,8 @@ type xBinding struct {
 	// pinned operation: the client lacks the lease's override. No proof was
 	// spent, so the job rebuilds with the override and tries once more.
 	stale bool
+	// answer taps the last proven answer for what it says about the account.
+	answer *xAnswerTap
 }
 
 type xBindingKey struct{}
@@ -923,8 +925,17 @@ func (b *xBinding) roundTrip(r *http.Request) (*http.Response, error) {
 	response, e := b.proof.RoundTrip(r)
 	if e == nil {
 		b.next++
+		b.answer = tapXAnswer(s.Operation, response)
 	}
 	return response, e
+}
+
+// lastVerdict is what the last proven answer said about the account. Call it
+// once the job's reads have returned, so x-go has read that answer.
+func (b *xBinding) lastVerdict() xVerdict {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.answer.verdict()
 }
 
 // idle reports whether every read the job handed to the proof transport was
