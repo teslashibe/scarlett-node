@@ -22,6 +22,31 @@ type gqlResponse struct {
 type gqlError struct {
 	Message string `json:"message"`
 	Code    int    `json:"code"`
+	// Kind is X's error kind ("NonFatal", "Permissions", "Validation", …).
+	Kind string `json:"kind"`
+	// Path is the GraphQL path the error belongs to; a path longer than the
+	// root field points inside the data (for example an unavailable quoted
+	// post), not at the operation itself.
+	Path       []json.RawMessage `json:"path"`
+	Extensions struct {
+		Code int    `json:"code"`
+		Kind string `json:"kind"`
+	} `json:"extensions"`
+}
+
+// code returns X's numeric error code, from extensions when the top level
+// omits it.
+func (e gqlError) code() int {
+	if e.Code != 0 {
+		return e.Code
+	}
+	return e.Extensions.Code
+}
+
+// partial reports whether the error concerns part of the data (kind NonFatal,
+// or a path below the root field) rather than the operation as a whole.
+func (e gqlError) partial() bool {
+	return strings.EqualFold(e.Kind, "NonFatal") || strings.EqualFold(e.Extensions.Kind, "NonFatal") || len(e.Path) > 1
 }
 
 // ---------------------------------------------------------------------------
@@ -38,6 +63,9 @@ type timelineInstruction struct {
 	Type    string          `json:"type"`
 	Entries []timelineEntry `json:"entries"`
 	Entry   *timelineEntry  `json:"entry"`
+
+	// Direction is set on TimelineTerminateTimeline instructions.
+	Direction string `json:"direction"`
 }
 
 type timelineEntry struct {
@@ -63,6 +91,7 @@ type itemContent struct {
 	ItemType     string       `json:"itemType"`
 	TweetResults *tweetResult `json:"tweet_results"`
 	UserResults  *userResult  `json:"user_results"`
+	List         *listObj     `json:"list"`
 }
 
 type tweetResult struct {
@@ -141,6 +170,10 @@ type tweetLegacy struct {
 	RetweetedStatusResult *tweetResult      `json:"retweeted_status_result"`
 	IsQuoteStatus         bool              `json:"is_quote_status"`
 	QuotedStatusIDStr     string            `json:"quoted_status_id_str"`
+	// Viewer flags; read only by GetPostState, never by toTweet.
+	Favorited  *bool `json:"favorited"`
+	Retweeted  *bool `json:"retweeted"`
+	Bookmarked *bool `json:"bookmarked"`
 }
 
 type tweetEntities struct {
@@ -203,7 +236,7 @@ type userLegacy struct {
 	Description          string        `json:"description"`
 	Location             string        `json:"location"`
 	URL                  string        `json:"url"`
-	FollowersCount       int           `json:"followers_count"`
+	FollowersCount       *int          `json:"followers_count"`
 	FriendsCount         int           `json:"friends_count"`
 	StatusesCount        int           `json:"statuses_count"`
 	ListedCount          int           `json:"listed_count"`
@@ -234,13 +267,16 @@ func toUser(o userObj) User {
 		Location:        o.Legacy.Location,
 		ProfileImageURL: o.Legacy.ProfileImageURLHTTPS,
 		BannerURL:       o.Legacy.ProfileBannerURL,
-		FollowersCount:  o.Legacy.FollowersCount,
 		FollowingCount:  o.Legacy.FriendsCount,
 		TweetCount:      o.Legacy.StatusesCount,
 		ListedCount:     o.Legacy.ListedCount,
 		Verified:        o.Legacy.Verified,
 		IsBlueVerified:  o.IsBlueVerified,
 		PinnedTweetIDs:  o.Legacy.PinnedTweetIDsStr,
+	}
+
+	if o.Legacy.FollowersCount != nil {
+		u.FollowersCount = *o.Legacy.FollowersCount
 	}
 
 	// X has moved core profile fields out of legacy into top-level objects.
@@ -328,6 +364,7 @@ func toTweet(o tweetObj) Tweet {
 	if o.Views.Count != "" {
 		if v, err := strconv.Atoi(o.Views.Count); err == nil {
 			t.ViewCount = v
+			t.ViewCountKnown = true
 		}
 	}
 
@@ -342,6 +379,10 @@ func toTweet(o tweetObj) Tweet {
 	t.AuthorID = author.ID
 	t.AuthorScreenName = author.ScreenName
 	t.AuthorName = author.Name
+	if n := o.Core.UserResults.Result.Legacy.FollowersCount; n != nil {
+		followers := *n
+		t.AuthorFollowersCount = &followers
+	}
 
 	for _, h := range o.Legacy.Entities.Hashtags {
 		t.Hashtags = append(t.Hashtags, h.Text)
@@ -395,6 +436,8 @@ func parseTweetPage(raw json.RawMessage, timelineKey string) (TweetPage, error) 
 				if tweet.ID != "" {
 					page.Tweets = append(page.Tweets, tweet)
 				}
+			} else if hasTweetResult(entry.Content.ItemContent) {
+				page.Coverage.Dropped++
 			}
 			if entry.Content.CursorType == "Bottom" && entry.Content.Value != "" {
 				page.NextCursor = entry.Content.Value
@@ -409,12 +452,15 @@ func parseTweetPage(raw json.RawMessage, timelineKey string) (TweetPage, error) 
 					}
 					if ok {
 						page.Tweets = append(page.Tweets, tw)
+					} else {
+						page.Coverage.Dropped++
 					}
 				}
 			}
 		}
 	}
 
+	page.Coverage.End = pageEnd(len(page.Tweets), page.Coverage.Dropped, page.NextCursor)
 	return page, nil
 }
 
@@ -435,15 +481,30 @@ func parseUserPage(raw json.RawMessage, timelineKey string) (UserPage, error) {
 			if user, ok := extractUserFromEntry(entry); ok {
 				if user.ID != "" {
 					page.Users = append(page.Users, user)
+				} else {
+					page.Coverage.Dropped++
 				}
 			}
 			if entry.Content.CursorType == "Bottom" && entry.Content.Value != "" {
 				page.NextCursor = entry.Content.Value
 				page.HasNext = true
 			}
+			// Module entries: users grouped in a module (for example a
+			// follower list split into modules); earlier releases dropped them.
+			for _, item := range entry.Content.Items {
+				if item.Item.ItemContent.UserResults == nil {
+					continue
+				}
+				if user := toUser(item.Item.ItemContent.UserResults.Result); user.ID != "" {
+					page.Users = append(page.Users, user)
+				} else {
+					page.Coverage.Dropped++
+				}
+			}
 		}
 	}
 
+	page.Coverage.End = pageEnd(len(page.Users), page.Coverage.Dropped, page.NextCursor)
 	return page, nil
 }
 

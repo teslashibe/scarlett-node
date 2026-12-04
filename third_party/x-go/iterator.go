@@ -9,11 +9,11 @@ import (
 // Checkpoint is a serialisable position in a paginated result set.
 // Save it to disk/DB between runs; pass it back to resume where you left off.
 type Checkpoint struct {
-	Cursor       string    `json:"cursor,omitempty"`
-	LastTweetID  string    `json:"lastTweetId,omitempty"`
-	TweetsSeen   int       `json:"tweetsSeen"`
-	CreatedAt    time.Time `json:"createdAt"`
-	Query        string    `json:"query,omitempty"`
+	Cursor      string    `json:"cursor,omitempty"`
+	LastTweetID string    `json:"lastTweetId,omitempty"`
+	TweetsSeen  int       `json:"tweetsSeen"`
+	CreatedAt   time.Time `json:"createdAt"`
+	Query       string    `json:"query,omitempty"`
 }
 
 // Marshal serialises a Checkpoint to JSON bytes for storage.
@@ -34,13 +34,13 @@ func UnmarshalCheckpoint(data []byte) (Checkpoint, error) {
 // Use the factory functions: NewSearchIterator, NewAdvancedSearchIterator,
 // NewUserTweetsIterator, NewTimelineIterator.
 type TweetIterator struct {
-	client    *Client
-	fetchFn   func(ctx context.Context, cursor string) (TweetPage, error)
-	cursor    string
-	lastID    string
-	seen      int
-	maxTweets int
-	stopAtID  string // stop when we encounter this tweet ID (resume boundary)
+	client     *Client
+	fetchFn    func(ctx context.Context, cursor string) (TweetPage, error)
+	cursor     string
+	lastID     string
+	seen       int
+	maxTweets  int
+	stopAtID   string // stop when we encounter this tweet ID (resume boundary)
 	done       bool
 	query      string // for checkpoint serialisation
 	searchType SearchType

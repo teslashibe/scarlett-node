@@ -49,10 +49,13 @@ Prefer an existing `Session.NewClient` first. A rate limit, challenge, transport
 failure or provider outage does not establish that saved credentials expired.
 Use `errors.Is` to distinguish those failures from `ErrUnauthorized`.
 
-`BrowserLogin` explicitly uses the standalone social-login bounded v1 protocol.
-Its wire contract follows v0.2.20 and requires `interactive_x: 1` in
-`/v1/capabilities`, which identifies support for retained-browser X challenges.
-An older runtime fails before password submission. `Login` with `SidecarURL`
+`BrowserLogin` uses `/v1/login/x-interactive` on social-login v0.2.22 or a
+compatible runtime. It requires `interactive_x: 1` in `/v1/capabilities` for
+retained-browser X challenges and aggregate attempt evidence. Missing capability
+support stops login before submission; a missing interactive route fails without
+falling back to `/v1/login/bounded` or `/login`. Deploy the compatible runtime
+before upgrading x-go, including installations using the Scarlett Node sidecar.
+`Login` with `SidecarURL`
 remains the separate legacy `/login` API and cannot resume interactive challenges.
 There is no automatic protocol or credential retry.
 
@@ -185,10 +188,47 @@ Search types: `SearchTop`, `SearchLatest`, `SearchPeople`, `SearchMedia`, `Searc
 
 ```go
 tweet, _ := c.GetTweet(ctx, tweetID)             // single tweet
-detail, _ := c.GetTweetDetail(ctx, tweetID)       // tweet + reply thread
+detail, _ := c.GetTweetDetail(ctx, tweetID)       // tweet, its parent chain, replies
 page, _ := c.UserTweets(ctx, userID, 20)          // user's tweets
 page, _ = c.UserTweetsPage(ctx, userID, 20, cursor)
 ```
+
+`Tweet.ViewCount` is 0 when X returns no view count; `Tweet.ViewCountKnown`
+tells a real zero from a missing count. `Tweet.AuthorFollowersCount` is the
+author's follower count embedded in the post (`nil` when X omits it).
+
+### Parsing raw GraphQL pages
+
+Bodies fetched elsewhere (for example the pages of a Scarlett `x_read` job)
+parse with the same code the client methods use, so both paths build
+identical values:
+
+```go
+page, err := x.ParseSearchTimeline(body)                 // SearchTimeline
+detail, err := x.ParseTweetDetail(body, focalTweetID)    // TweetDetail, first page
+user, err := x.ParseUserByScreenName(body)               // UserByScreenName
+tweet, err := x.ParseTweetResultByRestID(body)           // TweetResultByRestId
+```
+
+Each parser takes the whole body (`{"data":…,"errors":…}`). When `data` holds
+the operation's root field (`search_by_raw_query`,
+`threaded_conversation_with_injections_v2`, `user`, `tweetResult`) with a value
+other than `null`, `{}` or `[]`, it is parsed and `errors` is ignored, because
+a page can report posts that are unavailable while its data is usable.
+Otherwise the first error maps to the same sentinels as the client, so
+`{"data":{},"errors":[{"code":88}]}` is `ErrRateLimited`, not `ErrNotFound`.
+Tombstones, unavailable posts, empty results and a missing `rest_id` are
+`ErrNotFound`; `UserUnavailable` is `ErrSuspended`; malformed JSON is
+`ErrRequestFailed`.
+
+The client's read methods drop an error only when it is partial (kind
+`NonFatal`, or a path below the root field, such as a deleted quoted post) and
+the data is usable; any other error fails the call. For pages without
+root-level errors both paths build identical values.
+
+`TweetDetail.Ancestors` holds the posts X returns before the focal post (its
+parent chain, root first, when the focal post is a reply);
+`TweetDetail.Replies` holds the posts after it.
 
 ### Social graph
 
@@ -211,6 +251,53 @@ members, _ := c.GetListMembers(ctx, listID, 20)
 // Cursor pagination
 tweets, _ = c.GetListTimelinePage(ctx, listID, 20, tweets.NextCursor)
 ```
+
+`List.OwnerScreenName` is the owner's `legacy.screen_name`.
+`List.SubscriberCount`, `List.ViewerSubscribed` and `List.CreatedAt` are not
+mapped yet: their JSON paths wait for a Live capture, so they stay `0`, `nil`
+(unknown, never "no") and the zero time. `GetList` still sends `listId` to
+`ListBySlug`.
+
+### Account collections and page coverage
+
+```go
+bookmarks, err := c.GetBookmarksPage(ctx, 20, "")
+liked, err := c.GetLikedPostsPage(ctx, myID, 20, "")
+muted, err := c.GetMutedUsersPage(ctx, 20, "")
+blocked, err := c.GetBlockedUsersPage(ctx, 20, "")
+owned, err := c.GetOwnedListsPage(ctx, myID, 20, "")         // ListPage
+subscribed, err := c.GetSubscribedListsPage(ctx, 20, "")     // ListPage
+
+if errors.Is(err, x.ErrQueryIDUnavailable) { /* no query id for this operation */ }
+```
+
+No query id for these operations ships in the defaults: query ids enter
+`defaultQueryIDs` only from a Live capture. Until then each method returns a
+`*QueryIDUnavailableError` (matching `ErrQueryIDUnavailable`) without sending
+a request. Their operation names and response paths are provisional and are
+confirmed with the capture. Each sends at most one request and never
+retries: a throttle returns `*RateLimitError` with the cooldown recorded, and
+a non-JSON HTTP 404 (how X answers an unknown query id) returns an
+`*OperationError` matching `ErrQueryIDStale`, not `ErrNotFound`.
+
+`TweetPage`, `UserPage` and `ListPage` carry `Coverage`. `HasNext` keeps its
+meaning (X sent a Bottom cursor); `Coverage.End` says what that is worth:
+
+| `PageEnd` | Meaning |
+|---|---|
+| `stalled` | the Bottom cursor equals the cursor the request sent |
+| `end_verified` | no Bottom cursor and a terminal instruction on an operation a Live capture has proven (none yet, so no page reports it today) |
+| `empty` | no items and none dropped |
+| `more` | a Bottom cursor |
+| `end_unverified` | no Bottom cursor; a missing continuation is not proof of the end |
+
+`Coverage.Dropped` counts items X sent that could not be read (tombstones,
+unavailable users). `Coverage.PartialErrors` counts the GraphQL errors X
+reported beside usable data. `stalled` and `PartialErrors` need the request,
+so they are reported by the collection reads above and by
+`HomeTimelinePage`, `HomeLatestTimelinePage`, `GetFollowersPage`,
+`GetFollowingPage`, `GetListTimelinePage` and `GetListMembersPage`; other
+page methods and the `Parse*` functions report the rest.
 
 ### Trend analysis
 
@@ -245,6 +332,22 @@ tweet, _ = c.CreateTweet(ctx, "Check this out",
 )
 ```
 
+`CreatePost`, `QuotePost` and `ReplyToPost` take the same arguments and
+classify every failure as an `*x.OutcomeError` wrapping either `x.ErrDefinite`
+(the post was not published) or `x.ErrAmbiguous` (it may have been, e.g. the
+connection dropped after sending or X returned no post ID). A response that
+carries a created post ID is a success even when it also carries errors.
+Writes are never retried.
+
+```go
+tweet, err := c.ReplyToPost(ctx, tweetID, "Nice", x.WithMediaIDs(mediaID), x.WithPossiblySensitive())
+switch {
+case errors.Is(err, x.ErrAmbiguous):        // check before retrying
+case errors.Is(err, x.ErrAutomatedRequest): // definite; X flagged automation (226)
+case errors.Is(err, x.ErrDefinite):         // definite; safe to fix and retry
+}
+```
+
 ### Engagement
 
 ```go
@@ -266,6 +369,83 @@ _ = c.Unmute(ctx, userID)
 _ = c.Block(ctx, userID)
 _ = c.Unblock(ctx, userID)
 ```
+
+### Typed write outcomes and state reads
+
+`LikePost`, `UnlikePost`, `Repost`, `Unrepost`, `BookmarkPost`,
+`UnbookmarkPost`, `DeletePost`, `FollowUser`, `UnfollowUser`, `MuteUser`,
+`UnmuteUser`, `BlockUser` and `UnblockUser` take a numeric ID and return an
+`x.WriteResult{Operation, TargetID, State}` only when X confirmed the change.
+Each sends exactly one request, never retries and refuses redirects. Every
+failure is an `*x.OutcomeError` carrying `Operation`, `Status`, `Code`,
+`NotAttempted` (nothing was sent) and `Ambiguous` (the write may have been
+applied), and wraps `x.ErrDefinite` or `x.ErrAmbiguous`.
+
+- A form POST (follow, mute, block and their reverses) is applied only on a
+  200 JSON user whose `id_str` is the target; for `FollowUser`,
+  `follow_request_sent` gives `x.WriteRequested`.
+- A GraphQL write is applied only with no errors and a recorded ack root.
+  No ack root has been captured yet, so today a clean GraphQL response is
+  ambiguous and `{"data":{}}` is always ambiguous.
+- `x.WriteAlreadyInState` is not returned until a recorded code maps to it;
+  code 327 stays `x.ErrAlreadyRetweeted`.
+- A missing query id is `x.ErrQueryIDUnavailable` with no request. A 404
+  without an X error body is ambiguous (X may have run the write); on a
+  GraphQL path it also wraps `x.ErrQueryIDStale`, so the capability can be
+  marked degraded.
+- Only X codes 34 and 144 on a 404 give `x.ErrNotFound`; a 404 with any other
+  unmapped code is ambiguous with `x.ErrRequestFailed` and `Code` set.
+- Any 5xx is ambiguous. It still wraps the sentinel a known code maps to
+  (for example `x.ErrAutomatedRequest` for 226), so check `Ambiguous` first.
+
+The untyped `Like` … `Unblock` and `DeleteTweet` are unchanged.
+
+```go
+res, err := c.FollowUser(ctx, userID)
+var oe *x.OutcomeError
+switch {
+case err == nil:                        // res.State is applied or requested
+case errors.As(err, &oe) && oe.Ambiguous: // read back before doing anything else
+case errors.Is(err, x.ErrRateLimited):  // definite; X throttled the account
+}
+
+state, _ := c.GetPostState(ctx, postID)     // present, tombstone, unavailable or empty
+if state.Kind == x.PostPresent && state.Tweet.Viewer != nil {
+    _ = state.Tweet.Viewer.Liked             // only GetPostState sets Viewer
+}
+rel, _ := c.GetUserRelationship(ctx, userID) // Following, FollowedBy, Muting, ...
+```
+
+### List mutations
+
+```go
+res, err := c.CreateList(ctx, x.ListInput{Name: "Agents", Description: "", Private: true})
+// on success res.TargetID is the new list's ID
+_, err = c.UpdateList(ctx, listID, x.ListInput{Name: "Agents", Private: false}) // full replacement
+_, err = c.DeleteList(ctx, listID)
+_, err = c.AddListMember(ctx, listID, userID)
+_, err = c.RemoveListMember(ctx, listID, userID)
+_, err = c.SubscribeList(ctx, listID)
+_, err = c.UnsubscribeList(ctx, listID)
+
+if errors.Is(err, x.ErrQueryIDUnavailable) { /* no query id for this operation; nothing was sent */ }
+```
+
+Each returns an `x.WriteResult` (`TargetID` is the list ID; for `CreateList`
+it is the new list's ID) and follows the typed write rules above: exactly one
+request, no retries, redirects refused as ambiguous, `{"data":{}}`
+ambiguous, and every failure an `*x.OutcomeError`.
+
+No query id for any list mutation ships in the defaults: query ids enter
+`defaultQueryIDs` only from a Live capture. Until then each method returns an
+`*x.OutcomeError` that is `NotAttempted` and matches
+`x.ErrQueryIDUnavailable`, without sending a request. The operation names,
+variables and ack shapes follow X's web client but are provisional: a write is
+applied only with no errors and a captured ack, so until the capture a clean
+response is ambiguous. A `CreateList` ack without a list ID, or any other
+list ack naming a different list, is ambiguous. `ListInput` requires a
+non-blank name and valid UTF-8; the name and description length limits wait
+for the capture.
 
 ### Direct messages
 
@@ -410,15 +590,54 @@ if errors.Is(err, x.ErrNotFound)          { /* user/tweet doesn't exist */ }
 if errors.Is(err, x.ErrRateLimited)       { /* slow down */ }
 if errors.Is(err, x.ErrSuspended)         { /* account suspended */ }
 if errors.Is(err, x.ErrQueryIDStale)      { /* call RefreshQueryIDs */ }
+if errors.Is(err, x.ErrQueryIDUnavailable) { /* no query id for the operation; nothing was sent */ }
 if errors.Is(err, x.ErrTweetTooLong)      { /* >280 characters */ }
 if errors.Is(err, x.ErrAlreadyRetweeted)  { /* duplicate retweet */ }
 if errors.Is(err, x.ErrDMClosed)          { /* recipient has DMs closed */ }
 if errors.Is(err, x.ErrPartialResult)     { /* context cancelled mid-scrape */ }
+if errors.Is(err, x.ErrChallenge)         { /* verification needed or account locked (326) */ }
+if errors.Is(err, x.ErrDuplicatePost)     { /* duplicate of a recent post (187) */ }
+if errors.Is(err, x.ErrAutomatedRequest)  { /* flagged as automated (226) */ }
+if errors.Is(err, x.ErrReplyRestricted)   { /* replies restricted or target not visible (385, 433) */ }
+if errors.Is(err, x.ErrDailyPostLimit)    { /* daily post limit reached (185; also 344) */ }
+if errors.Is(err, x.ErrPostingLimited)    { /* posting temporarily limited (344) */ }
+if errors.Is(err, x.ErrMediaRejected)     { /* invalid, expired or unknown media ID, bad media mix (323, 324, 325, 386) */ }
 ```
+
+X's numeric error codes map to these sentinels the same way for GraphQL
+`errors` and for non-200 REST bodies (for example a 403 carrying code 226),
+and code mappings take precedence over message matching. Code 214 is
+`ErrInvalidParams`. Public references disagree on whether 344 is a short
+posting throttle or the daily limit, so a 344 matches both
+`ErrPostingLimited` and `ErrDailyPostLimit`; check `ErrPostingLimited` first
+to treat it differently from 185. These enforcement and content codes are
+never retried.
+
+Changes after v1.18.1 for existing callers:
+
+- Users grouped in module entries are returned. `GetFollowersPage`,
+  `GetFollowingPage`, `GetListMembersPage` and `SearchUsersPage` used to drop
+  them silently.
+- `TweetPage` and `UserPage` gain `Coverage` (JSON `coverage`); `Tweets`,
+  `Users`, `NextCursor` and `HasNext` are unchanged.
+- `List` gains `OwnerScreenName`, filled by `GetList` (so `x_get_list` answers
+  carry `ownerScreenName`), and `SubscriberCount`, `ViewerSubscribed` and
+  `CreatedAt`, which stay unset until a Live capture.
+
+Changes in v1.15.0 for existing callers:
+
+- A 403 carrying code 226 is `ErrAutomatedRequest` and a 403 carrying 326 is
+  `ErrChallenge`; neither matches `ErrForbidden` any more.
+- Code 144 ("No status found with that ID") is `ErrNotFound` when it is a
+  root-level error. When it is partial (a NonFatal error about an embedded
+  post) next to usable data, read methods such as `GetTweet` and
+  `SearchTweetsPage` now return the data instead of failing.
+- `CreateTweet`, `Reply` and `QuoteTweet` return the created post when X
+  sends one with an ID, even if the response also carries errors.
 
 ## MCP support
 
-This package ships an [MCP](https://modelcontextprotocol.io/) tool surface in `./mcp` for use with [`teslashibe/mcptool`](https://github.com/teslashibe/mcptool)-compatible hosts (e.g. [`teslashibe/agent-setup`](https://github.com/teslashibe/agent-setup)). 37 tools cover the full client API: profile fetch (handle/ID/me), follower/following graph, home + latest timelines, tweet fetch + thread, user-tweet feed, simple/user/advanced search, tweet compose (create/reply/quote/delete), engagement (like/unlike/retweet/unretweet/bookmark/unbookmark), social graph writes (follow/unfollow/mute/unmute/block/unblock), DMs (list/read/send/cold-send), lists (metadata/timeline/members), and timeline trend analysis.
+This package ships an [MCP](https://modelcontextprotocol.io/) tool surface in `./mcp` for use with [`teslashibe/mcptool`](https://github.com/teslashibe/mcptool)-compatible hosts (e.g. [`teslashibe/agent-setup`](https://github.com/teslashibe/agent-setup)). 52 tools cover the full client API: profile fetch (handle/ID/me), follower/following graph, home + latest timelines, tweet fetch + thread, user-tweet feed, simple/user/advanced search, tweet compose (create/reply/quote/delete), engagement (like/unlike/retweet/unretweet/bookmark/unbookmark), social graph writes (follow/unfollow/mute/unmute/block/unblock), DMs (list/read/send/cold-send), lists (metadata/timeline/members), timeline trend analysis, and account collections (`x_get_bookmarks`, `x_get_liked_posts`, `x_get_muted_users`, `x_get_blocked_users`, `x_get_owned_lists`, `x_get_subscribed_lists`), whose pages also carry `coverage`, and list mutations (`x_create_list`, `x_update_list`, `x_delete_list`, `x_add_list_member`, `x_remove_list_member`, `x_subscribe_list`, `x_unsubscribe_list`), which return the typed write outcome.
 
 ```go
 import (
@@ -446,3 +665,12 @@ export X_TWID="..."
 
 go test -tags integration -v -count=1 ./...
 ```
+
+Unit tests (`go test ./...`) need no credentials. Recorded GraphQL bodies live
+in `testdata/graphql`. The SearchTimeline, TweetResultByRestId and
+UserByScreenName files are real Scarlett pages sanitized by
+`testdata/graphql/sanitize.py`: handles, names, text and URLs replaced, IDs
+remapped, timestamps shifted by a random offset and counts perturbed.
+`tweet_detail_synthetic.json` is synthetic, built by the same script from
+those sanitized posts. The script reads its source pages from a file kept
+outside the repository and refuses to write if any original value survives.

@@ -1,10 +1,13 @@
 {
-  "upstream_revision": "fb031a0f6f69b68a7038efdf52d1c4ef22d54f85",
-  "scope": "Local Scarlett changes share per-identity pacing after authenticated Viewer validation, retain stricter quota observations, reserve positive bounded jitter, and enforce atomic authenticated dispatch debits. Conservative pacing remains the default; opt-in quota_budget requires complete same-operation headers above a 20 percent/minimum-two reserve. Bounded local wait/quota observers cannot alter provider results. Clients and credentials remain session-specific. UPSTREAM.json retains original source hashes.",
+  "upstream_revision": "247b2fcfda5f688099ae17bf806f3374f2252bd2",
+  "scope": "Local Scarlett changes share per-identity pacing after authenticated Viewer validation, retain stricter quota observations, reserve positive bounded jitter, and enforce atomic authenticated dispatch debits, including x-go's typed writes and XChat reads (write.go, xchat_read.go), which keep their own no-redirect clients. Conservative pacing remains the default; opt-in quota_budget requires complete same-operation headers above a 20 percent/minimum-two reserve. Bounded local wait/quota observers cannot alter provider results. BrowserLogin keeps social-login v0.2.20's /v1/login/bounded route, which the bundled sidecar serves with the same request and result contract (upstream moved to /v1/login/x-interactive, which it lacks). Session validation keeps upstream's Viewer identity rules (the Viewer's own fields when the profile is unavailable) but refuses a profile that names another account's rest_id. Clients and credentials remain session-specific. UPSTREAM.json retains original source hashes.",
   "sha256": {
-    "client.go": "991e9d116d84d2f4e11245f6fe2dee884d96167c8bc4a22c657c47c211a44e28",
-    "session.go": "f61634f928d36643543773fba76aa6f73ea7b8fe2d224a489c338713bace8fe2",
-    "x.go": "85054113d9a1c8b2b2c39b8a0450ae17ebac634793c55c722105126584e58b27",
+    "browser_login.go": "3e16346048c5f0ae0f612897857aeaa0b1a59628282584156b8c06b3e8e9da0b",
+    "client.go": "c52bf253b858c672384bba5ced1659c0899ae7289b3b1107ac67ea5971a1d0e0",
+    "session.go": "4075e31a426a44de284baaaffe99c27548cc526d46df9d8e9c7646d018a80c41",
+    "x.go": "b95bb12798c1d681c83284bd37d06f8db241a5705e0e703e0f8c2448e4db6e2a",
+    "write.go": "93db43522b680a99d7ce60338029557c51dfc4c06d4ff2903be4ac83620fee03",
+    "xchat_read.go": "5db14628279f444767c8156d176259d69b001f559a5cf2e0373a66077a0dad6b",
     "pacing.go": "43cb9eca7ec7ce429fc601168341fdaa62946a02f599cb78e3ea1b6c1ee86a83",
     "pacing_test.go": "c9f44ed255ac23242aa50e059099a2878f76e695620696dd3d5f680823131a1e",
     "wait_observer.go": "84b8967611141e5dd7246af87da3cc55fc55ccb578c910d64e5e79178a0b6e1c",
@@ -12,7 +15,9 @@
     "response_observer.go": "b2e0ba9bb748a1fb4eb45cdd8d41807464c8d8bda923e77cebda0f36dfcca550",
     "response_observer_test.go": "3d7835fd00fe718fd02153f92ffe309e41d3d9ab6a5f34ab4049f485f0074808",
     "request_jitter_test.go": "78165bf36fde1b21b10817cd653996a4f8545981598fae973d68f9233c347308",
-    "eligibility.go": "1b63c004f3067ae8033d277578c03cf01635af9c0e8b12874ae6a6d6c86a727a",
-    "eligibility_test.go": "181b0e04ef5fd66340a95214fdc03b4269384b519c3c5345d3fc004834ed7928"
+    "eligibility.go": "a75d08517ef44a5f1f326f1b157de20d0b9d6e92a7d83da230e81346bfd62ae8",
+    "eligibility_test.go": "181b0e04ef5fd66340a95214fdc03b4269384b519c3c5345d3fc004834ed7928",
+    "viewer_identity_test.go": "890bbc26b0393c9f69e4a940d296764e61f5362f7371bed39c17305ca220e45c",
+    "paced_sends_test.go": "393f46c5fd554fcb1720d0992502ea8ece46089a66ab8ce943986c748cca8e6b"
   }
 }

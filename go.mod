@@ -7,7 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/ncruces/go-sqlite3 v0.34.4
 	github.com/teslashibe/open-agent-api v0.1.32
-	github.com/teslashibe/x-go v1.13.0
+	github.com/teslashibe/x-go v1.18.8
 	go.yaml.in/yaml/v2 v2.4.2
 	golang.org/x/crypto v0.56.0
 	golang.org/x/sys v0.47.0
@@ -31,4 +31,4 @@ require (
 )
 
 // Private runtime snapshot; source hashes are in third_party/x-go/UPSTREAM.json.
-replace github.com/teslashibe/x-go v1.13.0 => ./third_party/x-go
+replace github.com/teslashibe/x-go v1.18.8 => ./third_party/x-go
