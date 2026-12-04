@@ -96,7 +96,7 @@ func TestXLive(t *testing.T) {
 			}
 			return nil, "", err
 		}},
-		// x-go v1.13.0 sends listId to ListBySlug, which X rejects with HTTP 422;
+		// x-go (v1.13.0 through v1.18.8) sends listId to ListBySlug, which X rejects with HTTP 422;
 		// the rejection is still a proven exchange, but it never fulfils one.
 		{"GetList", 1, true, func(c *x.Client, _ string) ([]string, string, error) {
 			_, err := c.GetList(ctx, listID)

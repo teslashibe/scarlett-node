@@ -43,6 +43,13 @@ func observeQuota(ctx context.Context, snapshot QuotaObservation) {
 }
 
 func (c *Client) dispatch(req *http.Request, operation ...string) (*http.Response, error) {
+	return c.dispatchWith(c.httpClient, req, operation...)
+}
+
+// dispatchWith debits the pacing domain and sends req with client, which
+// must be this client's own (or a per-call copy of its transport and jar).
+// A refusal before sending is joined with errWriteNotAttempted.
+func (c *Client) dispatchWith(client *http.Client, req *http.Request, operation ...string) (*http.Response, error) {
 	op := boundedPacingOperation(operation)
 	p := c.pacing
 	for {
@@ -94,7 +101,7 @@ func (c *Client) dispatch(req *http.Request, operation ...string) (*http.Respons
 		p.rlMu.Unlock()
 		p.gapMu.Unlock()
 		observeQuota(req.Context(), snapshot)
-		return c.httpClient.Do(req)
+		return client.Do(req)
 	}
 }
 

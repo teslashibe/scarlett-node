@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.22",
+  "date": "2026-12-04",
+  "title": "X reads with a minor error now complete",
+  "highlights": [
+    "When X returns a result with a minor error inside it, such as an unavailable quoted post, the read now completes instead of failing",
+    "If X won't show your own profile, the node still reads your handle from your session",
+    "The X client is updated to x-go 1.18.8, and the requests it sends to X are unchanged"
+  ]
+}

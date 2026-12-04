@@ -1,8 +1,12 @@
 package x
 
-// This adapter follows social-login v0.2.20's bounded v1 wire contract, with
-// interactive_x capability negotiation for retained-browser X continuation.
+// This adapter follows social-login v0.2.22's interactive X v1 wire contract,
+// with capability negotiation for retained-browser continuation and aggregate work.
 // It intentionally has no dependency on the private social-login Go module.
+//
+// Scarlett: the node bundles social-login v0.2.20 (third_party/social-login),
+// which serves this same request and result contract on /v1/login/bounded
+// only, so the snapshot keeps that route.
 
 import (
 	"bytes"
