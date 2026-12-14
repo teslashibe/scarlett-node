@@ -19,34 +19,118 @@ type gqlResponse struct {
 	Errors []gqlError      `json:"errors"`
 }
 
+// gqlErrorCode decodes X's numeric error codes whether X sends an integer, a
+// numeric string, null or a symbolic string code.
+type gqlErrorCode int
+
+func (c *gqlErrorCode) UnmarshalJSON(b []byte) error {
+	b = []byte(strings.TrimSpace(string(b)))
+	if len(b) == 0 || string(b) == "null" {
+		*c = 0
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(b, &n); err == nil {
+		*c = gqlErrorCode(n)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		if parsed, pErr := strconv.Atoi(strings.TrimSpace(s)); pErr == nil {
+			*c = gqlErrorCode(parsed)
+		} else {
+			*c = 0
+		}
+		return nil
+	}
+	*c = 0
+	return nil
+}
+
+// laxString decodes a JSON string or number into string, ignoring unexpected
+// non-scalar shapes so unknown error metadata cannot break envelope decoding.
+type laxString string
+
+func (s *laxString) UnmarshalJSON(b []byte) error {
+	b = []byte(strings.TrimSpace(string(b)))
+	if len(b) == 0 || string(b) == "null" {
+		*s = ""
+		return nil
+	}
+	var str string
+	if err := json.Unmarshal(b, &str); err == nil {
+		*s = laxString(str)
+		return nil
+	}
+	var num json.Number
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.UseNumber()
+	if err := dec.Decode(&num); err == nil {
+		*s = laxString(num.String())
+		return nil
+	}
+	*s = ""
+	return nil
+}
+
 type gqlError struct {
-	Message string `json:"message"`
-	Code    int    `json:"code"`
-	// Kind is X's error kind ("NonFatal", "Permissions", "Validation", …).
-	Kind string `json:"kind"`
+	Message laxString    `json:"message"`
+	Code    gqlErrorCode `json:"code"`
+	// Kind is X's error kind ("NonFatal", "Permissions", "Validation", ...).
+	Kind laxString `json:"kind"`
 	// Path is the GraphQL path the error belongs to; a path longer than the
 	// root field points inside the data (for example an unavailable quoted
 	// post), not at the operation itself.
 	Path       []json.RawMessage `json:"path"`
 	Extensions struct {
-		Code int    `json:"code"`
-		Kind string `json:"kind"`
+		Code gqlErrorCode `json:"code"`
+		Kind laxString    `json:"kind"`
 	} `json:"extensions"`
+}
+
+func (e *gqlError) UnmarshalJSON(b []byte) error {
+	type rawErr struct {
+		Message    laxString       `json:"message"`
+		Code       gqlErrorCode    `json:"code"`
+		Kind       laxString       `json:"kind"`
+		Path       json.RawMessage `json:"path"`
+		Extensions json.RawMessage `json:"extensions"`
+	}
+	var raw rawErr
+	if json.Unmarshal(b, &raw) != nil {
+		*e = gqlError{}
+		return nil
+	}
+	e.Message = raw.Message
+	e.Code = raw.Code
+	e.Kind = raw.Kind
+	if len(raw.Path) > 0 {
+		_ = json.Unmarshal(raw.Path, &e.Path)
+	}
+	if len(raw.Extensions) > 0 {
+		_ = json.Unmarshal(raw.Extensions, &e.Extensions)
+	}
+	return nil
 }
 
 // code returns X's numeric error code, from extensions when the top level
 // omits it.
 func (e gqlError) code() int {
 	if e.Code != 0 {
-		return e.Code
+		return int(e.Code)
 	}
-	return e.Extensions.Code
+	return int(e.Extensions.Code)
 }
 
 // partial reports whether the error concerns part of the data (kind NonFatal,
 // or a path below the root field) rather than the operation as a whole.
+// Account search-gate errors (DenySuspendedUsers) apply to the whole search
+// even when X attaches the timeline field path.
 func (e gqlError) partial() bool {
-	return strings.EqualFold(e.Kind, "NonFatal") || strings.EqualFold(e.Extensions.Kind, "NonFatal") || len(e.Path) > 1
+	if strings.Contains(string(e.Message), "DenySuspendedUsers") {
+		return false
+	}
+	return strings.EqualFold(string(e.Kind), "NonFatal") || strings.EqualFold(string(e.Extensions.Kind), "NonFatal") || len(e.Path) > 1
 }
 
 // ---------------------------------------------------------------------------
@@ -108,11 +192,11 @@ type userResult struct {
 
 type tweetObj struct {
 	Typename string    `json:"__typename"`
-	RestID   string    `json:"rest_id"`
+	RestID   laxString `json:"rest_id"`
 	Tweet    *tweetObj `json:"tweet"`
 	Core     struct {
 		UserResults struct {
-			Result userObj `json:"result"`
+			Result json.RawMessage `json:"result"`
 		} `json:"user_results"`
 	} `json:"core"`
 	Legacy             tweetLegacy  `json:"legacy"`
@@ -123,6 +207,16 @@ type tweetObj struct {
 
 func (r tweetResult) tweet() (Tweet, bool, error) {
 	if len(r.Result) == 0 || string(r.Result) == "null" {
+		return Tweet{}, false, nil
+	}
+	var head struct {
+		Typename laxString `json:"__typename"`
+	}
+	if err := json.Unmarshal(r.Result, &head); err != nil {
+		return Tweet{}, false, fmt.Errorf("%w: decoding tweet result: %v", ErrRequestFailed, err)
+	}
+	switch string(head.Typename) {
+	case "TweetTombstone", "TweetUnavailable":
 		return Tweet{}, false, nil
 	}
 	var o tweetObj
@@ -142,8 +236,8 @@ func (r tweetResult) tweet() (Tweet, bool, error) {
 }
 
 type tweetViews struct {
-	Count string `json:"count"`
-	State string `json:"state"`
+	Count laxString `json:"count"`
+	State laxString `json:"state"`
 }
 
 type noteTweet struct {
@@ -335,7 +429,7 @@ func toTweet(o tweetObj) Tweet {
 	}
 
 	t := Tweet{
-		ID:             o.RestID,
+		ID:             string(o.RestID),
 		ConversationID: o.Legacy.ConversationIDStr,
 		Text:           o.Legacy.FullText,
 		LikeCount:      o.Legacy.FavoriteCount,
@@ -362,7 +456,7 @@ func toTweet(o tweetObj) Tweet {
 	}
 
 	if o.Views.Count != "" {
-		if v, err := strconv.Atoi(o.Views.Count); err == nil {
+		if v, err := strconv.Atoi(string(o.Views.Count)); err == nil {
 			t.ViewCount = v
 			t.ViewCountKnown = true
 		}
@@ -374,12 +468,17 @@ func toTweet(o tweetObj) Tweet {
 		}
 	}
 
-	// Author from core.user_results — use toUser to handle both legacy and new field locations
-	author := toUser(o.Core.UserResults.Result)
+	// Author from core.user_results: decode best-effort so unknown or omitted
+	// author sub-fields never reject a post whose rest_id and legacy text exist.
+	var authorObj userObj
+	if len(o.Core.UserResults.Result) > 0 && string(o.Core.UserResults.Result) != "null" {
+		_ = json.Unmarshal(o.Core.UserResults.Result, &authorObj)
+	}
+	author := toUser(authorObj)
 	t.AuthorID = author.ID
 	t.AuthorScreenName = author.ScreenName
 	t.AuthorName = author.Name
-	if n := o.Core.UserResults.Result.Legacy.FollowersCount; n != nil {
+	if n := authorObj.Legacy.FollowersCount; n != nil {
 		followers := *n
 		t.AuthorFollowersCount = &followers
 	}
@@ -414,47 +513,87 @@ func toTweet(o tweetObj) Tweet {
 
 // parseTweetPage extracts tweets and cursor from a timeline instruction response.
 // timelineKey is the JSON path segment to reach the timeline object,
-// e.g. "home.home_timeline_urt" or "user.result.timeline_v2".
+// e.g. "home.home_timeline_urt" or "search_by_raw_query.search_timeline".
+// Only tweet_results and Bottom cursors are decoded; unrelated entry types,
+// modules (users, lists, trends, alerts) and unknown fields are ignored.
 func parseTweetPage(raw json.RawMessage, timelineKey string) (TweetPage, error) {
-	instructions, err := extractInstructions(raw, timelineKey)
+	rawInstructions, instPath, err := extractRawInstructions(raw, timelineKey)
 	if err != nil {
 		return TweetPage{}, err
 	}
 
+	type tweetOnlyItemContent struct {
+		TweetResults *tweetResult `json:"tweet_results"`
+	}
+	type tweetOnlyContent struct {
+		ItemContent json.RawMessage   `json:"itemContent"`
+		Items       []json.RawMessage `json:"items"`
+		CursorType  laxString         `json:"cursorType"`
+		Value       laxString         `json:"value"`
+	}
+
 	var page TweetPage
-	for _, inst := range instructions {
-		entries := inst.Entries
-		if inst.Entry != nil {
-			entries = append(entries, *inst.Entry)
+	for idx, rawInst := range rawInstructions {
+		var inst struct {
+			Entries []json.RawMessage `json:"entries"`
+			Entry   json.RawMessage   `json:"entry"`
 		}
-		for _, entry := range entries {
-			tweet, ok, err := extractTweetFromEntry(entry)
-			if err != nil {
-				return TweetPage{}, err
+		if err := json.Unmarshal(rawInst, &inst); err != nil {
+			return TweetPage{}, fmt.Errorf("%w: decoding %s[%d]: %v", ErrRequestFailed, instPath, idx, err)
+		}
+		rawEntries := inst.Entries
+		if presentJSON(inst.Entry) {
+			rawEntries = append(rawEntries, inst.Entry)
+		}
+		for _, rawEntry := range rawEntries {
+			var entry struct {
+				Content json.RawMessage `json:"content"`
 			}
-			if ok {
-				if tweet.ID != "" {
-					page.Tweets = append(page.Tweets, tweet)
-				}
-			} else if hasTweetResult(entry.Content.ItemContent) {
-				page.Coverage.Dropped++
+			if json.Unmarshal(rawEntry, &entry) != nil || !presentJSON(entry.Content) {
+				continue
 			}
-			if entry.Content.CursorType == "Bottom" && entry.Content.Value != "" {
-				page.NextCursor = entry.Content.Value
-				page.HasNext = true
+			var content tweetOnlyContent
+			if json.Unmarshal(entry.Content, &content) != nil {
+				continue
 			}
-			// Module entries (e.g. search results grouped in modules)
-			for _, item := range entry.Content.Items {
-				if item.Item.ItemContent.TweetResults != nil {
-					tw, ok, err := item.Item.ItemContent.TweetResults.tweet()
+			if presentJSON(content.ItemContent) {
+				var ic tweetOnlyItemContent
+				if json.Unmarshal(content.ItemContent, &ic) == nil && ic.TweetResults != nil {
+					tweet, ok, err := ic.TweetResults.tweet()
 					if err != nil {
 						return TweetPage{}, err
 					}
 					if ok {
-						page.Tweets = append(page.Tweets, tw)
+						if tweet.ID != "" {
+							page.Tweets = append(page.Tweets, tweet)
+						}
 					} else {
 						page.Coverage.Dropped++
 					}
+				}
+			}
+			if string(content.CursorType) == "Bottom" && string(content.Value) != "" {
+				page.NextCursor = string(content.Value)
+				page.HasNext = true
+			}
+			// Module entries (e.g. search results grouped in modules)
+			for _, rawItem := range content.Items {
+				var mod struct {
+					Item struct {
+						ItemContent tweetOnlyItemContent `json:"itemContent"`
+					} `json:"item"`
+				}
+				if json.Unmarshal(rawItem, &mod) != nil || mod.Item.ItemContent.TweetResults == nil {
+					continue
+				}
+				tw, ok, err := mod.Item.ItemContent.TweetResults.tweet()
+				if err != nil {
+					return TweetPage{}, err
+				}
+				if ok {
+					page.Tweets = append(page.Tweets, tw)
+				} else {
+					page.Coverage.Dropped++
 				}
 			}
 		}
@@ -524,37 +663,76 @@ func extractUserFromEntry(entry timelineEntry) (User, bool) {
 	return toUser(ic.UserResults.Result), true
 }
 
-// extractInstructions navigates the nested JSON to reach the timeline
-// instructions array. The timelineKey uses dot-separated path segments.
-func extractInstructions(raw json.RawMessage, timelineKey string) ([]timelineInstruction, error) {
+// extractRawInstructions navigates the nested JSON to reach the timeline
+// instructions array, failing with the exact missing path when a required
+// container or instructions array is absent.
+func extractRawInstructions(raw json.RawMessage, timelineKey string) ([]json.RawMessage, string, error) {
+	if !presentJSON(raw) {
+		return nil, "", fmt.Errorf("%w: missing required field %q", ErrRequestFailed, "data")
+	}
 	current := raw
 	parts := strings.Split(timelineKey, ".")
 
-	for _, part := range parts {
+	for i, part := range parts {
+		path := "data." + strings.Join(parts[:i+1], ".")
 		var m map[string]json.RawMessage
 		if err := json.Unmarshal(current, &m); err != nil {
-			return nil, fmt.Errorf("%w: navigating to %q: %v", ErrRequestFailed, part, err)
+			return nil, "", fmt.Errorf("%w: decoding %q: %v", ErrRequestFailed, "data."+strings.Join(parts[:i], "."), err)
 		}
 		next, ok := m[part]
-		if !ok {
-			return nil, fmt.Errorf("%w: key %q not found in response", ErrRequestFailed, part)
+		if !ok || !presentJSON(next) {
+			return nil, "", fmt.Errorf("%w: missing required field %q", ErrRequestFailed, path)
 		}
 		current = next
 	}
 
-	// Try nested timeline.instructions first, then direct instructions.
-	// JSON unmarshal silently succeeds with zero values for missing keys,
-	// so we must check if the result is non-empty before returning.
-	var td timelineData
-	if err := json.Unmarshal(current, &td); err == nil && len(td.Timeline.Instructions) > 0 {
-		return td.Timeline.Instructions, nil
+	basePath := "data." + timelineKey
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(current, &obj); err != nil {
+		return nil, "", fmt.Errorf("%w: decoding %q: %v", ErrRequestFailed, basePath, err)
 	}
+	if rawTL, hasTL := obj["timeline"]; hasTL && presentJSON(rawTL) {
+		tlPath := basePath + ".timeline"
+		var tl map[string]json.RawMessage
+		if err := json.Unmarshal(rawTL, &tl); err != nil {
+			return nil, "", fmt.Errorf("%w: decoding %q: %v", ErrRequestFailed, tlPath, err)
+		}
+		rawInst, hasInst := tl["instructions"]
+		instPath := tlPath + ".instructions"
+		if !hasInst || !presentJSON(rawInst) {
+			return nil, "", fmt.Errorf("%w: missing required field %q", ErrRequestFailed, instPath)
+		}
+		var list []json.RawMessage
+		if err := json.Unmarshal(rawInst, &list); err != nil {
+			return nil, "", fmt.Errorf("%w: decoding %q: %v", ErrRequestFailed, instPath, err)
+		}
+		return list, instPath, nil
+	}
+	if rawInst, hasInst := obj["instructions"]; hasInst && presentJSON(rawInst) {
+		instPath := basePath + ".instructions"
+		var list []json.RawMessage
+		if err := json.Unmarshal(rawInst, &list); err != nil {
+			return nil, "", fmt.Errorf("%w: decoding %q: %v", ErrRequestFailed, instPath, err)
+		}
+		return list, instPath, nil
+	}
+	return nil, "", fmt.Errorf("%w: missing required field %q", ErrRequestFailed, basePath+".timeline.instructions")
+}
 
-	var direct struct {
-		Instructions []timelineInstruction `json:"instructions"`
+// extractInstructions navigates the nested JSON to reach the timeline
+// instructions array. The timelineKey uses dot-separated path segments.
+func extractInstructions(raw json.RawMessage, timelineKey string) ([]timelineInstruction, error) {
+	rawList, instPath, err := extractRawInstructions(raw, timelineKey)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(current, &direct); err != nil {
-		return nil, fmt.Errorf("%w: decoding timeline instructions: %v", ErrRequestFailed, err)
+	out := make([]timelineInstruction, 0, len(rawList))
+	for i, item := range rawList {
+		var inst timelineInstruction
+		if err := json.Unmarshal(item, &inst); err != nil {
+			return nil, fmt.Errorf("%w: decoding %s[%d]: %v", ErrRequestFailed, instPath, i, err)
+		}
+		out = append(out, inst)
 	}
-	return direct.Instructions, nil
+	return out, nil
 }

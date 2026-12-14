@@ -15,9 +15,10 @@ import (
 // search gate a suspended account gets now and then instead of its usual 404,
 // and a locked account's answer to a search.
 const (
-	xSuspendedSearchBody = `{"data":{"search_by_raw_query":{"search_timeline":{}}},"errors":[{"extensions":{"kind":"Validation","name":"InvalidArgument","source":"Client"},"kind":"Validation","locations":[{"column":7,"line":4}],"message":"InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline (LatestTabSrpDenySuspendedUsers)","name":"InvalidArgument","path":["search_by_raw_query","search_timeline","timeline"],"source":"Client"}]}`
-	xLockedBody          = `{"data":{},"errors":[{"bounce":{"bounce_location":"https://twitter.com/account/access","sub_error_code":0},"code":326,"extensions":{"bounce":{"bounce_location":"https://twitter.com/account/access","sub_error_code":0},"code":326,"kind":"Permissions","name":"AuthorizationError","source":"Client"},"kind":"Permissions","locations":[{"column":3,"line":2}],"message":"Authorization: Denied by access control: To protect our users from spam and other malicious activity, this account is temporarily locked. Please log in to https://twitter.com to unlock your account.","name":"AuthorizationError","path":["search_by_raw_query"],"source":"Client"}]}`
-	xSearchDataBody      = `{"data":{"search_by_raw_query":{"search_timeline":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[{"entryId":"cursor-bottom-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"cursor-1"}}]}]}}}}}`
+	xSuspendedSearchBody  = `{"data":{"search_by_raw_query":{"search_timeline":{}}},"errors":[{"extensions":{"kind":"Validation","name":"InvalidArgument","source":"Client"},"kind":"Validation","locations":[{"column":7,"line":4}],"message":"InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline (LatestTabSrpDenySuspendedUsers)","name":"InvalidArgument","path":["search_by_raw_query","search_timeline","timeline"],"source":"Client"}]}`
+	xAccountSuspendedBody = `{"errors":[{"code":64,"message":"Your account is suspended and is not permitted to access this feature."}]}`
+	xLockedBody           = `{"data":{},"errors":[{"bounce":{"bounce_location":"https://twitter.com/account/access","sub_error_code":0},"code":326,"extensions":{"bounce":{"bounce_location":"https://twitter.com/account/access","sub_error_code":0},"code":326,"kind":"Permissions","name":"AuthorizationError","source":"Client"},"kind":"Permissions","locations":[{"column":3,"line":2}],"message":"Authorization: Denied by access control: To protect our users from spam and other malicious activity, this account is temporarily locked. Please log in to https://twitter.com to unlock your account.","name":"AuthorizationError","path":["search_by_raw_query"],"source":"Client"}]}`
+	xSearchDataBody       = `{"data":{"search_by_raw_query":{"search_timeline":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[{"entryId":"cursor-bottom-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"cursor-1"}}]}]}}}}}`
 )
 
 func TestXVerdictFromAnswers(t *testing.T) {
@@ -31,6 +32,9 @@ func TestXVerdictFromAnswers(t *testing.T) {
 		{"profile 404 is about the profile", "UserByScreenName", 404, "", xVerdictOther},
 		{"suspended search gate", "SearchTimeline", 200, xSuspendedSearchBody, xVerdictSuspended},
 		{"the gate text on another read", "TweetResultByRestId", 200, xSuspendedSearchBody, xVerdictOther},
+		{"code 64 on search", "SearchTimeline", 403, xAccountSuspendedBody, xVerdictAccountSuspended},
+		{"code 64 on a post read", "TweetResultByRestId", 403, xAccountSuspendedBody, xVerdictAccountSuspended},
+		{"string code 64 in extensions", "SearchTimeline", 403, `{"errors":[{"extensions":{"code":"64"},"message":"suspended"}]}`, xVerdictAccountSuspended},
 		{"locked on search", "SearchTimeline", 200, xLockedBody, xVerdictLocked},
 		{"locked on a post read", "TweetResultByRestId", 403, xLockedBody, xVerdictLocked},
 		{"search with data", "SearchTimeline", 200, xSearchDataBody, xVerdictOther},
@@ -217,5 +221,69 @@ func TestXLockedAnswerRestsEveryRead(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "X has locked this account (code 326") {
 		t.Fatalf("log: %q", log.String())
+	}
+}
+
+// End to end on a 1-page search: X's LatestTabSrpDenySuspendedUsers gate body
+// fails rather than succeeding as an empty page, and rests search for 6h.
+func TestXOnePageSuspendedGateFailsAndRestsSearch(t *testing.T) {
+	c, l, _ := xFixture(t, coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: 1})
+	c.LocalAccountID = "agent1"
+	clients := NewXClients()
+	var log strings.Builder
+	clients.log = &log
+	clients.minGap = 5 * time.Millisecond
+	t.Cleanup(clients.Stop)
+	fake := &xFakeX{}
+	proof := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return xResponse(r, http.StatusOK, xSuspendedSearchBody), nil
+	})
+	if code := xRun(c, l, clients, fake, proof); code != "x_request_failed" {
+		t.Fatalf("1-page suspended gate reported %q, want x_request_failed", code)
+	}
+	if !clients.NextEligibility("12", "search", time.Now()).After(time.Now().Add(5 * time.Hour)) {
+		t.Fatal("1-page suspended gate did not rest search")
+	}
+	if clients.NextEligibility("12", "post", time.Now()).After(time.Now().Add(time.Minute)) {
+		t.Fatal("search gate rested post reads")
+	}
+	if !strings.Contains(log.String(), "LatestTabSrpDenySuspendedUsers") {
+		t.Fatalf("log: %q", log.String())
+	}
+}
+
+// End to end on a job: X's HTTP 403 code 64 account-suspended response rests
+// every read on that identity for 6h and does not fabricate a response_decode
+// span in diagnostics.
+func TestXCode64SuspendedRestsEveryReadWithoutResponseDecodeSpan(t *testing.T) {
+	c, l, _ := xFixture(t, coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: 1})
+	c.LocalAccountID = "agent1"
+	clients := NewXClients()
+	var log strings.Builder
+	clients.log = &log
+	clients.minGap = 5 * time.Millisecond
+	t.Cleanup(clients.Stop)
+	fake := &xFakeX{}
+	store, attempt, ctx := workerDiagnosticAttempt("search", 1)
+	proof := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return xResponse(r, http.StatusForbidden, xAccountSuspendedBody), nil
+	})
+	if code := (X{Config: c, Base: fake, Proof: proof, Clients: clients}).Run(ctx, l); code != "x_request_failed" {
+		t.Fatalf("code 64 reported %q, want x_request_failed", code)
+	}
+	attempt.Finish("x_request_failed")
+	for _, op := range []string{"search", "post", "profile", "thread", ""} {
+		if !clients.NextEligibility("12", op, time.Now()).After(time.Now().Add(5 * time.Hour)) {
+			t.Fatalf("code 64 account not rested for %q", op)
+		}
+	}
+	if !strings.Contains(log.String(), "suspended (code 64); it takes no X reads until") {
+		t.Fatalf("log: %q", log.String())
+	}
+	record := store.Snapshot().Attempts[0]
+	for _, span := range record.Spans {
+		if span.Phase == "response_decode" {
+			t.Fatalf("HTTP 403 code 64 fabricated a response_decode span: %+v", span)
+		}
 	}
 }

@@ -32,6 +32,8 @@ const (
 	xVerdictSearchNotFound
 	// xVerdictSuspended is X's search gate for suspended accounts.
 	xVerdictSuspended
+	// xVerdictAccountSuspended is code 64: X suspended the account from reads.
+	xVerdictAccountSuspended
 	// xVerdictLocked is code 326: X locked the account.
 	xVerdictLocked
 )
@@ -108,20 +110,42 @@ func (t *xAnswerTap) verdict() xVerdict {
 	return xVerdictFrom(t.operation, t.status, body)
 }
 
+func xVerdictCode(raw json.RawMessage) int {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		return n
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
 func xVerdictFrom(operation string, status int, body []byte) xVerdict {
 	var envelope struct {
 		Errors []struct {
-			Code       int    `json:"code"`
-			Message    string `json:"message"`
+			Code       json.RawMessage `json:"code"`
+			Message    string          `json:"message"`
 			Extensions struct {
-				Code int `json:"code"`
+				Code json.RawMessage `json:"code"`
 			} `json:"extensions"`
 		} `json:"errors"`
 	}
 	if len(bytes.TrimSpace(body)) > 0 && json.Unmarshal(body, &envelope) == nil {
 		for _, e := range envelope.Errors {
-			if e.Code == 326 || e.Extensions.Code == 326 {
+			code, extCode := xVerdictCode(e.Code), xVerdictCode(e.Extensions.Code)
+			if code == 326 || extCode == 326 {
 				return xVerdictLocked
+			}
+			if code == 64 || extCode == 64 {
+				return xVerdictAccountSuspended
 			}
 		}
 		if operation == "SearchTimeline" {
@@ -151,6 +175,11 @@ func (c *XClients) noteXVerdict(id string, answer xVerdict, now time.Time) time.
 	switch answer {
 	case xVerdictLocked:
 		if until := now.Add(xLockedRest); until.After(r.all) {
+			r.all = until
+			return until
+		}
+	case xVerdictAccountSuspended:
+		if until := now.Add(xSearchRestMax); until.After(r.all) {
 			r.all = until
 			return until
 		}
@@ -206,6 +235,8 @@ func xRefusalLine(account, username string, answer xVerdict, until time.Time) st
 	switch answer {
 	case xVerdictLocked:
 		return who + ": X has locked this account (code 326; its owner unlocks it by signing in on x.com); it takes no X reads until " + at
+	case xVerdictAccountSuspended:
+		return who + ": X refuses reads from this account because it is suspended (code 64); it takes no X reads until " + at
 	case xVerdictSuspended:
 		return who + ": X refuses searches from this account because it treats it as suspended (LatestTabSrpDenySuspendedUsers); it takes no searches until " + at + " and keeps serving other X reads"
 	default:

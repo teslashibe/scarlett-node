@@ -735,12 +735,12 @@ func noteXRefusal(clients *XClients, account *xAccount, warm *xWarm, operation s
 	if id == "" {
 		return
 	}
-	if served && operation == "search" {
-		clients.noteXSearchServed(id)
-		return
-	}
 	if until := clients.noteXVerdict(id, answer, time.Now()); !until.IsZero() {
 		account.logf("%s", xRefusalLine(account.id, warm.identity.Username, answer, until))
+		return
+	}
+	if served && operation == "search" && answer == xVerdictOther {
+		clients.noteXSearchServed(id)
 	}
 }
 

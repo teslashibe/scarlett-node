@@ -18,8 +18,17 @@ import (
 
 const maxResponseBody = 10 << 20 // 10 MB
 
+var errResponseDecode = errors.New("x: response decode failed")
+
 // graphqlGET executes an authenticated GraphQL GET request with retries.
 func (c *Client) graphqlGET(ctx context.Context, operationName string, variables map[string]interface{}) (json.RawMessage, error) {
+	return c.graphqlGETDecode(ctx, operationName, variables, nil)
+}
+
+// graphqlGETDecode executes an authenticated GraphQL GET request and runs an
+// optional payload decoder inside the observed response_decode span once HTTP
+// status validation succeeds.
+func (c *Client) graphqlGETDecode(ctx context.Context, operationName string, variables map[string]interface{}, decode func(json.RawMessage) error) (json.RawMessage, error) {
 	qid := c.queryID(operationName)
 	if qid == "" {
 		return nil, fmt.Errorf("%w: no queryId registered for %q", ErrInvalidParams, operationName)
@@ -51,12 +60,12 @@ func (c *Client) graphqlGET(ctx context.Context, operationName string, variables
 			}
 		}
 
-		data, err := c.doGraphQLGET(ctx, qid, operationName, varsJSON, featsJSON)
+		data, err := c.doGraphQLGETDecode(ctx, qid, operationName, varsJSON, featsJSON, decode)
 		if err == nil {
 			return data, nil
 		}
 
-		if isNonRetriable(err) {
+		if isNonRetriable(err) || errors.Is(err, errResponseDecode) {
 			return nil, err
 		}
 		lastErr = err
@@ -103,6 +112,10 @@ func retryWait(lastErr error, base time.Duration, attempt int) time.Duration {
 
 // doGraphQLGET performs a single GraphQL GET request.
 func (c *Client) doGraphQLGET(ctx context.Context, qid, operationName string, varsJSON, featsJSON []byte) (result json.RawMessage, err error) {
+	return c.doGraphQLGETDecode(ctx, qid, operationName, varsJSON, featsJSON, nil)
+}
+
+func (c *Client) doGraphQLGETDecode(ctx context.Context, qid, operationName string, varsJSON, featsJSON []byte, decode func(json.RawMessage) error) (result json.RawMessage, err error) {
 	if err := c.waitForGap(ctx, operationName); err != nil {
 		return nil, err
 	}
@@ -123,12 +136,13 @@ func (c *Client) doGraphQLGET(ctx context.Context, qid, operationName string, va
 		return nil, fmt.Errorf("%w: %v", ErrRequestFailed, err)
 	}
 	defer resp.Body.Close()
-	decoded := beginObservedDecode(ctx)
-	defer func() { decoded(err != nil) }()
 
 	if err := c.checkStatus(resp, operationName); err != nil {
 		return nil, c.operationError(operationName, req, resp, err)
 	}
+
+	decoded := beginObservedDecode(ctx)
+	defer func() { decoded(err != nil) }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 	if err != nil {
@@ -139,6 +153,11 @@ func (c *Client) doGraphQLGET(ctx context.Context, qid, operationName string, va
 	var data json.RawMessage
 	if parseErr == nil {
 		data, parseErr = readGQLData(body, envelope)
+	}
+	if parseErr == nil && decode != nil {
+		if decErr := decode(data); decErr != nil {
+			parseErr = errors.Join(errResponseDecode, decErr)
+		}
 	}
 	if parseErr == nil {
 		notePartialErrors(ctx, envelope)
@@ -520,8 +539,8 @@ func classifyRESTErrorBody(body []byte) error {
 	}
 	var envelope struct {
 		Errors []struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
+			Code    gqlErrorCode `json:"code"`
+			Message laxString    `json:"message"`
 		} `json:"errors"`
 	}
 	if json.Unmarshal(body, &envelope) != nil || len(envelope.Errors) == 0 {
@@ -535,13 +554,15 @@ func classifyRESTErrorBody(body []byte) error {
 		}
 	}
 	first := envelope.Errors[0]
-	if err := classifyXErrorCode(first.Code); err != nil {
+	if err := classifyXErrorCode(int(first.Code)); err != nil {
 		return err
 	}
-	msg := strings.ToLower(first.Message)
+	msg := strings.ToLower(string(first.Message))
 	switch {
 	case strings.Contains(msg, "not authenticated"):
 		return ErrUnauthorized
+	case strings.Contains(msg, "suspended"):
+		return ErrSuspended
 	case strings.Contains(msg, "rate limit"):
 		return ErrRateLimited
 	case strings.Contains(msg, "send a direct message"),
@@ -655,7 +676,7 @@ func classifyGQLError(e gqlError) error {
 	if err := classifyXErrorCode(e.code()); err != nil {
 		return err
 	}
-	msg := strings.ToLower(e.Message)
+	msg := strings.ToLower(string(e.Message))
 	switch {
 	case strings.Contains(msg, "challenge") ||
 		strings.Contains(msg, "verification required") ||
@@ -663,7 +684,7 @@ func classifyGQLError(e gqlError) error {
 		return ErrChallenge
 	case strings.Contains(msg, "not authenticated"):
 		return ErrUnauthorized
-	case strings.Contains(msg, "suspended"):
+	case strings.Contains(msg, "suspended") || strings.Contains(msg, "denysuspendedusers"):
 		return ErrSuspended
 	case strings.Contains(msg, "not found"):
 		return ErrNotFound
@@ -676,7 +697,7 @@ func classifyGQLError(e gqlError) error {
 	case strings.Contains(msg, "forbidden") || strings.Contains(msg, "not allowed"):
 		return ErrForbidden
 	default:
-		return fmt.Errorf("%w: %s (code %d)", ErrRequestFailed, e.Message, e.code())
+		return fmt.Errorf("%w: %s (code %d)", ErrRequestFailed, string(e.Message), e.code())
 	}
 }
 

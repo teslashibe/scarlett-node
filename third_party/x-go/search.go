@@ -254,12 +254,15 @@ func (c *Client) AdvancedSearchTweetsPage(ctx context.Context, search *AdvancedS
 		vars["cursor"] = cursor
 	}
 
-	raw, err := c.graphqlGET(ctx, "SearchTimeline", vars)
-	if err != nil {
+	var page TweetPage
+	if _, err := c.graphqlGETDecode(ctx, "SearchTimeline", vars, func(raw json.RawMessage) error {
+		var decErr error
+		page, decErr = parseSearchData(raw)
+		return decErr
+	}); err != nil {
 		return TweetPage{}, err
 	}
-
-	return parseSearchData(raw)
+	return page, nil
 }
 
 // SearchTweets returns the first page of tweet search results.
@@ -297,12 +300,15 @@ func (c *Client) SearchTweetsPage(ctx context.Context, query string, count int, 
 		vars["cursor"] = cursor
 	}
 
-	raw, err := c.graphqlGET(ctx, "SearchTimeline", vars)
-	if err != nil {
+	var page TweetPage
+	if _, err := c.graphqlGETDecode(ctx, "SearchTimeline", vars, func(raw json.RawMessage) error {
+		var decErr error
+		page, decErr = parseSearchData(raw)
+		return decErr
+	}); err != nil {
 		return TweetPage{}, err
 	}
-
-	return parseSearchData(raw)
+	return page, nil
 }
 
 // SearchUsers returns the first page of user search results.
