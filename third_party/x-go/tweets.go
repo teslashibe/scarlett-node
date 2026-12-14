@@ -19,12 +19,15 @@ func (c *Client) GetTweet(ctx context.Context, tweetID string) (*Tweet, error) {
 		"withVoice":              false,
 	}
 
-	raw, err := c.graphqlGET(ctx, "TweetResultByRestId", vars)
-	if err != nil {
+	var tweet *Tweet
+	if _, err := c.graphqlGETDecode(ctx, "TweetResultByRestId", vars, func(raw json.RawMessage) error {
+		var decErr error
+		tweet, decErr = parseTweetResultData(raw)
+		return decErr
+	}); err != nil {
 		return nil, err
 	}
-
-	return parseTweetResultData(raw)
+	return tweet, nil
 }
 
 // parseTweetResultData parses the data object of a TweetResultByRestId
@@ -66,12 +69,15 @@ func (c *Client) GetTweetDetail(ctx context.Context, tweetID string) (*TweetDeta
 		"withV2Timeline":                         true,
 	}
 
-	raw, err := c.graphqlGET(ctx, "TweetDetail", vars)
-	if err != nil {
+	var detail *TweetDetail
+	if _, err := c.graphqlGETDecode(ctx, "TweetDetail", vars, func(raw json.RawMessage) error {
+		var decErr error
+		detail, decErr = parseTweetDetailData(raw, tweetID)
+		return decErr
+	}); err != nil {
 		return nil, err
 	}
-
-	return parseTweetDetailData(raw, tweetID)
+	return detail, nil
 }
 
 // parseTweetDetailData parses the data object of a TweetDetail response for

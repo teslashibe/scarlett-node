@@ -17,12 +17,15 @@ func (c *Client) GetProfile(ctx context.Context, screenName string) (*User, erro
 		"withSafetyModeUserFields": true,
 	}
 
-	raw, err := c.graphqlGET(ctx, "UserByScreenName", vars)
-	if err != nil {
+	var user *User
+	if _, err := c.graphqlGETDecode(ctx, "UserByScreenName", vars, func(raw json.RawMessage) error {
+		var decErr error
+		user, decErr = parseUserData(raw)
+		return decErr
+	}); err != nil {
 		return nil, err
 	}
-
-	return parseUserData(raw)
+	return user, nil
 }
 
 // GetProfileByID retrieves a user's profile by their numeric REST ID.

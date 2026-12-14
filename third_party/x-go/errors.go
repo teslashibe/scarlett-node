@@ -170,7 +170,7 @@ func classifyXErrorCode(code int) error {
 		return ErrUnauthorized
 	case 34, 144:
 		return ErrNotFound
-	case 63:
+	case 63, 64:
 		return ErrSuspended
 	case 88:
 		return ErrRateLimited
