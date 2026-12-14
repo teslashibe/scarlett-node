@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.24",
+  "date": "2026-12-14",
+  "title": "Rest code-64 suspended X accounts and tolerate X search payload changes",
+  "highlights": [
+    "When X returns HTTP 403 code 64 on a suspended account, the account rests from all X reads for six hours with one clear node log line",
+    "X search result parsing ignores unknown fields and non-post timeline entries while naming the exact missing JSON path when required fields disappear",
+    "HTTP status refusals are no longer miscounted as response decode errors in diagnostics"
+  ]
+}
