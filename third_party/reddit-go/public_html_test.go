@@ -65,6 +65,18 @@ func TestParsePublicListingHTML(t *testing.T) {
 
 func publicHTMLTestClient(handler http.RoundTripper) *Client {
 	c := New(&Options{
+		Token:              "fixture-token",
+		Cookies:            map[string]string{"token_v2": "fixture-token", "reddit_session": "fixture-session"},
+		UserAgent:          "fixture-user-agent",
+		Transport:          handler,
+		PublicHTMLFallback: true,
+	})
+	c.minGap = 0
+	return c
+}
+
+func publicDefaultTestClient(handler http.RoundTripper) *Client {
+	c := New(&Options{
 		Token:     "fixture-token",
 		Cookies:   map[string]string{"token_v2": "fixture-token", "reddit_session": "fixture-session"},
 		UserAgent: "fixture-user-agent",
@@ -76,6 +88,68 @@ func publicHTMLTestClient(handler http.RoundTripper) *Client {
 
 func publicHTMLResponse(status int, body []byte) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(body)))}
+}
+
+func TestPublicHTMLFallbackClientIsOptIn(t *testing.T) {
+	bare := New(nil)
+	if bare.publicHTMLClient != bare.httpClient {
+		t.Fatal("default client built a separate public HTML transport")
+	}
+	enabled := New(&Options{PublicHTMLFallback: true})
+	if enabled.publicHTMLClient == enabled.httpClient {
+		t.Fatal("opted-in default client did not build the Chrome HTML transport")
+	}
+}
+
+func TestPublicReadsReturnJSON403ByDefault(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*Client) error
+	}{
+		{name: "search", call: func(c *Client) error {
+			_, err := c.Search("OpenAI", 25)
+			return err
+		}},
+		{name: "subreddit search", call: func(c *Client) error {
+			_, err := c.SearchInSubreddit("OpenAI", "OpenAI", 25)
+			return err
+		}},
+		{name: "hot", call: func(c *Client) error {
+			_, err := c.SubredditHot("OpenAI", 25)
+			return err
+		}},
+		{name: "new", call: func(c *Client) error {
+			_, err := c.SubredditNew("OpenAI", 25)
+			return err
+		}},
+		{name: "top", call: func(c *Client) error {
+			_, err := c.SubredditTop("OpenAI", 25)
+			return err
+		}},
+		{name: "rising", call: func(c *Client) error {
+			_, err := c.SubredditRising("OpenAI", 25)
+			return err
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var htmlRequests int
+			c := publicDefaultTestClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, ".json") {
+					return publicHTMLResponse(http.StatusForbidden, []byte("blocked")), nil
+				}
+				htmlRequests++
+				return publicHTMLResponse(http.StatusOK, nil), nil
+			}))
+			err := tc.call(c)
+			if err == nil || !strings.Contains(err.Error(), "unexpected status 403") {
+				t.Fatalf("error = %v, want JSON 403", err)
+			}
+			if htmlRequests != 0 {
+				t.Fatalf("HTML requests = %d, want 0", htmlRequests)
+			}
+		})
+	}
 }
 
 func TestSearchPublicHTMLFallback(t *testing.T) {

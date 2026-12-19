@@ -77,7 +77,7 @@ func searchQuery(query string, opts SearchOptions) url.Values {
 func (c *Client) fetchSearchPostsContext(ctx context.Context, path string) (*PostListing, error) {
 	body, err := c.publicGetContext(ctx, path)
 	if err != nil {
-		if isForbiddenReadError(err) {
+		if c.publicFallback(err) {
 			return c.searchPublicHTMLContext(ctx, path)
 		}
 		return nil, err

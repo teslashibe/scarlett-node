@@ -52,6 +52,18 @@ c := reddit.New(&reddit.Options{
 
 > The token is a JWT with full OAuth scopes. No app registration needed.
 
+### Optional public HTML fallback
+
+Public JSON reads return Reddit's 403 by default, without making an HTML request. To allow search, subreddit listings, post lookups, and comment reads to fall back to Reddit's server-rendered HTML pages after a 403, set `PublicHTMLFallback`:
+
+```go
+c := reddit.New(&reddit.Options{
+    PublicHTMLFallback: true,
+})
+```
+
+This option is off by default. When no proxy, custom HTTP client, or transport is configured, the HTML fallback uses a Chrome TLS fingerprint to pass Reddit's bot challenge.
+
 ---
 
 ## Quick Start
