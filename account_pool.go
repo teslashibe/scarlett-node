@@ -117,7 +117,7 @@ func (p *servicePool) initAccounts() {
 	if os.IsNotExist(e) {
 		return
 	}
-	if e != nil || json.Unmarshal(raw, &p.saved) != nil || p.saved == nil || len(p.saved) > 64 {
+	if e != nil || json.Unmarshal(raw, &p.saved) != nil || p.saved == nil || len(p.saved) > maxProviderAccounts*3 {
 		p.healthError = true
 		return
 	}
@@ -164,7 +164,7 @@ func (p *servicePool) saveHealth() {
 			delete(p.saved, key)
 		}
 	}
-	if len(p.saved) > 64 {
+	if len(p.saved) > maxProviderAccounts*3 {
 		p.healthError = true
 		return
 	}

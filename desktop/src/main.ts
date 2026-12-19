@@ -699,7 +699,7 @@ $("preferences-form").addEventListener("submit", event => {
   const webConcurrency = Number($<HTMLSelectElement>("web-concurrency").value);
   const webBrowserConcurrency = Number($<HTMLSelectElement>("web-browser-concurrency").value);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) { notice("Choose a local port between 1024 and 65535", true); return; }
-  if (!Number.isInteger(xConcurrency) || xConcurrency < 1 || xConcurrency > 8) { notice("Choose an X job limit between 1 and 8", true); return; }
+  if (!Number.isInteger(xConcurrency) || xConcurrency < 1 || xConcurrency > 8) { notice("Choose an X and Reddit job limit between 1 and 8", true); return; }
   if (!validWebConcurrency(webConcurrency)) { notice("Choose how many web pages to load at once", true); return; }
   if (!validWebBrowserConcurrency(webBrowserConcurrency)) { notice("Choose how many browser pages to load at once", true); return; }
   void act(async () => {

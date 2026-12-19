@@ -21,8 +21,8 @@ import (
 	"golang.org/x/term"
 )
 
-const maxProviderAccounts = 16
-const maxAccountsBytes = 16384
+const maxProviderAccounts = 32
+const maxAccountsBytes = 65536
 
 type providerAccount struct {
 	ID          string `json:"id"`

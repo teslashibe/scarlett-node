@@ -90,7 +90,7 @@ Headless: `scarlett-node update check [--json]`, `scarlett-node update apply [--
 
 ## Multiple local Codex and X accounts
 
-Services mode supports up to 16 accounts for each enabled provider. Set
+Services mode supports up to 32 accounts for each enabled provider. Set
 `SCARLETT_EXECUTOR=services` and select `SCARLETT_SERVICES=codex,x_read` as usual.
 `SCARLETT_CODEX_CONCURRENCY` and `SCARLETT_X_CONCURRENCY` remain the total
 per-service limits, each at most 32; each account has its own limit underneath
