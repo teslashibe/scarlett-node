@@ -26,7 +26,8 @@ import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import net from "node:net";
 import { pathToFileURL } from "node:url";
 import process from "node:process";
 import { promisify } from "node:util";
@@ -483,12 +484,77 @@ function webglSpoofInit() {
   try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
 }
 
-// openLoginSession returns { context, page, close }. With a profileKey and
-// PROFILE_BASE configured it launches a PERSISTENT per-user Chrome profile
-// (warmed cookies + a stable device identity); otherwise it falls back to an
-// ephemeral context. The webdriver flag is hidden in both cases; stealth
-// sessions additionally mask the SwiftShader WebGL renderer.
+// openCDPSession starts a dedicated persistent Chrome profile and attaches to
+// it through Chrome's supported DevTools protocol instead of Playwright's
+// launch flags. X's Castle flow currently rejects Playwright-launched Chrome
+// even when the same account works in an attached browser session.
+async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
+  const budget = currentLoginBudget();
+  const dir = profileKey && PROFILE_BASE
+    ? path.join(PROFILE_BASE, sanitizeProfileKey(profileKey))
+    : path.join(os.tmpdir(), `social-login-cdp-${crypto.randomUUID()}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const listener = net.createServer();
+  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const port = listener.address().port;
+  await new Promise(resolve => listener.close(resolve));
+  const args = [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${dir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+  ];
+  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
+  const executable = BROWSER_EXECUTABLE || (process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+  budget?.use("browser");
+  const child = spawn(executable, args, { detached: true, stdio: "ignore" });
+  let browser;
+  try {
+    const started = Date.now();
+    for (;;) {
+      budget?.check();
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+        if (response.ok) break;
+      } catch {}
+      if (Date.now() - started > 15000) throw new Error("Chrome CDP endpoint did not start");
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+    const context = browser.contexts()[0];
+    const session = trackSession({
+      context,
+      persistent: Boolean(profileKey && PROFILE_BASE),
+      rawClose: async () => {
+        await browser.close().catch(() => {});
+        child.kill("SIGTERM");
+      },
+    });
+    session.page = context.pages()[0] || await context.newPage();
+    return session;
+  } catch (error) {
+    if (browser) await browser.close().catch(() => {});
+    child.kill("SIGTERM");
+    throw error;
+  }
+}
+
+let cdpSessionOpener = openCDPSessionBrowser;
+
+// openLoginSession returns { context, page, close }. X uses a CDP-attached
+// browser; the other recipes use Playwright's persistent or ephemeral context.
 async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
+  if (stealth) return cdpSessionOpener({ proxyUrl, profileKey });
+  return openPlaywrightLoginSession({ proxyUrl, profileKey, stealth, loadCapsolverExt });
+}
+
+// With a profileKey and PROFILE_BASE this launches a PERSISTENT per-user
+// Chrome profile (warmed cookies + a stable device identity); otherwise it
+// falls back to an ephemeral context. The webdriver flag is hidden in both
+// cases; stealth sessions additionally mask the SwiftShader WebGL renderer.
+async function openPlaywrightLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
   const budget = currentLoginBudget();
   const options = () => ({
     ...launchOptions(proxyUrl, { stealth, loadCapsolverExt }),
@@ -522,7 +588,7 @@ async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCap
     budget?.check();
     const hideWebdriver = () => Object.defineProperty(navigator, "webdriver", { get: () => undefined });
     await session.context.addInitScript(hideWebdriver);
-    if (stealth && WEBGL_SPOOF) await session.context.addInitScript(webglSpoofInit);
+    if (stealth) await session.context.addInitScript(webglSpoofInit);
     session.page = session.context.pages()[0] || await session.context.newPage();
     budget?.check();
     return session;
@@ -898,9 +964,14 @@ function attachLoginMeta(out, { proxyUrl, status }) {
 // events. page.fill() sets the value without firing those, so the button stays
 // effectively dead. Clear first, then type.
 async function xType(locator, value) {
-  await locator.click({ timeout: 8000 }).catch(() => {});
-  try { await locator.fill(""); } catch {}
-  await locator.pressSequentially(value, { delay: 55 });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await locator.click({ timeout: 8000 });
+    await locator.page().waitForTimeout(200);
+    try { await locator.fill(""); } catch {}
+    await locator.pressSequentially(value, { delay: attempt === 0 ? 120 : 240 });
+    if (await locator.inputValue() === value) return;
+  }
+  throw new Error("X input did not accept the full value");
 }
 
 // humanWarm simulates a returning user idling on a page: small mouse moves,
@@ -2874,6 +2945,12 @@ export const __test = {
   harvestX,
   runProfileHarvest,
   openLoginSession,
+  openPlaywrightLoginSession,
+  setCDPSessionOpener(opener) {
+    const previous = cdpSessionOpener;
+    cdpSessionOpener = opener;
+    return () => { cdpSessionOpener = previous; };
+  },
   loginRedditViaCapSolver,
   xClick,
   launchPersistentContextWithRecovery,

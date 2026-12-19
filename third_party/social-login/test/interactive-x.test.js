@@ -11,6 +11,7 @@ process.env.SOCIAL_LOGIN_QUEUE_TIMEOUT_MS = "100";
 const { chromium } = await import("playwright");
 const { SocialLoginService } = await import("../src/service.js");
 const { __test: runtime } = await import("../src/runtime/legacy.js");
+runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...params, stealth: true }));
 const launch = chromium.launchPersistentContext.bind(chromium);
 const req = (key = "fixture") => ({ platform: "x", profile_key: key, username: "synthetic-user", password: "synthetic-password", operation_owner: "owner".repeat(10), connection_id: "connection", generation: "1", revision: "1", recovery_claim: "claim", budget: { max_browser_attempts: 1, max_credential_attempts: 1, max_solver_attempts: 0, deadline_at: new Date(Date.now()+40000).toISOString() } });
 const continuation = (input, challenge, code) => ({ ...input, username: "", password: "", challenge_id: challenge.id, verification_code: code, budget: { max_browser_attempts: 0, max_credential_attempts: 0, max_solver_attempts: 0 } });

@@ -11,6 +11,7 @@ process.env.RECAPTCHA_SOLVER_API_KEY = "test-only-not-a-provider-key";
 const { chromium } = await import("playwright");
 const { SocialLoginService } = await import("../src/service.js");
 const { __test: runtime } = await import("../src/runtime/legacy.js");
+runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...params, stealth: true }));
 const { LoginBudget, loginBudgetScope, currentLoginBudget } = await import("../src/runtime/login-budget.js");
 const { ChallengeStore } = await import("../src/runtime/challenges.js");
 const { FakeClock } = await import("./fake-clock.js");
