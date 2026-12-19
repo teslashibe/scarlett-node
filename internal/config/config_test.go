@@ -322,11 +322,13 @@ func TestXAndWebProxyStateFiles(t *testing.T) {
 	if got := XEgressProxyURL(dir); got != raw {
 		t.Fatal("login proxy URL changed", got)
 	}
-	if err := os.Chmod(filepath.Join(dir, "x-egress-proxy"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if got := XEgressProxyURL(dir); got != "" {
-		t.Fatal("shared proxy file was accepted")
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(filepath.Join(dir, "x-egress-proxy"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := XEgressProxyURL(dir); got != "" {
+			t.Fatal("shared proxy file was accepted")
+		}
 	}
 	t.Setenv("SCARLETT_X_EGRESS_PROXY", "http://user:secret@proxy.example:8080/path")
 	if _, err := Load(); err == nil || strings.Contains(err.Error(), "secret") {
