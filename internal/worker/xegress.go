@@ -34,10 +34,9 @@ func xProxyFor(p *config.WebProxy) *xProxyInput {
 }
 
 // xEgressTransport dials every unproven X request (session validation,
-// bootstrap pages, main.js) through the operator's X egress proxy. Keep-alives
-// are off so each request opens its own tunnel: a rotating residential
-// endpoint then assigns a new exit address to each request rather than
-// pinning every read to the first connection's address.
+// bootstrap pages, main.js) through the operator's X egress proxy. Normal
+// keep-alive reuse lets a warm client finish its validation and bootstrap
+// without needless new tunnels or avoidable exit rotation.
 func xEgressTransport(p *config.WebProxy) http.RoundTripper {
 	if p == nil {
 		return nil
@@ -48,6 +47,5 @@ func xEgressTransport(p *config.WebProxy) http.RoundTripper {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = http.ProxyURL(u)
-	transport.DisableKeepAlives = true
 	return transport
 }
