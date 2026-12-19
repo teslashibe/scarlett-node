@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use super::{node, ot::NodeOt, record, tag, verifier::{self, Failure}, wire};
-use crate::xpolicy;
+use crate::{redditpolicy, xpolicy};
 
 pub(crate) const AUTH: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -84,7 +84,7 @@ async fn server_closing(response: Vec<u8>, mut config: impl FnMut(&mut rustls::S
     let leaf_key = KeyPair::generate().unwrap();
     // Many names make the certificate record larger than the TLS library takes
     // in one read, as X's real chain is.
-    let names = std::iter::once(xpolicy::HOST.to_owned()).chain((0..160).map(|i| format!("alternate-name-{i:03}.fixture.example"))).collect::<Vec<_>>();
+    let names = [xpolicy::HOST, redditpolicy::WWW_HOST, redditpolicy::OAUTH_HOST].into_iter().map(str::to_owned).chain((0..160).map(|i| format!("alternate-name-{i:03}.fixture.example"))).collect::<Vec<_>>();
     let leaf = CertificateParams::new(names).unwrap().signed_by(&leaf_key, &ca, &ca_key).unwrap();
     assert!(leaf.der().len() > 5000);
     let mut roots = RootCertStore::empty();
@@ -300,6 +300,37 @@ async fn honest_session_proves_the_read_and_the_verifier_never_sees_a_secret() {
     for secret in [AUTH.as_bytes(), csrf().as_bytes(), &AUTH.as_bytes()[..8], &csrf().as_bytes()[..8]] {
         assert!(!seen.windows(secret.len()).any(|w| w == secret), "a secret reached the verifier");
     }
+}
+
+#[tokio::test]
+async fn honest_reddit_session_binds_the_public_read_and_hides_all_session_secrets() {
+    let raw = b"GET /search.json?limit=2&q=rust&raw_json=1 HTTP/1.1\r\nHost: www.reddit.com\r\nAuthorization: Bearer OAUTH_SECRET\r\nCookie: token_v2=TOKEN_SECRET; edgebucket=PUBLIC; reddit_session=SESSION_SECRET\r\nConnection: close\r\n\r\n".to_vec();
+    let body = r#"{"kind":"Listing","data":{"after":"t3_next","children":[]}}"#;
+    let reddit_response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+    let server = server(reddit_response.clone(), |_| {}).await;
+    let seen_by_verifier = Arc::new(Mutex::new(Vec::new()));
+    let log = seen_by_verifier.clone();
+    let (node_end, verifier_end) = link(move |from_node, _, payload| {
+        if from_node {
+            log.lock().unwrap().extend_from_slice(payload);
+        }
+        Verdict::Pass
+    });
+    let tcp = TcpStream::connect(server.addr).await.unwrap();
+    let raw_at_node = raw.clone();
+    let node = tokio::spawn(async move { node::session(node_end, tcp, &raw_at_node, redditpolicy::WWW_HOST).await });
+    let outcome = within(verifier::run(&mut verifier::Conn::new(verifier_end), verifier::tls_config(server.roots).unwrap(), redditpolicy::WWW_HOST, verifier::authorize_reddit)).await.unwrap();
+    assert_eq!(server.seen.lock().unwrap().as_deref(), Some(&raw[..]));
+    assert_eq!(outcome.received, reddit_response);
+    assert_eq!(within(node).await.unwrap().unwrap(), reddit_response);
+    assert_eq!(outcome.hidden.len(), 3);
+    let exchange = redditpolicy::check(redditpolicy::WWW_HOST, &outcome.sent, &outcome.hidden, &outcome.received, &[]).unwrap();
+    assert_eq!(redditpolicy::outcome(&exchange), (true, vec!["t3_next".into()]));
+    let seen = seen_by_verifier.lock().unwrap();
+    for secret in ["OAUTH_SECRET", "TOKEN_SECRET", "SESSION_SECRET"] {
+        assert!(!seen.windows(secret.len()).any(|window| window == secret.as_bytes()), "{secret} reached the verifier");
+    }
+    assert!(seen.windows(b"edgebucket=PUBLIC".len()).any(|window| window == b"edgebucket=PUBLIC"));
 }
 
 #[tokio::test]

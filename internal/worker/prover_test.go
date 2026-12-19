@@ -30,6 +30,9 @@ func TestMain(m *testing.M) {
 	if strings.HasPrefix(mode, "web") {
 		fakeWebProver(mode)
 	}
+	if strings.HasPrefix(mode, "reddit") {
+		fakeRedditProver(mode)
+	}
 	if strings.HasPrefix(mode, "x") {
 		fakeXProver(mode)
 	}

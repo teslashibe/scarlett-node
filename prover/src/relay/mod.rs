@@ -52,6 +52,7 @@ pub mod wire;
 
 /// Proof policy a relay job must name.
 pub const POLICY: &str = "x-relay-v1";
+pub const REDDIT_POLICY: &str = "reddit-relay-v1";
 pub const VERSION: u8 = 1;
 /// The relay transport every session declares in its hello. With 2 the
 /// verifier may keep a web session's connection for the supplier's next
@@ -61,4 +62,6 @@ pub const TRANSPORT: u8 = 2;
 pub const MAX_REQUEST: usize = (1 << 14) - 1;
 pub const MAX_RECORD: usize = MAX_REQUEST + 1;
 /// The hidden values the X policy allows: auth_token, ct0, kdt and the CSRF header.
-pub const MAX_HIDDEN_BITS: usize = 8 * (64 + 160 + 64 + 160);
+/// Hidden values are bounded by the largest Reddit bearer or session cookie;
+/// this also covers every hidden value X relay allows.
+pub const MAX_HIDDEN_BITS: usize = 8 * MAX_REQUEST;
