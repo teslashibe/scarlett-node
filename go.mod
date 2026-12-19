@@ -40,5 +40,8 @@ require (
 	google.golang.org/protobuf v1.36.8 // indirect
 )
 
-// Private runtime snapshot; source hashes are in third_party/x-go/UPSTREAM.json.
+// Private runtime snapshots; source hashes are in third_party/x-go/UPSTREAM.json
+// and third_party/reddit-go/UPSTREAM.json.
 replace github.com/teslashibe/x-go v1.18.8 => ./third_party/x-go
+
+replace github.com/teslashibe/reddit-go v1.11.2-0.20261219220519-38d878b14056 => ./third_party/reddit-go

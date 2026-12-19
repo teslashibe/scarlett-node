@@ -231,7 +231,7 @@ SIGTERM and Ctrl-C (goodbye `signal`), and the desktop app closing the owner pip
 
 Current gaps against [issue #1](https://github.com/teslashibe/scarlett-node/issues/1): committed job identities are not cryptographically verified against the Solana program. Dynamic capacity and independent tokenization remain incomplete. The node emits no rewardable report for missing usage, model mismatch, invalid finish reason or expired lease. Usage constraints are checked after inference, rather than imposing an upstream spending ceiling. TLSNotary still needs an authorized provider login and coordinator-run verifier. The unpaid Docker fixture remains separate from the points-only community product.
 
-Builds use the pinned private x-go runtime snapshot in `third_party/x-go`, with source hashes recorded in `UPSTREAM.json`. Hosted CI and Docker builds need no GitHub credential for it. The command and MCP adapters are outside this snapshot. The gateway remains the public pinned module in go.mod.
+Builds use the pinned private x-go and reddit-go source snapshots in `third_party/x-go` and `third_party/reddit-go`, with source hashes recorded in `UPSTREAM.json`. Hosted CI and Docker builds need no GitHub credential for them. The X command and MCP adapters are outside the x-go snapshot; reddit-go's complete source and fixtures are included. The gateway remains the public pinned module in go.mod.
 
 ## Prototype funding evidence
 
