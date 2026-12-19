@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.25",
+  "date": "2026-12-19",
+  "title": "Residential proxy routing for X and web",
+  "highlights": [
+    "Route X logins, validation and both proof modes through a residential HTTP CONNECT proxy, with private desktop state-file configuration",
+    "Route desktop web traffic through a private proxy file and register up to 16 accounts per provider",
+    "Report per-operation X availability on legacy nodes so a search pause leaves other eligible reads visible"
+  ]
+}
