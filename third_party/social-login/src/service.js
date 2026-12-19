@@ -1,4 +1,4 @@
-import { __test as defaultRuntime, hasBrowserLoginRecipe } from "./runtime/legacy.js";
+import { __test as defaultRuntime, hasBrowserLoginRecipe, hasBrowserSignupRecipe } from "./runtime/legacy.js";
 import { ServiceError, statusForLogin } from "./http/errors.js";
 import { ProfileLocks, ProfileStore } from "./runtime/profiles.js";
 import { parseProxyURL } from "./proxy/parse.js";
@@ -35,7 +35,7 @@ export class SocialLoginService {
   }
 
   capabilities() {
-    return { recovery_budget: 1, profile_harvest: ["x", "reddit"], interactive_x: 1 };
+    return { recovery_budget: 1, profile_harvest: ["x", "reddit"], interactive_x: 1, account_signup: 1, signup_platforms: ["x", "reddit"] };
   }
 
   health() {
@@ -79,6 +79,71 @@ export class SocialLoginService {
     } finally {
       await budget.dispose();
       this.#budgets.delete(budget);
+    }
+  }
+
+  async signup(request, signal) {
+    const budget = new LoginBudget({ ...request.budget, max_solver_attempts: request.budget?.max_solver_attempts ?? 20 }, [signal], Infinity, { solver: 20 });
+    this.#budgets.add(budget);
+    try {
+      const response = await loginBudgetScope.run(budget, () => this.#signup(request, budget));
+      response.result.attempts = { ...budget.attempts };
+      response.result.deadline_at = new Date(budget.deadline).toISOString();
+      return response;
+    } catch (error) {
+      if (error instanceof ServiceError || error?.name === "AdmissionError") {
+        error.details = { attempts: { ...budget.attempts }, deadline_at: new Date(budget.deadline).toISOString() };
+        throw error;
+      }
+      const result = {
+        ok: false,
+        failureType: isHardProxyTunnelError(error?.message) ? "proxy_error" : "signup_failed",
+        retryable: true,
+        attempts: { ...budget.attempts },
+        deadline_at: new Date(budget.deadline).toISOString(),
+      };
+      this.#runtime.attachLoginMeta(result, { proxyUrl: request.proxy_url, status: 503 });
+      return { status: 503, result };
+    } finally {
+      await budget.dispose();
+      this.#budgets.delete(budget);
+    }
+  }
+
+  async #signup(request, budget) {
+    const signal = budget.signal;
+    budget.check();
+    if (this.#draining) throw new ServiceError("shutting_down", "service is shutting down", 503);
+    const platform = String(request.platform || "");
+    const profileKey = String(request.profile_key || "");
+    if (!hasBrowserSignupRecipe(platform)) {
+      throw new ServiceError("unsupported_platform", `unsupported signup platform: ${platform}`, 400);
+    }
+    if (!profileKey) throw new ServiceError("invalid_request", "profile_key is required for signup", 400);
+    const proxy = parseProxyURL(request.proxy_url);
+    if (!proxy) throw new ServiceError("invalid_request", "a sticky proxy_url is required for signup", 400);
+    if (!String(request.proxy_lease || "")) {
+      throw new ServiceError("invalid_request", "proxy_lease is required for signup", 400);
+    }
+    if (this.#challenges.hasProfile(platform, profileKey) || this.#browserHolds.hasProfile(platform, profileKey)) {
+      throw new ServiceError("profile_busy", "profile is awaiting challenge continuation", 409);
+    }
+    let releaseProfile;
+    const session = Symbol("signup");
+    try {
+      releaseProfile = this.#locks.acquire(platform, profileKey);
+      await this.#profiles.admit(platform, profileKey);
+      budget.check();
+      const operation = this.#runtime.runBrowserSignup(platform, {}, proxy.url, profileID(platform, profileKey), signal);
+      this.#sessions.set(session, operation);
+      const result = await operation;
+      budget.check();
+      this.#runtime.attachLoginMeta(result, { proxyUrl: request.proxy_url, status: statusForLogin(result) });
+      if (result.ok) this.#profiles.touch(platform, profileKey);
+      return { status: statusForLogin(result), result };
+    } finally {
+      this.#sessions.delete(session);
+      releaseProfile?.();
     }
   }
 

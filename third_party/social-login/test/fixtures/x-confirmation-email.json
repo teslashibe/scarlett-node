@@ -1,0 +1,5 @@
+{
+  "from": {"address": "info@twitter.com"},
+  "subject": "Confirm your X account",
+  "html": ["<a href=\"https://x.com/i/flow/signup?confirmation_token=abc123\">Confirm your account</a>"]
+}

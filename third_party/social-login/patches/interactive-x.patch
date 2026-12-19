@@ -1,3 +1,14 @@
+--- a/package.json
++++ b/package.json
+@@ -7,7 +7,7 @@
+   "main": "src/server.js",
+   "scripts": {
+     "start": "node src/server.js",
+-    "check": "node --check src/server.js && node --check src/service.js && node --check src/runtime/legacy.js && node --check src/runtime/login-budget.js && node --check src/runtime/challenges.js && node --check src/runtime/browser-holds.js && node --check src/runtime/clock.js && node --check src/runtime/profiles.js && node --check src/platforms/registry.js",
++    "check": "node --check src/server.js && node --check src/service.js && node --check src/runtime/legacy.js && node --check src/runtime/login-budget.js && node --check src/runtime/challenges.js && node --check src/runtime/browser-holds.js && node --check src/runtime/clock.js && node --check src/runtime/profiles.js && node --check src/platforms/registry.js && node --check src/email/mailtm.js && node --check src/email/proxy-fetch.js && node --check src/signup/signup.js && node --check src/signup/state.js && node --check src/proxy/bridge.js && node --check src/platforms/reddit-native-captcha.js",
+     "test": "node --test"
+   },
+   "engines": {
 --- a/src/runtime/browser-holds.js
 +++ b/src/runtime/browser-holds.js
 @@ -41,7 +41,7 @@
@@ -12,7 +23,7 @@
 @@ -77,6 +77,10 @@
      }
    }
- 
+
 +  hasOwner(ownerToken) {
 +    return this.#holds.has(ownerToken);
 +  }
@@ -34,7 +45,7 @@
 @@ -31,7 +31,7 @@
      this.#clock = clock;
    }
- 
+
 -  create(identity, credentials, result, deadline = Infinity) {
 +  create(identity, credentials, result, deadline = Infinity, budgetState) {
      if (this.#closed) throw new ServiceError("shutting_down", "service is shutting down", 503);
@@ -50,7 +61,23 @@
        attempts: prior?.attempts || 0,
 --- a/src/runtime/legacy.js
 +++ b/src/runtime/legacy.js
-@@ -37,6 +37,7 @@
+@@ -26,17 +26,22 @@
+ import crypto from "node:crypto";
+ import fs from "node:fs";
+ import path from "node:path";
+-import { execFile } from "node:child_process";
++import { execFile, spawn } from "node:child_process";
++import net from "node:net";
+ import { pathToFileURL } from "node:url";
+ import process from "node:process";
+ import { promisify } from "node:util";
+ import os from "node:os";
+ import { chromium } from "playwright";
+ import { currentLoginBudget, credentialSubmission, loginSleep } from "./login-budget.js";
++import { AccountSignup } from "../signup/signup.js";
++import { startCDPProxyBridge } from "../proxy/bridge.js";
++import { clearRedditNativeCaptcha } from "../platforms/reddit-native-captcha.js";
+
  const PORT = parseInt(process.env.PORT || "8090", 10);
  const HEADLESS = String(process.env.CAP_HEADLESS || "true") !== "false";
  const BROWSER_CHANNEL = (process.env.CAP_BROWSER_CHANNEL || "").trim();
@@ -58,26 +85,26 @@
  const envInt = (name, fallback, min = 1) =>
    Math.max(min, parseInt(process.env[name] || String(fallback), 10) || fallback);
  const MAX_SESSIONS = envInt("SOCIAL_LOGIN_MAX_CONCURRENCY", 4);
-@@ -54,6 +55,8 @@
+@@ -54,6 +59,8 @@
  let drainPromise = null;
  let activeAdmissions = 0;
  const admissionQueue = [];
 +// Versioned service holds retain the same capacity charge while awaiting a code.
 +const serviceHolds = new Set();
  const trackedSessions = new Set();
- 
+
  function telemetry(event, data = {}) {
-@@ -77,7 +80,7 @@
+@@ -77,7 +84,7 @@
  }
- 
+
  function dispatchAdmissions() {
 -  while (accepting && activeAdmissions + challengeHolds.size < MAX_SESSIONS && admissionQueue.length) {
 +  while (accepting && activeAdmissions + challengeHolds.size + serviceHolds.size < MAX_SESSIONS && admissionQueue.length) {
      const item = admissionQueue.shift();
      clearTimeout(item.timer);
      if (item.cancelled()) {
-@@ -96,7 +99,7 @@
- 
+@@ -96,7 +103,7 @@
+
  function acquireAdmission(cancelled = () => false, signal) {
    if (!accepting) return Promise.reject(new AdmissionError("shutting_down", "service is shutting down"));
 -  if (activeAdmissions + challengeHolds.size < MAX_SESSIONS) {
@@ -85,7 +112,7 @@
      activeAdmissions++;
      return Promise.resolve(releaseAdmission);
    }
-@@ -127,7 +130,12 @@
+@@ -127,7 +134,12 @@
  // A verification resume reuses a browser already counted in challengeHolds.
  // Claim that exact hold before considering general capacity; callers without
  // the matching platform/profile key still use the normal FIFO admission path.
@@ -99,7 +126,7 @@
    const held = verificationCode ? takeChallengeHold(platform, profileKey) : null;
    if (held) {
      // Transfer the capacity charge from the parked-hold bucket to the active
-@@ -296,7 +304,7 @@
+@@ -296,7 +308,7 @@
  // and the version tracks Chrome automatically. See #444 follow-up (X detection).
  const UA =
    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
@@ -107,8 +134,98 @@
 +const CONTEXT_OPTS = (BROWSER_CHANNEL || BROWSER_EXECUTABLE)
    ? { viewport: { width: 1280, height: 900 }, locale: "en-US" }
    : { userAgent: UA, viewport: { width: 1280, height: 900 }, locale: "en-US" };
- 
-@@ -484,6 +492,7 @@
+
+@@ -475,15 +487,92 @@
+   try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
+ }
+
+-// openLoginSession returns { context, page, close }. With a profileKey and
+-// PROFILE_BASE configured it launches a PERSISTENT per-user Chrome profile
+-// (warmed cookies + a stable device identity); otherwise it falls back to an
+-// ephemeral context. The webdriver flag is hidden in both cases; stealth
+-// sessions additionally mask the SwiftShader WebGL renderer.
++// openCDPSession starts a dedicated persistent Chrome profile and attaches to
++// it through Chrome's supported DevTools protocol instead of Playwright's
++// launch flags. X's Castle flow currently rejects Playwright-launched Chrome
++// even when the same account works in an attached browser session.
++async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
++  const budget = currentLoginBudget();
++  const dir = profileKey && PROFILE_BASE
++    ? path.join(PROFILE_BASE, sanitizeProfileKey(profileKey))
++    : path.join(os.tmpdir(), `social-login-cdp-${crypto.randomUUID()}`);
++  fs.mkdirSync(dir, { recursive: true });
++  const listener = net.createServer();
++  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
++  const port = listener.address().port;
++  await new Promise(resolve => listener.close(resolve));
++  const args = [
++    `--remote-debugging-port=${port}`,
++    `--user-data-dir=${dir}`,
++    "--no-first-run",
++    "--no-default-browser-check",
++  ];
++  let proxyBridge;
++  if (proxyUrl) {
++    const parsedProxy = new URL(proxyUrl);
++    if (parsedProxy.username || parsedProxy.password) {
++      proxyBridge = await startCDPProxyBridge(proxyUrl);
++      args.push(`--proxy-server=${proxyBridge.url}`);
++    } else {
++      args.push(`--proxy-server=${proxyUrl}`);
++    }
++  }
++  const executable = BROWSER_EXECUTABLE || (process.platform === "darwin"
++    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
++    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
++  budget?.use("browser");
++  const child = spawn(executable, args, { detached: true, stdio: "ignore" });
++  let browser;
++  try {
++    const started = Date.now();
++    for (;;) {
++      budget?.check();
++      try {
++        const response = await fetch(`http://127.0.0.1:${port}/json/version`);
++        if (response.ok) break;
++      } catch {}
++      if (Date.now() - started > 15000) throw new Error("Chrome CDP endpoint did not start");
++      await new Promise(resolve => setTimeout(resolve, 200));
++    }
++    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
++    const context = browser.contexts()[0];
++    const session = trackSession({
++      context,
++      persistent: Boolean(profileKey && PROFILE_BASE),
++      rawClose: async () => {
++        await browser.close().catch(() => {});
++        child.kill("SIGTERM");
++        await proxyBridge?.close();
++      },
++    });
++    session.page = context.pages()[0] || await context.newPage();
++    return session;
++  } catch (error) {
++    if (browser) await browser.close().catch(() => {});
++    child.kill("SIGTERM");
++    await proxyBridge?.close();
++    throw error;
++  }
++}
++
++let cdpSessionOpener = openCDPSessionBrowser;
++
++// openLoginSession returns { context, page, close }. X uses a CDP-attached
++// browser; the other recipes use Playwright's persistent or ephemeral context.
+ async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
++  if (stealth) return cdpSessionOpener({ proxyUrl, profileKey });
++  return openPlaywrightLoginSession({ proxyUrl, profileKey, stealth, loadCapsolverExt });
++}
++
++// With a profileKey and PROFILE_BASE this launches a PERSISTENT per-user
++// Chrome profile (warmed cookies + a stable device identity); otherwise it
++// falls back to an ephemeral context. The webdriver flag is hidden in both
++// cases; stealth sessions additionally mask the SwiftShader WebGL renderer.
++async function openPlaywrightLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
    const budget = currentLoginBudget();
    const options = () => ({
      ...launchOptions(proxyUrl, { stealth, loadCapsolverExt }),
@@ -116,7 +233,16 @@
      timeout: budget ? budget.timeout(30_000) : 30_000,
    });
    const launch = async (fn) => {
-@@ -787,6 +796,10 @@
+@@ -513,7 +602,7 @@
+     budget?.check();
+     const hideWebdriver = () => Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+     await session.context.addInitScript(hideWebdriver);
+-    if (stealth && WEBGL_SPOOF) await session.context.addInitScript(webglSpoofInit);
++    if (stealth) await session.context.addInitScript(webglSpoofInit);
+     session.page = session.context.pages()[0] || await session.context.newPage();
+     budget?.check();
+     return session;
+@@ -787,6 +876,10 @@
  // explicitly so the caller can tell the user to retry later instead of
  // surfacing a generic credential failure.
  const X_RATE_LIMIT_RE = /temporarily limited your login|try again later/i;
@@ -127,7 +253,25 @@
  // X's new-device confirmation-code screen. Detected by on-screen copy so the
  // challenge is recognized even when the input selector varies by flow variant.
  const X_CODE_CHALLENGE_RE = /security code|sent you a code|enter the code|confirmation code|check your email|we sent|verification code/i;
-@@ -918,12 +931,64 @@
+@@ -885,9 +978,14 @@
+ // events. page.fill() sets the value without firing those, so the button stays
+ // effectively dead. Clear first, then type.
+ async function xType(locator, value) {
+-  await locator.click({ timeout: 8000 }).catch(() => {});
+-  try { await locator.fill(""); } catch {}
+-  await locator.pressSequentially(value, { delay: 55 });
++  for (let attempt = 0; attempt < 2; attempt++) {
++    await locator.click({ timeout: 8000 });
++    await locator.page().waitForTimeout(200);
++    try { await locator.fill(""); } catch {}
++    await locator.pressSequentially(value, { delay: attempt === 0 ? 120 : 240 });
++    if (await locator.inputValue() === value) return;
++  }
++  throw new Error("X input did not accept the full value");
+ }
+
+ // humanWarm simulates a returning user idling on a page: small mouse moves,
+@@ -918,12 +1016,64 @@
  // base page outside #layers — scoping only to the modal there silently finds
  // nothing, so the step is skipped and the login stalls. Returns null if neither
  // scope yields a visible field within the timeouts.
@@ -194,9 +338,9 @@
 +  }
 +  throw new Error(flowFailed ? "X sign-in page kept failing to load" : "username field not found");
  }
- 
+
  // xClick clicks the first enabled button in `scope` matching any pattern,
-@@ -936,7 +1001,7 @@
+@@ -936,7 +1086,7 @@
      for (const re of patterns) {
        const btn = root.getByRole("button", { name: re }).first();
        if (await btn.count().catch(() => 0)) {
@@ -205,13 +349,27 @@
          beforeSubmit();
          try { await btn.click({ timeout: 8000 }); return true; } catch { currentLoginBudget()?.check(); }
        }
-@@ -996,13 +1061,15 @@
+@@ -996,17 +1146,35 @@
    }
  }
- 
+
 -async function loginX({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
 -  const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey, stealth: true });
 -  const capturedUserAgent = await page.evaluate(() => navigator.userAgent).catch(() => "");
++function xProfileWarmedRecently(profileKey) {
++  if (!profileKey || !PROFILE_BASE) return false;
++  try {
++    const metadata = JSON.parse(fs.readFileSync(path.join(PROFILE_BASE, sanitizeProfileKey(profileKey), ".social-login-profile.json"), "utf8"));
++    const created = Date.parse(metadata.created_at);
++    // smore-agents reuses a warmed profile for 24h. Give each profile one
++    // initial warm-up, then do not repeat that automated home-page visit on
++    // every cooldown retry. created_at is stable; last_used_at is not.
++    return Number.isFinite(created) && Date.now() - created >= 10 * 60 * 1000;
++  } catch {
++    return false;
++  }
++}
++
 +async function loginX({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey) {
 +  if (challengeHold) return finishXLogin(challengeHold, verificationCode, proxyUrl);
 +  if (verificationCode) throw new Error("challenge browser is required for code continuation");
@@ -223,13 +381,23 @@
 -  let needsVerification = false;
 +  let handedOff = false;
    try {
-     // Warm a persistent profile first: visiting x.com logged-out lets cf_clearance
-     // and the Castle device identity accrue so the subsequent login looks like a
-@@ -1015,7 +1082,13 @@
+-    // Warm a persistent profile first: visiting x.com logged-out lets cf_clearance
+-    // and the Castle device identity accrue so the subsequent login looks like a
+-    // returning user rather than a cold automation session. X's anti-bot edge
++    // Warm each persistent profile once: visiting x.com logged-out lets
++    // cf_clearance and the Castle device identity accrue so the subsequent login
++    // looks like a returning user rather than a cold automation session. Later
++    // retries skip this visit for 10 minutes (smore-agents reuses warmth for 24h).
++    // X's anti-bot edge
+     // shows "We've temporarily limited your login" at the username step when the
+     // session looks freshly automated (no warm cookies, instant deep-link to the
+     // login flow, no human input cadence). To get past it we (1) dwell on the
+@@ -1015,8 +1183,14 @@
      // "Sign in" affordance like a human, falling back to a direct nav only if the
      // link can't be found.
      let reachedLogin = false;
 -    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+-    await humanWarm(page);
 +    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: currentLoginBudget()?.timeout(60000) ?? 60000 });
 +    const existing = await context.cookies(["https://x.com"]);
 +    if (existing.some(c => c.name === "auth_token") && existing.some(c => c.name === "ct0") &&
@@ -237,10 +405,11 @@
 +      handedOff = true;
 +      return await finishXLogin(session, "", proxyUrl);
 +    }
-     await humanWarm(page);
- 
++    if (!xProfileWarmedRecently(profileKey)) await humanWarm(page);
+
      // Try to enter the flow organically via the "Sign in" link/button.
-@@ -1048,20 +1121,9 @@
+     for (const re of [/^sign in$/i, /^log in$/i]) {
+@@ -1048,20 +1222,9 @@
      // Step 1 — username/email. The current flow redirects to
      // /i/jf/onboarding/web and labels the field name="username_or_email"; older
      // variants use name="text". Accept both.
@@ -264,18 +433,18 @@
      // Small human beat before the first keystroke so the username step isn't
      // entered the instant the field renders.
      await page.mouse.move(200 + Math.random() * 300, 200 + Math.random() * 200, { steps: 5 }).catch(() => {});
-@@ -1070,6 +1132,7 @@
+@@ -1070,6 +1233,7 @@
      await xClick(page, modal, [/^next$/i, /^continue$/i, /^log in$/i]);
      await page.waitForTimeout(2500);
- 
+
 +    if (X_FLOW_ERROR_RE.test(await bodyText())) throw new Error("X sign-in page failed to load the password step");
      let limited = X_RATE_LIMIT_RE.test(await bodyText());
- 
+
      // Optional interstitial: X asks to re-enter the username/email/phone to
-@@ -1099,98 +1162,79 @@
+@@ -1099,98 +1263,79 @@
        limited = limited || X_RATE_LIMIT_RE.test(await bodyText());
      }
- 
+
 -    // Step 3 — challenge: X interposes a confirmation-code step after the
 -    // password for logins from a new device/IP (the warmed residential egress
 -    // looks unfamiliar to a brand-new account). It renders an
@@ -440,8 +609,113 @@
 +    if (!parked) await close();
    }
  }
- 
-@@ -2664,8 +2708,8 @@
+
+@@ -2259,6 +2404,11 @@
+   Math.max(1, parseInt(process.env.REDDIT_CAPSOLVER_ATTEMPTS || "3", 10) || 3),
+ );
+
++function normalizeRedditUsername(value) {
++  // Spreadsheet exports often prefix usernames with an Excel text marker.
++  return String(value || "").trim().replace(/^'+/, "");
++}
++
+ function redditCookieMap(cookies) {
+   const map = {};
+   for (const c of cookies) {
+@@ -2281,12 +2431,81 @@
+   };
+ }
+
+-async function capsolverSolveRedditEnterprise() {
++function redditPreloginCaptchaForm({ expectedSitekey, expectedWebsiteURL, expectedFormAction, expectedBinding, matchResponse, nativeFence, token, inspect = false } = {}) {
++  const reject = reason => inspect ? { form: null, diagnostic: { reason } } : null;
++  if (location.origin !== "https://www.reddit.com" || !["/login/", "/register/"].includes(location.pathname)) return reject("location_unsupported");
++  if (document.forms.length !== 1) return reject("form_count_unsupported");
++  if (expectedWebsiteURL && location.href !== expectedWebsiteURL) return reject("page_changed");
++  const websiteURL = location.href;
++  const form = document.forms[0];
++  const widgets = form.querySelectorAll("[data-sitekey]");
++  const widget = widgets[0];
++  const action = new URL(form.action, location.href);
++  if (expectedFormAction && action.href !== expectedFormAction) return reject("action_changed");
++  const response = form.querySelector('textarea[name="g-recaptcha-response"]');
++  const sitekey = widget?.getAttribute("data-sitekey") || "";
++  if (form.method !== "post" || action.origin !== "https://www.reddit.com" || !["/login/", "/register/"].includes(action.pathname) ||
++    form.onsubmit || form.hasAttribute("onsubmit") || widgets.length !== 1 || widget?.getAttribute("data-callback") !== "submit" ||
++    widget?.hasAttribute("data-s") || !/^[A-Za-z0-9_-]{20,100}$/.test(sitekey) || expectedSitekey && sitekey !== expectedSitekey) return reject("form_unsupported");
++  const captured = { sitekey, websiteURL, formAction: action.href };
++  if (!response) return inspect ? { form: null, pendingForm: captured, diagnostic: { reason: "response_missing" } } : null;
++  if (form.elements.length !== 1 || form.elements[0] !== response) return reject("controls_unsupported");
++  if (expectedBinding && (expectedBinding.form !== form || expectedBinding.response !== response || expectedBinding.widget !== widget)) return reject("form_changed");
++  if (matchResponse !== undefined && (typeof matchResponse !== "string" || response.value !== matchResponse)) return reject("response_changed");
++  const currentMatches = value => location.href === websiteURL && document.forms.length === 1 && document.forms[0] === form &&
++    form.method === "post" && new URL(form.action, location.href).href === action.href && !form.onsubmit && !form.hasAttribute("onsubmit") &&
++    form.elements.length === 1 && form.elements[0] === response && response.form === form && response.name === "g-recaptcha-response" &&
++    response.value === value && form.querySelectorAll("[data-sitekey]").length === 1 && form.querySelector("[data-sitekey]") === widget &&
++    widget.getAttribute("data-sitekey") === sitekey && widget.getAttribute("data-callback") === "submit" && !widget.hasAttribute("data-s");
++  if (nativeFence) {
++    if (!/^[A-Za-z0-9_]{20,100}$/.test(nativeFence.name) || typeof nativeFence.nonce !== "string" ||
++      typeof window[nativeFence.name] !== "function" || Object.hasOwn(form, "submit")) return reject("fence_unsupported");
++    const nativeSubmit = HTMLFormElement.prototype.submit;
++    const notify = window[nativeFence.name];
++    let attempts = 0;
++    const fencedSubmit = function () {
++      attempts++;
++      const value = response.value;
++      const accepted = this === form && attempts === 1 && /^[A-Za-z0-9_.-]{20,16384}$/.test(value) && currentMatches(value);
++      void notify({ nonce: nativeFence.nonce, accepted, token: accepted ? value : "" }).catch(() => {});
++      if (accepted) nativeSubmit.call(form);
++    };
++    Object.defineProperty(form, "submit", { value: fencedSubmit });
++    form.addEventListener("submit", event => {
++      event.preventDefault();
++      event.stopImmediatePropagation();
++      fencedSubmit.call(form);
++    }, { capture: true });
++  }
++  if (token) {
++    response.value = token;
++    response.dispatchEvent(new Event("input", { bubbles: true }));
++    response.dispatchEvent(new Event("change", { bubbles: true }));
++    if (!currentMatches(token)) {
++      response.value = "";
++      return reject("form_changed");
++    }
++    HTMLFormElement.prototype.submit.call(form);
++  }
++  return inspect ? { form: captured, diagnostic: { reason: "form_matched" } } : captured;
++}
++
++async function clearRedditPreloginCaptcha(context, page) {
++  const challenge = await page.evaluate(redditPreloginCaptchaForm, { inspect: true });
++  if (!challenge?.form) return false;
++  return clearRedditNativeCaptcha(context, page, challenge.form, {
++    formGuard: redditPreloginCaptchaForm,
++    apiKey: CAPSOLVER_API_KEY,
++    timeoutMs: CAPSOLVER_SOLVE_TIMEOUT_MS,
++  });
++}
++
++async function capsolverSolveRedditEnterprise({ websiteURL = "https://www.reddit.com/login", pageAction = "login" } = {}) {
+   const task = {
+     type: "ReCaptchaV3EnterpriseTaskProxyLess",
+-    websiteURL: "https://www.reddit.com/login",
++    websiteURL,
+     websiteKey: REDDIT_RECAPTCHA_SITE_KEY,
+-    pageAction: "login",
++    pageAction,
+     isEnterprise: true,
+     minScore: 0.9,
+     isSession: true,
+@@ -2502,6 +2721,7 @@
+ // CapSolver, fall back to the warmed-profile in-page click path.
+ // Returns the reddit_session + token_v2 cookies the Go client reuses.
+ async function loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
++  username = normalizeRedditUsername(username);
+   const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey });
+   try {
+     const bodyText = () => page.locator("body").innerText().catch(() => "");
+@@ -2664,8 +2884,8 @@
        loginLinkedIn({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey),
    },
    x: {
@@ -452,7 +726,36 @@
    },
    tiktok: {
      run: ({ username, password, verificationCode }, proxyUrl, profileKey) =>
-@@ -2710,7 +2754,7 @@
+@@ -2679,6 +2899,28 @@
+
+ export { classifyLinkedInScreen, isHardProxyTunnelError, shouldReuseLinkedInSession };
+ export const hasBrowserLoginRecipe = (platform) => Boolean(BROWSER_LOGIN_RECIPES[platform]);
++export const hasBrowserSignupRecipe = (platform) => platform === "x" || platform === "reddit";
++
++async function runBrowserSignup(platform, input, proxyUrl, profileKey, signal) {
++  if (!hasBrowserSignupRecipe(platform)) throw new Error("unknown signup platform " + platform);
++  const cancelled = () => Boolean(signal?.aborted);
++  const release = await acquireAdmission(cancelled, signal);
++  try {
++    if (cancelled()) throw new AdmissionError("request_cancelled", "request cancelled before browser signup");
++    return await withProfileLock(profileKey, () => {
++      currentLoginBudget()?.check();
++      const signup = new AccountSignup({
++        openSession: openLoginSession,
++        solveRedditCaptcha: CAPSOLVER_API_KEY ? capsolverSolveRedditEnterprise : undefined,
++        clearPreloginCaptcha: CAPSOLVER_API_KEY ? clearRedditPreloginCaptcha : undefined,
++        applySolverCookies: applyCapsolverSessionCookies,
++      });
++      return signup.signup(platform, input, proxyUrl, profileKey, signal);
++    });
++  } finally {
++    release();
++  }
++}
+
+ async function runBrowserLogin(platform, input, proxyUrl, profileKey, signal) {
+   const recipe = BROWSER_LOGIN_RECIPES[platform];
+@@ -2710,7 +2952,7 @@
      };
    }
    const cancelled = () => Boolean(signal?.aborted);
@@ -461,7 +764,7 @@
    if (cancelled()) {
      admission.release();
      throw new AdmissionError("request_cancelled", "request cancelled before browser login");
-@@ -2719,7 +2763,22 @@
+@@ -2719,7 +2961,22 @@
    const recipeFlight = withProfileLock(profileKey, () => {
      currentLoginBudget()?.check();
      if (input.challengeHold) currentLoginBudget()?.bind(() => input.challengeHold.close("cancelled"));
@@ -485,7 +788,7 @@
    })
      .finally(admission.release);
    const flight = recipeFlight;
-@@ -2736,15 +2795,15 @@
+@@ -2736,15 +2993,15 @@
    const reasons = [];
    let processCount = -1;
    if (!accepting) reasons.push("admission_closed");
@@ -504,7 +807,27 @@
      const { stdout } = await execFileAsync("ps", ["-e", "-o", "pid="], { timeout: 1500 });
      processCount = stdout.trim() ? stdout.trim().split(/\n/).length : 0;
      if (processCount >= MAX_PROCESSES) reasons.push("process_threshold");
-@@ -2818,10 +2877,12 @@
+@@ -2794,11 +3051,19 @@
+   discoverLinkedInVoyagerQueryIDs,
+   linkedinQueryIDCache,
+   runBrowserLogin,
++  runBrowserSignup,
+   loginLinkedIn,
+   prewarmX,
+   harvestX,
+   runProfileHarvest,
+   openLoginSession,
++  openPlaywrightLoginSession,
++  normalizeRedditUsername,
++  setCDPSessionOpener(opener) {
++    const previous = cdpSessionOpener;
++    cdpSessionOpener = opener;
++    return () => { cdpSessionOpener = previous; };
++  },
+   loginRedditViaCapSolver,
+   xClick,
+   launchPersistentContextWithRecovery,
+@@ -2818,10 +3083,12 @@
      return () => { BROWSER_LOGIN_RECIPES[platform] = previous; };
    },
    reset() {
@@ -520,10 +843,30 @@
  };
 --- a/src/runtime/login-budget.js
 +++ b/src/runtime/login-budget.js
+@@ -16,7 +16,7 @@
+   #limits;
+   attempts = { browser: 0, credential: 0, solver: 0, complete: true };
+
+-  constructor(input = {}, signals = [], expiresAt = Infinity) {
++  constructor(input = {}, signals = [], expiresAt = Infinity, maximums = {}) {
+     if (!input || typeof input !== "object" || Array.isArray(input)) {
+       throw new ServiceError("invalid_budget", "budget must be an object", 400);
+     }
+@@ -24,8 +24,8 @@
+     this.#limits = {};
+     for (const [kind, fallback] of Object.entries(defaults)) {
+       const value = input[`max_${kind}_attempts`] ?? fallback;
+-      if (!Number.isSafeInteger(value) || value < 0 || value > 10) {
+-        throw new ServiceError("invalid_budget", "attempt limits must be integers from 0 to 10", 400);
++      if (!Number.isSafeInteger(value) || value < 0 || value > (maximums[kind] ?? 10)) {
++        throw new ServiceError("invalid_budget", `attempt limits must be integers from 0 to ${maximums[kind] ?? 10}`, 400);
+       }
+       this.#limits[kind] = value;
+     }
 @@ -40,6 +40,19 @@
      this.#timer.unref?.();
    }
- 
+
 +  snapshot() {
 +    return { limits: { ...this.#limits }, attempts: { ...this.attempts }, deadline: this.deadline };
 +  }
@@ -542,7 +885,23 @@
    follow(signal) {
 --- a/src/server.js
 +++ b/src/server.js
-@@ -96,7 +96,7 @@
+@@ -86,6 +86,15 @@
+         const { status, result } = await activeService.login(request, controller.signal);
+         return json(res, status, success(result));
+       }
++      if (req.method === "POST" && (req.url === "/v1/signup" || req.url === "/v1/signup/bounded")) {
++        authorize(req, token);
++        const request = await readJSON(req);
++        if (req.url === "/v1/signup/bounded" && !request.budget) {
++          throw new ServiceError("invalid_budget", "bounded signup requires a budget", 400);
++        }
++        const { status, result } = await activeService.signup(request, controller.signal);
++        return json(res, status, success(result));
++      }
+       if (req.method === "POST" && req.url === "/v1/profiles/prewarm") {
+         authorize(req, token);
+         return json(res, 200, success(await activeService.prewarm(await readJSON(req), controller.signal)));
+@@ -96,7 +105,7 @@
        }
        if (req.method === "POST" && req.url === "/v1/challenges/cancel") {
          authorize(req, token);
@@ -551,7 +910,7 @@
        }
        const profile = req.method === "DELETE" ? profileDeleteParameters(req.url) : undefined;
        if (profile) {
-@@ -115,7 +115,6 @@
+@@ -115,7 +124,6 @@
          console.error(JSON.stringify({
            event: "unhandled_login_error",
            name: error?.name,
@@ -559,9 +918,9 @@
            code: error?.code,
          }));
        }
-@@ -148,7 +147,11 @@
+@@ -148,7 +156,11 @@
  }
- 
+
  if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 +  if (process.env.SOCIAL_LOGIN_MANAGED === "1") {
 +    process.stdin.resume();
@@ -574,16 +933,94 @@
  }
 --- a/src/service.js
 +++ b/src/service.js
+@@ -1,4 +1,4 @@
+-import { __test as defaultRuntime, hasBrowserLoginRecipe } from "./runtime/legacy.js";
++import { __test as defaultRuntime, hasBrowserLoginRecipe, hasBrowserSignupRecipe } from "./runtime/legacy.js";
+ import { ServiceError, statusForLogin } from "./http/errors.js";
+ import { ProfileLocks, ProfileStore } from "./runtime/profiles.js";
+ import { parseProxyURL } from "./proxy/parse.js";
 @@ -35,7 +35,7 @@
    }
- 
+
    capabilities() {
 -    return { recovery_budget: 1, profile_harvest: ["x", "reddit"] };
-+    return { recovery_budget: 1, profile_harvest: ["x", "reddit"], interactive_x: 1 };
++    return { recovery_budget: 1, profile_harvest: ["x", "reddit"], interactive_x: 1, account_signup: 1, signup_platforms: ["x", "reddit"] };
    }
- 
+
    health() {
-@@ -123,19 +123,34 @@
+@@ -82,6 +82,71 @@
+     }
+   }
+
++  async signup(request, signal) {
++    const budget = new LoginBudget({ ...request.budget, max_solver_attempts: request.budget?.max_solver_attempts ?? 20 }, [signal], Infinity, { solver: 20 });
++    this.#budgets.add(budget);
++    try {
++      const response = await loginBudgetScope.run(budget, () => this.#signup(request, budget));
++      response.result.attempts = { ...budget.attempts };
++      response.result.deadline_at = new Date(budget.deadline).toISOString();
++      return response;
++    } catch (error) {
++      if (error instanceof ServiceError || error?.name === "AdmissionError") {
++        error.details = { attempts: { ...budget.attempts }, deadline_at: new Date(budget.deadline).toISOString() };
++        throw error;
++      }
++      const result = {
++        ok: false,
++        failureType: isHardProxyTunnelError(error?.message) ? "proxy_error" : "signup_failed",
++        retryable: true,
++        attempts: { ...budget.attempts },
++        deadline_at: new Date(budget.deadline).toISOString(),
++      };
++      this.#runtime.attachLoginMeta(result, { proxyUrl: request.proxy_url, status: 503 });
++      return { status: 503, result };
++    } finally {
++      await budget.dispose();
++      this.#budgets.delete(budget);
++    }
++  }
++
++  async #signup(request, budget) {
++    const signal = budget.signal;
++    budget.check();
++    if (this.#draining) throw new ServiceError("shutting_down", "service is shutting down", 503);
++    const platform = String(request.platform || "");
++    const profileKey = String(request.profile_key || "");
++    if (!hasBrowserSignupRecipe(platform)) {
++      throw new ServiceError("unsupported_platform", `unsupported signup platform: ${platform}`, 400);
++    }
++    if (!profileKey) throw new ServiceError("invalid_request", "profile_key is required for signup", 400);
++    const proxy = parseProxyURL(request.proxy_url);
++    if (!proxy) throw new ServiceError("invalid_request", "a sticky proxy_url is required for signup", 400);
++    if (!String(request.proxy_lease || "")) {
++      throw new ServiceError("invalid_request", "proxy_lease is required for signup", 400);
++    }
++    if (this.#challenges.hasProfile(platform, profileKey) || this.#browserHolds.hasProfile(platform, profileKey)) {
++      throw new ServiceError("profile_busy", "profile is awaiting challenge continuation", 409);
++    }
++    let releaseProfile;
++    const session = Symbol("signup");
++    try {
++      releaseProfile = this.#locks.acquire(platform, profileKey);
++      await this.#profiles.admit(platform, profileKey);
++      budget.check();
++      const operation = this.#runtime.runBrowserSignup(platform, {}, proxy.url, profileID(platform, profileKey), signal);
++      this.#sessions.set(session, operation);
++      const result = await operation;
++      budget.check();
++      this.#runtime.attachLoginMeta(result, { proxyUrl: request.proxy_url, status: statusForLogin(result) });
++      if (result.ok) this.#profiles.touch(platform, profileKey);
++      return { status: statusForLogin(result), result };
++    } finally {
++      this.#sessions.delete(session);
++      releaseProfile?.();
++    }
++  }
++
+   async #login(request, budget) {
+     const signal = budget.signal;
+     budget.check();
+@@ -123,19 +188,34 @@
      if (challengeID && !verificationCode) {
        throw new ServiceError("invalid_request", "verification_code is required for continuation", 400);
      }
@@ -621,7 +1058,7 @@
        const operation = harvest
          ? this.#runtime.runProfileHarvest(platform, proxyURL, profileID(platform, profileKey), signal)
          : recipe.login({
-@@ -143,7 +158,7 @@
+@@ -143,7 +223,7 @@
            password: held?.credentials.password || password,
            totpSecret: held?.credentials.totpSecret || request.totp_secret,
            verificationCode,
@@ -630,7 +1067,7 @@
          }, proxyURL, profileID(platform, profileKey), signal);
        this.#sessions.set(session, operation);
        const result = await operation;
-@@ -156,11 +171,21 @@
+@@ -156,11 +236,21 @@
              held?.credentials || { username, password },
              result,
              budget.deadline,
@@ -653,7 +1090,7 @@
              delete result.browserHold;
            }
          } catch (error) {
-@@ -176,7 +201,12 @@
+@@ -176,7 +266,12 @@
        if (result.ok || challengeID || result.reused) this.#profiles.touch(platform, profileKey);
        return { status: statusForLogin(result), result };
      } catch (error) {
@@ -667,7 +1104,7 @@
        budget.check();
        if (error instanceof ServiceError) throw error;
        if (error?.name === "AdmissionError") {
-@@ -213,6 +243,9 @@
+@@ -213,6 +308,9 @@
        if (Date.parse(value.expires_at) > Date.now()) return { ...value, reused: true };
        if (this.#prewarms.get(key) === existing) this.#prewarms.delete(key);
        else return { ...(await this.#prewarms.get(key)), reused: true };
@@ -677,10 +1114,10 @@
      }
      const operation = (async () => {
        await this.#profiles.admit(platform, profileKey);
-@@ -246,10 +279,10 @@
+@@ -246,10 +344,10 @@
      return this.#challenges.status(String(request.operation_owner || ""), this.#challengeIdentity(request));
    }
- 
+
 -  cancelChallenge(request) {
 +  async cancelChallenge(request) {
      const ownerToken = String(request.operation_owner || "");
@@ -689,10 +1126,1804 @@
 +    await this.#browserHolds.release(ownerToken, "cancelled");
      return result;
    }
- 
+
+--- a/test/recovery-contract.test.js
++++ b/test/recovery-contract.test.js
+@@ -11,10 +11,16 @@
+ const { chromium } = await import("playwright");
+ const { SocialLoginService } = await import("../src/service.js");
+ const { __test: runtime } = await import("../src/runtime/legacy.js");
++runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...params, stealth: true }));
+ const { LoginBudget, loginBudgetScope, currentLoginBudget } = await import("../src/runtime/login-budget.js");
+ const { ChallengeStore } = await import("../src/runtime/challenges.js");
+ const { FakeClock } = await import("./fake-clock.js");
+ const originalLaunch = chromium.launchPersistentContext.bind(chromium);
++
++test("Reddit usernames strip spreadsheet text markers", () => {
++ assert.equal(runtime.normalizeRedditUsername("'Annual-Monitor6423"), "Annual-Monitor6423");
++ assert.equal(runtime.normalizeRedditUsername("  ''Ok-Bar-9165  "), "Ok-Bar-9165");
++});
+
+ const request = (platform, key, limits = {}) => ({
+   platform, profile_key: key, username: "", password: "",
+--- /dev/null
++++ b/NOTICE.md
+@@ -0,0 +1,3 @@
++Pinned social-login source from teslashibe/social-login v0.2.20, revision 11e2ffafe3e7f32f531af7b08b677430af0bf7d4. Original source comments are retained. The upstream snapshot contains no explicit LICENSE file; this notice does not assign it a license. Node and Playwright distributed dependencies retain their own license files during runtime preparation.
++
++Local changes are recorded in PATCHES.md and patches/interactive-x.patch. UPSTREAM.json records the original bytes; PATCHED.json records shipped source bytes. Rebase the small patch on an upstream release with interactive X holds, run all fixtures, regenerate both manifests, and remove the patch when upstream supplies the same contract. Do not edit the external source repository from this checkout.
+--- /dev/null
++++ b/PATCHES.md
+@@ -0,0 +1,15 @@
++# Local interactive X patch
++
++Source is pinned to social-login v0.2.20 at `11e2ffafe3e7f32f531af7b08b677430af0bf7d4`. `UPSTREAM.json` contains the original file hashes; `PATCHED.json` lists every distributed tracked byte. `patches/interactive-x.patch` reconstructs modified and added files from the upstream snapshot. Source carries upstream comments, and NOTICE.md explains the absence of an upstream LICENSE file.
++
++The patch lets X park its live browser at a verification-code prompt, then submit only that code on the same page. It checks for a warmed profile session before credentials, filters cookies to X, refuses stale-cookie success on login/challenge pages, preserves the captured browser identity, and never generates TOTP in the X recipe. Go must validate the returned candidate session against the requested identity.
++
++The existing owner-bound challenge and browser-hold registries retain ownership, expiry and cancellation. The patch carries aggregate attempts and absolute deadline across continuation, counts parked browsers in existing admission capacity, excludes concurrent fresh login/harvest/prewarm on a challenged profile, and closes on code-attempt exhaustion or browser crash. `interactive_x: 1` advertises this contract; consumers must reject an unpatched X recipe.
++
++Native helper support uses explicit `CAP_BROWSER_EXECUTABLE_PATH`, loopback `HOST`, and `SOCIAL_LOGIN_MANAGED=1` stdin EOF shutdown. Native readiness requires Xvfb only on Linux. No login-time browser download is introduced.
++
++Local X and Reddit native browser onboarding uses the same persistent profiles, sticky proxies, bounded attempts and browser cleanup. Its disposable mailbox adapter uses [mail.tm](https://mail.tm/) through the caller's sticky HTTP/SOCKS5 proxy, parses only matching X/Reddit OTP or confirmation messages, and exports only validated authenticated cookies. `account_signup: 1` and `signup_platforms` advertise this contract.
++
++Run `node scripts/verify-social-login.mjs`, `npm ci --ignore-scripts --prefix third_party/social-login`, and `npm test --prefix third_party/social-login`. Every X route in `interactive-x.test.js` is intercepted, so the fixtures never contact the provider. Native generated resources additionally require `scripts/verify-x-login-runtime.mjs`. Linux Chromium fixture acceptance runs in `x-browser-runtime.yml`; installed macOS/Windows acceptance and one bounded opt-in live burner test remain release gates.
++
++When upstream implements the same guarantees, pin that release, remove equivalent patch hunks, regenerate source hashes and run all fixtures. This repository does not modify or publish the upstream repository.
+--- /dev/null
++++ b/UPSTREAM.json
+@@ -0,0 +1,33 @@
++{
++  "repository": "https://github.com/teslashibe/social-login",
++  "tag": "v0.2.20",
++  "revision": "11e2ffafe3e7f32f531af7b08b677430af0bf7d4",
++  "license": "No explicit upstream LICENSE file is present at this revision. Source notices retained.",
++  "original_sha256": {
++    "Dockerfile": "e20fd75377d2420632777b9bca324e32f58c1c1e7dc19631efcb773d5b694ceb",
++    "docker-entrypoint.sh": "673b330030cc30aa93d0486a6905791266e2eabdbd7355edab990ff4d65de9c7",
++    "inject-capsolver-key.mjs": "f0ddb442d28b7d9e94f79292585963661c4afd34ddead7f7a83c02e607fba04e",
++    "package-lock.json": "ce62e924e70c3070878493507bb8bd11e7f6bd1a56a550a3ebabfa09bd4a2236",
++    "package.json": "8e8d62d7dc19b96ca9f82e33fb7bad22c11f89a752862d4924f9bee79b3f35a1",
++    "src/http/envelopes.js": "df0d6a1ee05c0a74b5ef3912ccb67694b291fad67095ed09c1036aa0a1f74748",
++    "src/http/errors.js": "79740a6a8d48d9d9522c2434b9825e6956097d7f6d85ecca8465c5e8809015d6",
++    "src/platforms/index.js": "b97425bbe05dc2febb119ce55681fe9cd4884d8f0921b80926f3638359401379",
++    "src/platforms/registry.js": "8e98d77109681e7f01cea383ef93eff62cf728a920f2e2f43debc15d9ab23f3e",
++    "src/proxy/parse.js": "0f47c8f6fd905ace6d77d99de4d421de3bb8d2ca1248f4c34055ffec83d25c15",
++    "src/runtime/admission.js": "79993d81721434ab2897884d64550cdc9bf3308873fd7e054c1970dc3eea7ad9",
++    "src/runtime/browser-holds.js": "2f680e23cf04e67e2ef95f125aba4bd3357a82e1cb9b36c52975568f70613c1d",
++    "src/runtime/challenges.js": "56fb2573b7cb6ad59d1ad2b67ad95dcbe6076cd9ec8a900ff4845af64215d5c8",
++    "src/runtime/clock.js": "966010fda23ebda0bcbeaa7d5bbd5f89b9eb8ee662309f7fd1745f5ef704f101",
++    "src/runtime/legacy.js": "30e875c075cd1be742d1ce2ff327ef3afa103f8abcf82a90a90060c665bcc02e",
++    "src/runtime/login-budget.js": "0523fe00cd435d75b191c7b281c4c813a832cd40146a145d1aaa65f0e4ec3993",
++    "src/runtime/profiles.js": "2c810ff9ee0647090b0734398d00d6468261273e20415c725229048ba1948a37",
++    "src/server.js": "7b8ec7688081d21c11c8d55339f88acaa90a47abe39e847bd8cba8a38808402b",
++    "src/service.js": "e04468628adb0ad02a6eef08b58c7cc3daf59cb2fb10646c05d3bb4ea33c5e01",
++    "test/browser-holds.test.js": "e5bea9a8cebc10128f4a0efade8ac2335d134801c91e2cebf963f696c1c045a1",
++    "test/challenge-lifecycle.test.js": "8a152c408e70b67cbe297aae0426d5a2a56fef85eaeb5bf0c91dfdeea9c53293",
++    "test/fake-clock.js": "a6a7882c47daed69a5578a56cba494592f9999c4e5c123a4d6ed2925f6f19988",
++    "test/prewarm.test.js": "8366a67e135d57ef7dcbbc7dcaf0e8ba379c659c8f7ed5992a0063fdaea136bc",
++    "test/profile-delete.test.js": "7aa2ca2b41aa177c86746f93cf75d828818e723ce1b870ca483e362085d4454f",
++    "test/recovery-contract.test.js": "441b631b38f5fb156db919ca45ee57aca1a55c685686b1b5eddb685eed593b75"
++  }
++}
+--- /dev/null
++++ b/src/email/mailtm.js
+@@ -0,0 +1,142 @@
++import crypto from "node:crypto";
++import { proxyFetch } from "./proxy-fetch.js";
++
++const API = "https://api.mail.tm";
++const X_SENDER = /(?:^|[@.])(?:x|twitter)\.com$/i;
++const REDDIT_SENDER = /(?:^|[@.])reddit\.com$/i;
++const X_SUBJECT = /(?:confirmation|verification|confirm|verify|code)/i;
++const REDDIT_SUBJECT = /(?:confirmation|verification|confirm|verify|code|email)/i;
++
++function messageText(message) {
++  return [
++    message?.subject,
++    message?.intro,
++    message?.text,
++    ...(Array.isArray(message?.html) ? message.html : [message?.html]),
++  ].filter((value) => typeof value === "string").join("\n");
++}
++
++function senderAddress(message) {
++  const from = message?.from;
++  return String(from?.address || from?.email || (typeof from === "string" ? from : "") || "");
++}
++
++function messageTime(message) {
++  const parsed = Date.parse(message?.createdAt || message?.created_at || "");
++  return Number.isFinite(parsed) ? parsed : 0;
++}
++
++export function extractVerification(message, platform) {
++  const sender = senderAddress(message);
++  const subject = String(message?.subject || "");
++  if (platform === "x" ? !X_SENDER.test(sender) || !X_SUBJECT.test(subject)
++    : platform === "reddit" ? !REDDIT_SENDER.test(sender) || !REDDIT_SUBJECT.test(subject)
++      : true) return null;
++  const text = messageText(message).replace(/[\u200b-\u200d\ufeff]/g, "");
++  const html = text.replace(/<[^>]+>/g, " ").replace(/&(?:nbsp|#32);/gi, " ").replace(/&amp;/gi, "&");
++  const codePatterns = platform === "x" ? [
++    /(?:confirmation|verification)\s+code\s+(?:is\s+)?[:\s]*([A-Z0-9]{6,8})\b/i,
++    /\bcode\b[^A-Z0-9]{0,20}\b([0-9]{6})\b/i,
++  ] : [
++    /(?:verification|confirmation|security)\s+code\s*(?:is)?\s*[:\s]*([0-9]{6})\b/i,
++    /\b([0-9]{6})\b\s*(?:is your|is the)\s*(?:Reddit\s*)?(?:verification|confirmation)?\s*code/i,
++  ];
++  for (const pattern of codePatterns) {
++    const match = html.match(pattern);
++    if (match) return { code: match[1], url: "" };
++  }
++  const urls = text.match(/https?:\/\/[^\s<>"']+/gi) || [];
++  for (const raw of urls) {
++    try {
++      const url = new URL(raw.replace(/[.),;!?]+$/, ""));
++      const host = url.hostname.toLowerCase();
++      const validHost = platform === "x"
++        ? host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")
++        : host === "reddit.com" || host.endsWith(".reddit.com");
++      if (validHost && /confirm|verify|verification|signup|account/i.test(url.href)) {
++        return { code: "", url: url.href };
++      }
++    } catch {}
++  }
++  return null;
++}
++
++function members(body) {
++  if (Array.isArray(body)) return body;
++  return body?.["hydra:member"] || body?.messages || body?.items || [];
++}
++
++export class MailTmMailbox {
++  static async create({ proxyUrl, fetchImpl = proxyFetch, signal, sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms)) }) {
++    if (!proxyUrl) throw new Error("a sticky proxy is required for mail.tm");
++    const client = new MailTmMailbox({ proxyUrl, fetchImpl, signal, sleep });
++    await client.#createAccount();
++    return client;
++  }
++
++  constructor({ proxyUrl, fetchImpl, signal, sleep }) {
++    this.proxyUrl = proxyUrl;
++    this.fetchImpl = fetchImpl;
++    this.signal = signal;
++    this.sleep = sleep;
++    this.address = "";
++    this.password = `Sm!${crypto.randomBytes(18).toString("base64url")}`;
++    this.token = "";
++    this.seen = new Set();
++    this.startedAt = Date.now();
++  }
++
++  async #request(path, { method = "GET", body, auth = false } = {}) {
++    const response = await this.fetchImpl(`${API}${path}`, {
++      proxy: this.proxyUrl,
++      method,
++      headers: {
++        accept: "application/ld+json, application/json",
++        ...(body ? { "content-type": "application/json", "content-length": Buffer.byteLength(JSON.stringify(body)) } : {}),
++        ...(auth ? { authorization: `Bearer ${this.token}` } : {}),
++      },
++      ...(body ? { body: JSON.stringify(body) } : {}),
++      signal: this.signal,
++    });
++    const raw = await response.text();
++    let data = {};
++    try { data = raw ? JSON.parse(raw) : {}; } catch {}
++    if (!response.ok) throw new Error(`mail.tm request failed (${response.status})`);
++    return data;
++  }
++
++  async #createAccount() {
++    const domains = members(await this.#request("/domains"));
++    const domain = domains.find((entry) => entry?.isActive !== false && entry?.domain)?.domain;
++    if (!domain) throw new Error("mail.tm has no active domain");
++    const username = `s${crypto.randomBytes(8).toString("hex").slice(0, 15)}`;
++    this.address = `${username}@${domain}`;
++    await this.#request("/accounts", { method: "POST", body: { address: this.address, password: this.password } });
++    const token = await this.#request("/token", { method: "POST", body: { address: this.address, password: this.password } });
++    if (!token?.token) throw new Error("mail.tm did not return a token");
++    this.token = token.token;
++  }
++
++  async waitForVerification(platform, { timeoutMs = 90_000 } = {}) {
++    const deadline = Date.now() + timeoutMs;
++    for (;;) {
++      if (this.signal?.aborted) throw this.signal.reason || new Error("mailbox polling cancelled");
++      const list = members(await this.#request("/messages", { auth: true }));
++      list.sort((a, b) => messageTime(b) - messageTime(a));
++      for (const summary of list) {
++        const id = String(summary?.id || "");
++        if (id && this.seen.has(id)) continue;
++        if (messageTime(summary) && messageTime(summary) + 1000 < this.startedAt) continue;
++        let message = summary;
++        if (!messageText(summary).replace(summary?.subject || "", "").trim() && id) {
++          message = await this.#request(`/messages/${encodeURIComponent(id)}`, { auth: true });
++        }
++        const verification = extractVerification(message, platform);
++        if (verification) return verification;
++        if (id) this.seen.add(id);
++      }
++      if (Date.now() >= deadline) throw new Error(`${platform} verification email timed out`);
++      await this.sleep(Math.min(1500, Math.max(1, deadline - Date.now())));
++    }
++  }
++}
+--- /dev/null
++++ b/src/email/proxy-fetch.js
+@@ -0,0 +1,123 @@
++import http from "node:http";
++import https from "node:https";
++import net from "node:net";
++import tls from "node:tls";
++import { createSocketReader } from "../proxy/bridge.js";
++
++const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
++
++async function openSocket(proxy, signal) {
++  const client = proxy.protocol === "https:" ? https : http;
++  const socket = await new Promise((resolve, reject) => {
++    const request = client.request({
++      host: proxy.hostname,
++      port: proxy.port || (proxy.protocol === "https:" ? 443 : 80),
++      method: "CONNECT",
++      path: "api.mail.tm:443",
++      headers: {
++        host: "api.mail.tm:443",
++        ...(proxy.username ? { "proxy-authorization": `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString("base64")}` } : {}),
++      },
++      agent: false,
++    });
++    request.once("connect", (response, socket) => {
++      if (response.statusCode !== 200) {
++        socket.destroy();
++        reject(new Error(`proxy CONNECT failed (${response.statusCode})`));
++      } else resolve(socket);
++    });
++    request.once("error", reject);
++    request.end();
++    signal?.addEventListener("abort", () => { request.destroy(); reject(signal.reason || new Error("request cancelled")); }, { once: true });
++  });
++  return socket;
++}
++
++async function openSocksSocket(proxy, signal) {
++  const socket = net.connect({ host: proxy.hostname, port: Number(proxy.port || 1080) });
++  await new Promise((resolve, reject) => {
++    socket.once("connect", resolve);
++    socket.once("error", reject);
++    signal?.addEventListener("abort", () => { socket.destroy(); reject(signal.reason || new Error("request cancelled")); }, { once: true });
++  });
++  const reader = createSocketReader(socket, signal);
++  const read = reader.read;
++  try {
++    const username = Buffer.from(decodeURIComponent(proxy.username || ""));
++    const password = Buffer.from(decodeURIComponent(proxy.password || ""));
++    socket.write(Buffer.from([5, username.length ? 2 : 1, 0, ...(username.length ? [2] : [])].slice(0, username.length ? 3 : 2)));
++    const greeting = await read(2);
++    if (greeting[0] !== 5) throw new Error("invalid SOCKS5 proxy response");
++    if (greeting[1] === 2) {
++      if (username.length > 255 || password.length > 255) throw new Error("SOCKS5 credentials are too long");
++      socket.write(Buffer.concat([Buffer.from([1, username.length]), username, Buffer.from([password.length]), password]));
++      const auth = await read(2);
++      if (auth[1] !== 0) throw new Error("SOCKS5 proxy authentication failed");
++    } else if (greeting[1] !== 0) throw new Error("SOCKS5 proxy requires unsupported authentication");
++    const host = Buffer.from("api.mail.tm");
++    socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, Buffer.from([0x01, 0xbb])]));
++    const header = await read(4);
++    if (header[1] !== 0) throw new Error(`SOCKS5 connect failed (${header[1]})`);
++    const remaining = header[3] === 1 ? 4 : header[3] === 4 ? 16 : (await read(1))[0];
++    await read(remaining + 2);
++    reader.finish();
++    return socket;
++  } catch (error) {
++    reader.finish();
++    socket.destroy();
++    throw error;
++  }
++}
++
++// mail.tm requires HTTPS. Establish the tunnel ourselves so the exact sticky
++// HTTP/SOCKS5 proxy used by the browser also carries every mailbox request.
++export async function proxyFetch(rawURL, { proxy: rawProxy, method = "GET", headers = {}, body, signal } = {}) {
++  const url = new URL(rawURL);
++  if (url.hostname !== "api.mail.tm" || url.protocol !== "https:") throw new Error("mail.tm endpoint is required");
++  const proxy = new URL(rawProxy);
++  let socket;
++  try {
++    socket = proxy.protocol === "socks5:" ? await openSocksSocket(proxy, signal) : await openSocket(proxy, signal);
++    const secure = tls.connect({ socket, servername: "api.mail.tm" });
++    await new Promise((resolve, reject) => {
++      secure.once("secureConnect", resolve);
++      secure.once("error", reject);
++    });
++    return await new Promise((resolve, reject) => {
++      const request = https.request(url, {
++        method,
++        headers,
++        agent: false,
++        createConnection: () => secure,
++      }, (response) => {
++        const chunks = [];
++        let bytes = 0;
++        response.on("data", (chunk) => {
++          bytes += chunk.length;
++          if (bytes > MAX_RESPONSE_BYTES) {
++            request.destroy(new Error("mail.tm response is too large"));
++            return;
++          }
++          chunks.push(chunk);
++        });
++        response.once("end", () => {
++          const text = Buffer.concat(chunks).toString("utf8");
++          resolve({
++            ok: response.statusCode >= 200 && response.statusCode < 300,
++            status: response.statusCode,
++            headers: response.headers,
++            text: async () => text,
++            json: async () => JSON.parse(text),
++          });
++        });
++        response.once("error", reject);
++      });
++      request.once("error", reject);
++      signal?.addEventListener("abort", () => request.destroy(signal.reason || new Error("request cancelled")), { once: true });
++      if (body) request.write(body);
++      request.end();
++    });
++  } finally {
++    socket?.destroy();
++  }
++}
+--- /dev/null
++++ b/src/platforms/reddit-native-captcha.js
+@@ -0,0 +1,861 @@
++import { currentLoginBudget, loginSleep } from "../runtime/login-budget.js";
++import crypto from "node:crypto";
++
++// Exact target codes from CapSolver's ReCaptchaV2Classification contract.
++// Only these visible English targets are accepted within one bound widget.
++const TARGETS = new Map([
++  ["/m/0pg52", ["taxi", "taxis"]], ["/m/01bjv", ["bus", "buses"]],
++  ["/m/02yvhj", ["school bus", "school buses"]], ["/m/04_sv", ["motorcycle", "motorcycles"]],
++  ["/m/013xlm", ["tractor", "tractors"]], ["/m/01jk_4", ["chimney", "chimneys"]],
++  ["/m/014xcs", ["crosswalk", "crosswalks"]], ["/m/015qff", ["traffic light", "traffic lights"]],
++  ["/m/0199g", ["bicycle", "bicycles"]], ["/m/015qbp", ["parking meter", "parking meters"]],
++  ["/m/0k4j", ["car", "cars"]], ["/m/015kr", ["bridge", "bridges"]],
++  ["/m/019jd", ["boat", "boats"]], ["/m/0cdl1", ["palm tree", "palm trees"]],
++  ["/m/09d_r", ["mountain", "mountains", "hill", "hills", "mountains or hills"]],
++  ["/m/01pns0", ["fire hydrant", "fire hydrants"]], ["/m/01lynh", ["stairs"]],
++]);
++
++// Trusted runtime code may hand the existing fence one already-validated
++// credential Request. A second approval requires the exact first HTTP 401 receipt.
++const credentialRequests = new WeakMap();
++const loginAuxiliaryRequests = new WeakMap();
++const loginCaptchaRequests = new WeakMap();
++export function approveRedditCredentialRequest(page, request, budget, previousResponse) {
++  budget?.check();
++  const previous = credentialRequests.get(page);
++  if (previous && (previous.ordinal !== 1 || previous.budget !== budget ||
++    previousResponse?.request() !== previous.request || previousResponse.status() !== 401) ||
++    !previous && previousResponse || request.method() !== "POST" || request.isNavigationRequest() ||
++    request.redirectedFrom() || request.frame() !== page.mainFrame() ||
++    request.url() !== "https://www.reddit.com/svc/shreddit/account/login") return false;
++  credentialRequests.set(page, { request, budget, consumed: false, ordinal: previous ? 2 : 1 });
++  return true;
++}
++
++// The site may perform a username-only OIDC lookup while typing. Trusted code
++// binds its exact Request; the page cannot replay it.
++export function approveRedditLoginAuxiliaryRequest(page, request, budget) {
++  budget?.check();
++  if (loginAuxiliaryRequests.has(page) || request.method() !== "POST" || request.isNavigationRequest() ||
++    request.redirectedFrom() || request.frame() !== page.mainFrame() ||
++    request.url() !== "https://www.reddit.com/svc/shreddit/account/login/check_is_oidc_required") return false;
++  loginAuxiliaryRequests.set(page, { request, budget, consumed: false });
++  return true;
++}
++
++// Only trusted runtime validation can authorize the site's one native
++// CreateCaptchaToken Request. This is not a general GraphQL allowance.
++export function approveRedditLoginCaptchaRequest(page, request, budget) {
++  budget?.check();
++  if (loginCaptchaRequests.has(page) || request.method() !== "POST" || request.isNavigationRequest() ||
++    request.redirectedFrom() || request.frame() !== page.mainFrame() ||
++    request.url() !== "https://www.reddit.com/svc/shreddit/graphql") return false;
++  loginCaptchaRequests.set(page, { request, budget, consumed: false });
++  return true;
++}
++
++class NativeCaptchaError extends Error {
++  constructor(reason) { super("unsupported native CAPTCHA state"); this.reason = reason; }
++}
++const fail = (reason = "state_unsupported") => { throw new NativeCaptchaError(reason); };
++const nativeLog = (event, diagnostic, reason) => console.log(JSON.stringify({
++  event: diagnostic.purpose === "credential_checkbox" ? event.replace("reddit_prelogin_native_", "reddit_login_checkbox_native_") : event,
++  ...diagnostic, ...(reason ? { reason } : {}),
++}));
++
++export function nativeFailureReason(error, stage, budget, now = Date.now()) {
++  const abortedCode = budget?.signal.aborted ? budget.signal.reason?.code : undefined;
++  return ["deadline_exceeded", "request_cancelled"].includes(abortedCode) ? abortedCode :
++    budget && !budget.signal.aborted && now >= budget.deadline ? "deadline_exceeded" :
++      error instanceof NativeCaptchaError ? error.reason :
++        ["deadline_exceeded", "request_cancelled", "attempts_exhausted"].includes(error?.code) ? error.code :
++          stage === "checkbox_click" && error?.name === "TimeoutError" ? "checkbox_click_timeout" :
++            stage === "solver_body" ? "solver_response_unreadable" : "operation_failed";
++}
++
++function gridDOMBinding({ dynamic = false } = {}) {
++  const table = document.querySelector("table.rc-imageselect-table-33, table.rc-imageselect-table-44");
++  const instruction = document.querySelector(".rc-imageselect-desc-wrapper");
++  const tiles = [...table.querySelectorAll(".rc-imageselect-tile")];
++  return { document, table, instruction, target: instruction.querySelector("strong"), tiles,
++    images: tiles.map(tile => tile.querySelector("img")), size: table.classList.contains("rc-imageselect-table-33") ? 3 : 4,
++    button: document.querySelector("#recaptcha-verify-button"), moreError: document.querySelector(".rc-imageselect-error-dynamic-more"), dynamic, candidate: null };
++}
++
++function recaptchaFrame(frame, page, path, challenge) {
++  try {
++    const url = new URL(frame.url());
++    return frame.parentFrame() === page.mainFrame() && url.protocol === "https:" &&
++      ["www.google.com", "www.recaptcha.net"].includes(url.hostname) && !url.username && !url.password && !url.port &&
++      url.pathname === path && url.searchParams.getAll("k").length === 1 && url.searchParams.get("k") === challenge.sitekey &&
++      (!path.endsWith("/anchor") || url.searchParams.getAll("size").length === 1 && url.searchParams.get("size") === "normal");
++  } catch { return false; }
++}
++
++// Read pixels from already loaded native full images and replacement tiles.
++// No second image fetch,
++// browser identity change, provider cookie import, or extension is involved.
++function gridState({ binding, replacementIndex, completionBinding, previousBinding, allowRetainedInstruction = false, allowDynamicMore = false, composite = false, allowUnchangedComposite = false, namespace = "api2" } = {}) {
++  const normalize = text => String(text || "").replace(/\s+/g, " ").trim();
++  const visible = element => element && element.getClientRects().length > 0 && getComputedStyle(element).visibility === "visible";
++  const grids = document.querySelectorAll("table.rc-imageselect-table-33, table.rc-imageselect-table-44");
++  const instructions = document.querySelectorAll(".rc-imageselect-desc-wrapper");
++  if (completionBinding) {
++    if (completionBinding.document !== document) return { completionTransition: "node_changed" };
++    if (!grids.length && !instructions.length && !completionBinding.table.isConnected && !completionBinding.instruction.isConnected) {
++      return { completionTransition: "detached" };
++    }
++    const completionTiles = grids.length === 1 ? [...grids[0].querySelectorAll(".rc-imageselect-tile")] : [];
++    if (grids.length !== 1 || instructions.length !== 1 || grids[0] !== completionBinding.table ||
++      instructions[0] !== completionBinding.instruction ||
++      instructions[0].querySelectorAll("strong").length !== 1 ||
++      instructions[0].querySelector("strong") !== completionBinding.target ||
++      completionTiles.length !== completionBinding.tiles.length ||
++      completionTiles.some((tile, index) => tile !== completionBinding.tiles[index] ||
++        tile.querySelectorAll("img").length !== 1 || tile.querySelector("img") !== completionBinding.images[index])) return { completionTransition: "node_changed" };
++    // After the sole Verify, Google's presentation can disappear while its
++    // callback is pending. Only the original fenced POST can complete login.
++    if (!visible(grids[0]) || !visible(instructions[0])) return { completionTransition: "hidden" };
++  }
++  if (!grids.length || !instructions.length) return null;
++  if (grids.length !== 1 || instructions.length !== 1 || !visible(grids[0]) || !visible(instructions[0])) return { unsupported: "layout" };
++  const table = grids[0];
++  const size = table.classList.contains("rc-imageselect-table-33") ? 3 : 4;
++  if (table.classList.contains("rc-imageselect-table-33") && table.classList.contains("rc-imageselect-table-44")) return { unsupported: "layout" };
++  const tiles = [...table.querySelectorAll(".rc-imageselect-tile")];
++  const targets = instructions[0].querySelectorAll("strong");
++  if (table.rows.length !== size || [...table.rows].some(row => row.cells.length !== size ||
++    [...row.cells].some(cell => !cell.classList.contains("rc-imageselect-tile"))) ||
++    tiles.length !== size * size || targets.length !== 1 || !visible(targets[0])) return { unsupported: "layout" };
++  const images = tiles.map(tile => tile.querySelectorAll("img"));
++  if (images.some((items, index) => items.length !== 1 || !visible(tiles[index]) || !visible(items[0]))) return { unsupported: "layout" };
++  if (previousBinding && (previousBinding.document !== document || table === previousBinding.table ||
++    !allowRetainedInstruction && (instructions[0] === previousBinding.instruction || targets[0] === previousBinding.target) ||
++    tiles.some((tile, index) => previousBinding.tiles.includes(tile) || previousBinding.images.includes(images[index][0])))) {
++    return { unsupported: "layout" };
++  }
++  if (binding && (binding.document !== document || size !== binding.size || binding.table !== table || binding.instruction !== instructions[0] || binding.target !== targets[0] ||
++    binding.button !== document.querySelector("#recaptcha-verify-button") ||
++    tiles.some((tile, index) => tile !== binding.tiles[index] || index !== replacementIndex && images[index][0] !== binding.images[index]))) return { unsupported: "layout" };
++  const pending = tiles.flatMap((tile, index) => tile.classList.contains("rc-imageselect-dynamic-selected") ? [index] : []);
++  if ([...document.querySelectorAll(".rc-imageselect-dynamic-selected")].some(element => !tiles.includes(element))) return { unsupported: "dynamic", dynamicReason: "foreign_marker" };
++  if (pending.some(index => !binding || index !== replacementIndex)) return { unsupported: "dynamic", dynamicReason: "pending_tile" };
++  const moreErrors = [...document.querySelectorAll(".rc-imageselect-error-dynamic-more")];
++  if (moreErrors.some(visible) && !(allowDynamicMore && binding?.dynamic && size === 3 &&
++    moreErrors.length === 1 && moreErrors[0] === binding.moreError)) return { unsupported: "dynamic", dynamicReason: "more_visible" };
++  // A valid newly inserted native image can have no currentSrc before loading.
++  if (images.some(([item]) => !item.complete || !item.naturalWidth)) return null;
++  const slots = [];
++  let fullImage, source = "", pixels = "";
++  for (const [image] of images) {
++    let url;
++    try { url = new URL(image.currentSrc); } catch { return { unsupported: "source" }; }
++    if (url.protocol !== "https:" || !["www.google.com", "www.recaptcha.net"].includes(url.hostname) ||
++      url.username || url.password || url.port || url.pathname !== `/recaptcha/${namespace}/payload`) return { unsupported: "source" };
++    const full = image.naturalWidth >= 300 && image.naturalWidth <= 1024 && image.naturalHeight === image.naturalWidth;
++    const single = Boolean(binding?.dynamic) && size === 3 && image.naturalWidth === 100 && image.naturalHeight === 100;
++    if (!full && !single) return { unsupported: "geometry" };
++    if (!image.classList.contains(full ? `rc-image-tile-${size}${size}` : "rc-image-tile-11")) return { unsupported: "layout" };
++    if (full) {
++      if (fullImage && (image.currentSrc !== source || image.naturalWidth !== fullImage.naturalWidth)) return { unsupported: "source" };
++      fullImage ||= image; source = image.currentSrc;
++    }
++    slots.push({ source: image.currentSrc, width: image.naturalWidth, pixels: "" });
++  }
++  const capture = image => {
++    const canvas = document.createElement("canvas");
++    canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
++    const context = canvas.getContext("2d");
++    if (!context) return null;
++    try { context.drawImage(image, 0, 0); return canvas.toDataURL("image/png").split(",")[1]; } catch { return null; }
++  };
++  if (fullImage) pixels = capture(fullImage);
++  for (let index = 0; index < slots.length; index++) {
++    slots[index].pixels = slots[index].width === 100 ? capture(images[index][0]) : pixels;
++    if (!slots[index].pixels || slots[index].pixels.length > 2_000_000) return { unsupported: "pixels" };
++  }
++  const selected = tiles.flatMap((tile, index) => tile.classList.contains("rc-imageselect-tileselected") ? [index] : []);
++  if (replacementIndex !== undefined) {
++    const image = images[replacementIndex][0];
++    if (pending.length || selected.length) {
++      if (selected.some(index => index !== replacementIndex)) return { unsupported: "dynamic" };
++      return null;
++    }
++    if (image === binding.images[replacementIndex] || image.naturalWidth !== 100) return null;
++    // One selected slot owns one native replacement node until its stable pixels
++    // have been classified. Replacing that node again is an uncertain receipt.
++    if (binding.candidate && binding.candidate !== image) return { unsupported: "layout" };
++    binding.candidate = image;
++  }
++  let compositePixels;
++  if (composite) {
++    const boundMoreError = moreErrors.length === (binding?.moreError ? 1 : 0) &&
++      (!binding?.moreError || moreErrors[0] === binding.moreError);
++    if (!binding?.dynamic || size !== 3 || selected.length || pending.length || !boundMoreError ||
++      (!allowUnchangedComposite && !moreErrors.some(visible))) return { unsupported: "dynamic", dynamicReason: "composite_state" };
++    const canvas = document.createElement("canvas"); canvas.width = canvas.height = 300;
++    const context = canvas.getContext("2d");
++    if (!context) return { unsupported: "pixels" };
++    try {
++      images.forEach(([image], index) => {
++        const x = index % 3 * 100, y = Math.floor(index / 3) * 100;
++        if (image.naturalWidth === 100) context.drawImage(image, x, y, 100, 100);
++        else {
++          const edge = image.naturalWidth / 3;
++          context.drawImage(image, index % 3 * edge, Math.floor(index / 3) * edge, edge, edge, x, y, 100, 100);
++        }
++      });
++      compositePixels = canvas.toDataURL("image/png").split(",")[1];
++    } catch { return { unsupported: "pixels" }; }
++    if (!compositePixels || compositePixels.length > 2_000_000) return { unsupported: "pixels" };
++  }
++  const buttons = document.querySelectorAll("#recaptcha-verify-button");
++  const label = buttons.length === 1 && visible(buttons[0]) && !buttons[0].disabled ? normalize(buttons[0].innerText).toLowerCase() : "";
++  const rejections = [["dynamic_more", ".rc-imageselect-error-dynamic-more"],
++    ["select_more", ".rc-imageselect-error-select-more"], ["incorrect", ".rc-imageselect-incorrect-response"]]
++    .flatMap(([reason, selector]) => [...document.querySelectorAll(selector)].filter(visible).map(() => reason));
++  return {
++    size, source, pixels, slots, target: normalize(targets[0].innerText).toLowerCase(),
++    instruction: normalize(instructions[0].innerText).toLowerCase(), selected, pending,
++    rejection: rejections.length > 1 ? "ambiguous" : rejections[0] ?? "none",
++    completionAction: ["verify", "skip", "next"].includes(label) ? label : "unsupported",
++    ...(composite ? { compositePixels } : {}),
++  };
++}
++
++export function staticGridQuestion(state, diagnostic) {
++  if (!state || ![3, 4].includes(state.size) || typeof state.target !== "string" || typeof state.instruction !== "string") {
++    if (diagnostic) diagnostic.instructionVariant = "malformed";
++    fail("grid_question_malformed");
++  }
++  // Google's image template places the article inside strong for fire hydrant,
++  // and outside strong for bus/school bus. Preserve those exact size-3 forms.
++  const target = state.size === 3 && state.target === "a fire hydrant" ? "fire hydrant" : state.target;
++  const entries = [...TARGETS].filter(([, names]) => names.includes(target));
++  const prefix = `select all ${state.size === 3 ? "images" : "squares"} with ${state.target}`;
++  const prefixes = [[prefix, target !== state.target]];
++  if (state.size === 3 && ["bus", "school bus"].includes(state.target)) prefixes.push([`select all images with a ${state.target}`, true]);
++  let instructionVariant = "unknown";
++  for (const [text, article] of prefixes) {
++    if ((article ? [`${text}.`] : [text, `${text}.`]).includes(state.instruction)) {
++      instructionVariant = article ? "static_article_bare" : "static_bare";
++      break;
++    }
++    if (!article && [`${text} if there are none, click skip`, `${text} if there are none, click skip.`,
++      `${text}. if there are none, click skip`, `${text}. if there are none, click skip.`].includes(state.instruction)) {
++      instructionVariant = "static_skip";
++      break;
++    }
++  }
++  if (instructionVariant === "unknown") {
++    if (state.instruction.includes("click verify once there are none left")) instructionVariant = "dynamic_none_left";
++    else if (state.instruction.startsWith(`select all ${state.size === 3 ? "squares" : "images"} with `)) instructionVariant = "prefix_mismatch";
++  }
++  if (diagnostic) Object.assign(diagnostic, { gridSize: state.size, targetSupported: entries.length === 1, instructionVariant });
++  if (entries.length !== 1) fail("grid_target_unsupported");
++  if (!instructionVariant.startsWith("static_")) fail("grid_instruction_unsupported");
++  return entries[0][0];
++}
++
++function nativeGridQuestion(state, diagnostic) {
++  try { return { question: staticGridQuestion(state, diagnostic), dynamic: false }; }
++  catch (error) {
++    if (!(error instanceof NativeCaptchaError) || error.reason !== "grid_instruction_unsupported" || state.size !== 3) throw error;
++    const target = state.target === "a fire hydrant" ? "fire hydrant" : state.target;
++    const entries = [...TARGETS].filter(([, names]) => names.includes(target));
++    const prefixes = [[`select all images with ${state.target}`, target !== state.target]];
++    if (["bus", "school bus"].includes(state.target)) prefixes.push([`select all images with a ${state.target}`, true]);
++    const suffixes = ["click verify once there are none left", "click verify once there are none left."];
++    const supported = prefixes.some(([prefix]) => [prefix, `${prefix}.`]
++      .some(text => suffixes.some(suffix => [text + suffix, `${text} ${suffix}`].includes(state.instruction))));
++    if (entries.length !== 1 || !supported) throw error;
++    if (diagnostic) diagnostic.instructionVariant = "dynamic_none_left";
++    return { question: entries[0][0], dynamic: true };
++  }
++}
++
++export function classificationHasObject(response) {
++  if (!response || response.errorId !== 0) fail("solver_error");
++  if (response.status !== "ready") fail("solver_not_ready");
++  const solution = response.solution;
++  if (!solution || typeof solution !== "object" || Array.isArray(solution) ||
++    Object.keys(solution).sort().join(",") !== "hasObject,size,type" || solution.type !== "single" ||
++    solution.size !== 1 || typeof solution.hasObject !== "boolean") fail("solver_solution_unsupported");
++  return solution.hasObject;
++}
++
++export function classificationObjects(response, size) {
++  const solution = response?.solution;
++  if (!response || response.errorId !== 0) fail("solver_error");
++  if (response.status !== "ready") fail("solver_not_ready");
++  if (!solution || typeof solution !== "object" ||
++    Array.isArray(solution) || Object.keys(solution).sort().join(",") !== "objects,size,type" || solution.type !== "multi" ||
++    solution.size !== size || ![3, 4].includes(size) || !Array.isArray(solution.objects) || solution.objects.length > size * size ||
++    solution.objects.some(index => !Number.isInteger(index) || index < 0 || index >= size * size) ||
++    new Set(solution.objects).size !== solution.objects.length) fail("solver_solution_unsupported");
++  return [...solution.objects];
++}
++
++async function classifyGrid(state, challenge, { apiKey, timeoutMs, deadline, diagnostic, question, single = false }) {
++  diagnostic.stage = "solver_configuration";
++  if (!apiKey) fail("solver_unavailable");
++  question ??= staticGridQuestion(state);
++  const budget = currentLoginBudget();
++  diagnostic.stage = "solver_budget";
++  budget?.use("solver"); // Each synchronous createTask is a separately charged allowance.
++  if (budget) diagnostic.solverReservations++;
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(timeoutMs, deadline - Date.now())));
++  timer.unref?.();
++  try {
++    diagnostic.stage = "solver_request";
++    const requestOptions = {
++      method: "POST", headers: { "content-type": "application/json", accept: "application/json" },
++      body: JSON.stringify({ clientKey: apiKey, task: {
++        type: "ReCaptchaV2Classification", image: state.pixels, question,
++        websiteURL: challenge.websiteURL, websiteKey: challenge.sitekey,
++      } }),
++      signal: budget ? AbortSignal.any([controller.signal, budget.signal]) : controller.signal,
++    };
++    // This counts fetch invocations, not provider receipt or successful solves.
++    diagnostic.solverDispatches++;
++    const pending = fetch("https://api.capsolver.com/createTask", requestOptions);
++    nativeLog("reddit_prelogin_native_solver_dispatched", diagnostic);
++    const response = await pending;
++    diagnostic.stage = "solver_response";
++    if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599) diagnostic.solverHttpStatus = response.status;
++    if (!response.ok || response.status !== 200) fail("solver_http_rejected");
++    diagnostic.stage = "solver_body";
++    const result = await response.json();
++    diagnostic.stage = "solver_response";
++    budget?.check();
++    if (Date.now() >= deadline) fail("native_deadline_exceeded");
++    return single ? classificationHasObject(result) : classificationObjects(result, state.size);
++  } finally { clearTimeout(timer); }
++}
++
++// The route remains installed until this login page closes. Native callbacks
++// can submit synchronously during checkbox/Verify; reserve the sole POST before
++// any asynchronous inspection so concurrent callbacks cannot both pass.
++// Both Reddit widgets use the same native image recipe. Each owner supplies
++// its exact form guard and completion receipt; no page code grants a retry.
++async function solveRedditNativeWidget(page, challenge, { ownerMatches, receiptStarted, completed,
++  apiKey, timeoutMs, deadline, diagnostic, namespace = "api2", onChallengeBound }) {
++  const budget = currentLoginBudget();
++  const check = () => { budget?.check(); if (Date.now() >= deadline) fail("native_deadline_exceeded"); };
++  const settled = () => { check(); return completed(); };
++  const formMatches = ownerMatches;
++  // Every native image round shares the operation's bounded solver allowance.
++  const retainedSolverAllowance = 0;
++  let gridBinding, completionBinding, frame, verifiedState;
++  let dynamic = false, refinementUsed = false, refinementArmed = false, refinementPixels;
++  if (!["api2", "enterprise"].includes(namespace)) fail("widget_namespace_unsupported");
++  try {
++    diagnostic.stage = "form_binding";
++    const frames = (path) => page.frames().filter(frame => recaptchaFrame(frame, page, path, challenge));
++    if (!await formMatches()) fail("form_mismatch");
++    if (frames(`/recaptcha/${namespace}/anchor`).length !== 1) fail("anchor_frame_unsupported");
++    const anchor = frames(`/recaptcha/${namespace}/anchor`)[0];
++    const anchorURL = anchor.url();
++    const checkbox = anchor.locator("#recaptcha-anchor");
++    const anchorMatches = async () => {
++      check();
++      if (!await formMatches()) fail("form_changed");
++      if (anchor.url() !== anchorURL || frames(`/recaptcha/${namespace}/anchor`).length !== 1 || frames(`/recaptcha/${namespace}/anchor`)[0] !== anchor) fail("anchor_changed");
++    };
++    const checkboxState = () => anchor.evaluate(() => {
++      const controls = document.querySelectorAll("#recaptcha-anchor");
++      const box = controls[0];
++      const rect = box?.getBoundingClientRect();
++      return { count: controls.length, checked: box?.getAttribute("aria-checked") ?? null,
++        visible: Boolean(rect?.width && rect?.height && getComputedStyle(box).visibility === "visible") };
++    });
++    const freshRound = async () => {
++      diagnostic.stage = "next_grid_readiness";
++      const bound = async () => {
++        check();
++        const formValid = await formMatches();
++        if (receiptStarted() || settled()) return false;
++        if (!formValid || anchor.url() !== anchorURL || frames(`/recaptcha/${namespace}/anchor`).length !== 1 ||
++          frames(`/recaptcha/${namespace}/anchor`)[0] !== anchor || frame.url() !== frameURL ||
++          frames(`/recaptcha/${namespace}/bframe`).length !== 1 || frames(`/recaptcha/${namespace}/bframe`)[0] !== frame) fail("bound_state_changed");
++        const visible = await (await frame.frameElement()).isVisible() && await (await anchor.frameElement()).isVisible();
++        if (receiptStarted() || settled()) return false;
++        return visible;
++      };
++      if (!await bound()) return null;
++      // Next and Skip use an animated carousel and may retain the instruction wrapper.
++      // Wait without solving or clicking until one fresh table is fully ready.
++      const carouselAction = ["next", "skip"].includes(diagnostic.completionAction);
++      if (carouselAction && await frame.evaluate(() => Boolean(document.querySelector(
++        "table.rc-imageselect-carousel-leaving-left, table.rc-imageselect-carousel-entering-right")))) return null;
++      const first = await frame.evaluate(gridState, { namespace, previousBinding: completionBinding,
++        allowRetainedInstruction: carouselAction });
++      if (receiptStarted() || settled()) return null;
++      if (!first) return null;
++      if (first.unsupported) {
++        diagnostic.completionTransition = `${first.unsupported}_unsupported`;
++        fail("next_grid_unsupported");
++      }
++      if (first.selected.length || first.pending.length) {
++        diagnostic.completionTransition = "selection_not_reset";
++        fail("next_grid_unsupported");
++      }
++      if (first.source === verifiedState.source || first.pixels === verifiedState.pixels) {
++        diagnostic.completionTransition = "image_not_fresh";
++        fail("next_grid_unsupported");
++      }
++      diagnostic.stage = "next_grid_question";
++      const parsed = nativeGridQuestion(first, diagnostic);
++      const snapshot = budget?.snapshot();
++      if (!snapshot || snapshot.limits.solver - snapshot.attempts.solver <= retainedSolverAllowance) fail("solver_budget_reserved");
++      const captured = await frame.evaluateHandle(gridDOMBinding, { dynamic: parsed.dynamic });
++      let retained = false;
++      try {
++        await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
++        if (!await bound()) {
++          if (receiptStarted() || settled()) return null;
++          fail("next_grid_changed");
++        }
++        const second = await frame.evaluate(gridState, { namespace, completionBinding: captured, previousBinding: completionBinding, allowRetainedInstruction: carouselAction });
++        if (receiptStarted() || settled()) return null;
++        if (!second || second.unsupported || second.completionTransition || JSON.stringify(second) !== JSON.stringify(first)) fail("next_grid_changed");
++        if (!await bound()) {
++          if (receiptStarted() || settled()) return null;
++          fail("next_grid_changed");
++        }
++        retained = true;
++        return { state: first, binding: captured };
++      } finally { if (!retained) await captured.dispose().catch(() => {}); }
++    };
++    const refineMore = async (unchanged = false) => {
++      if (!dynamic || refinementUsed) fail("dynamic_refinement_exhausted");
++      diagnostic.stage = "dynamic_refinement_readiness";
++      const read = async () => {
++        check();
++        const formValid = await formMatches();
++        if (receiptStarted() || settled()) return null;
++        if (!formValid || anchor.url() !== anchorURL || frames(`/recaptcha/${namespace}/anchor`).length !== 1 ||
++          frames(`/recaptcha/${namespace}/anchor`)[0] !== anchor || frame.url() !== frameURL || frames(`/recaptcha/${namespace}/bframe`).length !== 1 ||
++          frames(`/recaptcha/${namespace}/bframe`)[0] !== frame || !await (await frame.frameElement()).isVisible() ||
++          !await (await anchor.frameElement()).isVisible()) fail("bound_state_changed");
++        const current = await frame.evaluate(gridState, { namespace, binding: gridBinding, completionBinding,
++          allowDynamicMore: true, composite: true, allowUnchangedComposite: unchanged });
++        if (receiptStarted() || settled()) return null;
++        if (!current || current.unsupported || current.completionTransition || current.size !== 3 || current.selected.length || current.pending.length ||
++          current.target !== verifiedState.target || current.instruction !== verifiedState.instruction ||
++          current.source !== verifiedState.source || current.pixels !== verifiedState.pixels ||
++          JSON.stringify(current.slots) !== JSON.stringify(verifiedState.slots) || current.completionAction !== "verify") fail("dynamic_refinement_changed");
++        return current;
++      };
++      const first = await read();
++      if (!first) return null;
++      await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
++      const second = await read();
++      if (!second) return null;
++      if (JSON.stringify(second) !== JSON.stringify(first)) fail("dynamic_refinement_changed");
++      const snapshot = budget?.snapshot();
++      if (!snapshot || snapshot.limits.solver - snapshot.attempts.solver <= retainedSolverAllowance) fail("solver_budget_reserved");
++      refinementUsed = true;
++      diagnostic.refinementAttempts = (diagnostic.refinementAttempts || 0) + 1;
++      diagnostic.refinementReason = unchanged ? "no_progress" : "more_visible";
++      const { compositePixels, ...state } = first;
++      return { refineGrid: state, refinementPixels: compositePixels };
++    };
++    const finish = async (allowNextGrid = false) => {
++      diagnostic.stage = "native_completion";
++      let unchangedSince;
++      const transition = value => {
++        diagnostic.stage = "native_completion";
++        if (diagnostic.completionTransition !== value) {
++          diagnostic.completionTransition = value;
++          nativeLog("reddit_prelogin_native_transition", diagnostic);
++        }
++      };
++      while (!settled()) {
++        if (!receiptStarted() && verifiedState) {
++          let current;
++          if (page.frames().includes(frame)) {
++            try {
++              current = await frame.evaluate(gridState, { namespace, binding: gridBinding, completionBinding });
++            } catch (error) {
++              // The exact protected callback may discard the old frame during
++              // this read. Never classify a stale snapshot after its receipt.
++              if (receiptStarted() || settled()) continue;
++              if (page.frames().includes(frame)) throw error;
++            }
++            if (receiptStarted() || settled()) continue;
++          }
++          const state = !page.frames().includes(frame) ? frames(`/recaptcha/${namespace}/bframe`).length ? "frame_changed" : "frame_detached" :
++            frame.url() !== frameURL || frames(`/recaptcha/${namespace}/bframe`).length !== 1 ? "frame_changed" :
++              current?.completionTransition || (current?.unsupported ? `${current.unsupported}_unsupported` : !current ? "not_ready" :
++              current.target !== verifiedState.target ? "target_changed" :
++                current.instruction !== verifiedState.instruction ? "instruction_changed" :
++                  current.source !== verifiedState.source ? "source_changed" :
++                    current.pixels !== verifiedState.pixels ? "pixels_changed" :
++                      dynamic && JSON.stringify(current.slots) !== JSON.stringify(verifiedState.slots) ? "pixels_changed" : "unchanged");
++          if (current?.dynamicReason) diagnostic.dynamicReason = current.dynamicReason;
++          if (current?.selected) diagnostic.selectedCount = current.selected.length;
++          if (current?.pending) diagnostic.pendingCount = current.pending.length;
++          if (current?.rejection) diagnostic.rejection = current.rejection;
++          transition(state);
++          unchangedSince = state === "unchanged" ? unchangedSince ?? Date.now() : undefined;
++          if (allowNextGrid && state === "dynamic_unsupported" && current.dynamicReason === "more_visible") {
++            let refinement;
++            try { refinement = await refineMore(); }
++            catch (error) {
++              if (receiptStarted() || settled()) continue;
++              throw error;
++            }
++            if (receiptStarted() || settled()) continue;
++            if (refinement) return refinement;
++            continue;
++          }
++          if (allowNextGrid && state === "node_changed") {
++            let nextGrid;
++            try { nextGrid = await freshRound(); }
++            catch (error) {
++              if (receiptStarted() || settled()) continue;
++              throw error;
++            }
++            if (receiptStarted() || settled()) {
++              await nextGrid?.binding.dispose().catch(() => {});
++              continue;
++            }
++            if (nextGrid) {
++              diagnostic.stage = "native_completion";
++              diagnostic.dynamicReason = undefined;
++              transition("next_grid_ready");
++              return { nextGrid: nextGrid.state, nextGridBinding: nextGrid.binding };
++            }
++            transition("not_ready");
++            await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
++            continue;
++          }
++          if (!["hidden", "detached", "frame_detached", "not_ready", "unchanged"].includes(state)) fail("grid_changed_after_verify");
++          // Some challenges leave the same dynamic grid visible without the
++          // "select more" banner. Reclassify its current pixels once, including
++          // every replacement, instead of waiting out the whole login budget.
++          if (allowNextGrid && dynamic && !refinementUsed && unchangedSince !== undefined && Date.now() - unchangedSince >= 5000) {
++            let refinement;
++            try { refinement = await refineMore(true); }
++            catch (error) {
++              if (receiptStarted() || settled()) continue;
++              throw error;
++            }
++            if (receiptStarted() || settled()) continue;
++            if (refinement) return refinement;
++          }
++        }
++        if (!receiptStarted() && unchangedSince !== undefined && Date.now() - unchangedSince >= 10000) fail("captcha_no_progress");
++        await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
++      }
++      return;
++    };
++    diagnostic.stage = "checkbox_readiness";
++    nativeLog("reddit_prelogin_native_checkbox_wait", diagnostic);
++    while (!settled()) {
++      if (receiptStarted()) return await finish();
++      try {
++        await anchorMatches();
++        const state = await checkboxState();
++        check();
++        if (receiptStarted() || settled()) return await finish();
++        if (state.count > 1) fail("checkbox_ambiguous");
++        if (state.count === 1 && state.checked !== null && state.checked !== "false") fail("checkbox_state_unsupported");
++        if (state.count === 1 && state.visible && state.checked === "false") break;
++      } catch (error) {
++        // A protected native callback can discard the old document while a
++        // readiness read is pending. Only its exact fenced receipt may finish.
++        if (receiptStarted() || settled()) return await finish();
++        throw error;
++      }
++      await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
++    }
++    if (settled() || receiptStarted()) return await finish();
++    diagnostic.stage = "checkbox_click";
++    check();
++    await anchorMatches();
++    // Finish pointer hit-testing in the new cross-origin frame before the
++    // single checkbox click, then recheck the bound control after hovering.
++    await checkbox.hover({ timeout: Math.max(1, deadline - Date.now()) });
++    const readyCheckbox = await checkboxState();
++    check();
++    if (readyCheckbox.count !== 1 || !readyCheckbox.visible || readyCheckbox.checked !== "false") fail("checkbox_changed");
++    await checkbox.click({ timeout: Math.max(1, deadline - Date.now()) });
++    diagnostic.stage = "challenge_frame";
++    while (!settled()) {
++      if (receiptStarted()) return await finish(); // Checkbox accepted without solver work.
++      const challenges = frames(`/recaptcha/${namespace}/bframe`);
++      if (challenges.length > 1) fail("challenge_frame_ambiguous");
++      if (challenges.length === 1 && await (await challenges[0].frameElement()).isVisible()) { frame = challenges[0]; break; }
++      await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
++    }
++    if (settled()) return await finish();
++    const frameURL = frame.url();
++    onChallengeBound?.(frame, frameURL);
++    let state;
++    diagnostic.stage = "grid_readiness";
++    while (!settled()) {
++      state = await frame.evaluate(gridState, { namespace });
++      if (state) break;
++      await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
++    }
++    if (settled() || receiptStarted()) return await finish();
++    while (true) {
++    if (!state) fail("grid_unsupported");
++    if (state.dynamicReason) diagnostic.dynamicReason = state.dynamicReason;
++    if (state.unsupported) fail(["layout", "dynamic", "source", "geometry", "pixels"].includes(state.unsupported) ? `grid_${state.unsupported}_unsupported` : "grid_unsupported");
++    if (state.selected.length) fail("grid_unsupported");
++    diagnostic.stage = "grid_question";
++    if (!refinementArmed) diagnostic.round = (diagnostic.round || 0) + 1;
++    const parsed = nativeGridQuestion(state, diagnostic);
++    dynamic = parsed.dynamic;
++    if (!gridBinding) gridBinding = await frame.evaluateHandle(gridDOMBinding, { dynamic });
++    const boundMatches = async () => {
++      check();
++      if (receiptStarted() || settled() || !await formMatches() ||
++        anchor.url() !== anchorURL || frames(`/recaptcha/${namespace}/anchor`).length !== 1 || frames(`/recaptcha/${namespace}/anchor`)[0] !== anchor ||
++        frame.url() !== frameURL || frames(`/recaptcha/${namespace}/bframe`).length !== 1 || frames(`/recaptcha/${namespace}/bframe`)[0] !== frame ||
++        !await (await frame.frameElement()).isVisible() || !await (await anchor.frameElement()).isVisible()) fail("bound_state_changed");
++    };
++    const sameQuestion = current => current && !current.unsupported && current.size === state.size &&
++      current.target === state.target && current.instruction === state.instruction;
++    const recheck = async (selected, expected = state) => {
++      await boundMatches();
++      const current = await frame.evaluate(gridState, { namespace, binding: gridBinding, allowDynamicMore: refinementArmed });
++      if (!sameQuestion(current) || current.source !== expected.source || current.pixels !== expected.pixels ||
++        dynamic && JSON.stringify(current.slots) !== JSON.stringify(expected.slots) ||
++        current.selected.join(",") !== [...selected].sort((a, b) => a - b).join(",")) fail("grid_changed");
++      return current;
++    };
++    const requireSolveAllowance = () => {
++      // Every replacement is charged against the same bounded allowance.
++      check();
++      const snapshot = budget?.snapshot();
++      if (!snapshot || snapshot.limits.solver - snapshot.attempts.solver <= retainedSolverAllowance) fail("solver_budget_reserved");
++    };
++    await recheck([]);
++    if (dynamic) requireSolveAllowance();
++    const options = { apiKey, timeoutMs, deadline, diagnostic, question: parsed.question };
++    let objects;
++    try { objects = await classifyGrid(refinementArmed ? { ...state, pixels: refinementPixels } : state, challenge, options); }
++    catch (error) {
++      if (receiptStarted() || settled()) return await finish();
++      throw error;
++    }
++    if (receiptStarted() || settled()) return await finish();
++    if (refinementArmed && !objects.length) fail("dynamic_refinement_empty");
++    nativeLog("reddit_prelogin_native_classified", { ...diagnostic, gridSize: state.size, selectedCount: objects.length });
++    let expected = state;
++    const selected = [];
++    diagnostic.stage = "grid_click";
++    for (const index of objects) {
++      if (!dynamic) {
++        await recheck(selected);
++        await frame.locator(".rc-imageselect-tile").nth(index).click({ timeout: Math.max(1, deadline - Date.now()) });
++        selected.push(index);
++        continue;
++      }
++      let hasObject = true;
++      while (hasObject) {
++        // A positive click requires its own remaining replacement solve.
++        requireSolveAllowance();
++        diagnostic.stage = "grid_click";
++        await recheck([], expected);
++        await frame.locator(".rc-imageselect-tile").nth(index).click({ timeout: Math.max(1, deadline - Date.now()) });
++        diagnostic.stage = "replacement_readiness";
++        let replacement, previous;
++        while (true) {
++          await boundMatches();
++          const current = await frame.evaluate(gridState, { namespace, binding: gridBinding, replacementIndex: index, allowDynamicMore: refinementArmed });
++          if (current?.dynamicReason) diagnostic.dynamicReason = current.dynamicReason;
++          if (current?.unsupported) fail(["layout", "dynamic", "source", "geometry", "pixels"].includes(current.unsupported) ? `replacement_${current.unsupported}_unsupported` : "replacement_unsupported");
++          if (current) {
++            if (!sameQuestion(current) || current.slots.some((slot, slotIndex) => slotIndex !== index &&
++              JSON.stringify(slot) !== JSON.stringify(expected.slots[slotIndex])) ||
++              current.slots[index].source === expected.slots[index].source) fail("replacement_changed");
++            if (previous) {
++              if (JSON.stringify(current.slots) !== JSON.stringify(previous.slots)) fail("replacement_changed");
++              replacement = current; break;
++            }
++            previous = current;
++          } else if (previous) fail("replacement_changed");
++          await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
++        }
++        // Commit exactly the observed candidate node before dispatch; every
++        // subsequent read binds all nine nodes and immutable solver pixels.
++        await frame.evaluate(({ binding, index }) => {
++          if (!binding.candidate || binding.tiles[index].querySelector("img") !== binding.candidate) throw new Error("replacement changed");
++          binding.images[index] = binding.candidate; binding.candidate = null;
++        }, { binding: gridBinding, index });
++        expected = replacement;
++        await recheck([], expected);
++        requireSolveAllowance();
++        hasObject = await classifyGrid({ pixels: expected.slots[index].pixels }, challenge, { ...options, single: true });
++        diagnostic.stage = "replacement_classified";
++        await recheck([], expected);
++      }
++    }
++    diagnostic.stage = "grid_verify";
++    const allowSkip = !dynamic && !selected.length && diagnostic.instructionVariant === "static_skip";
++    const allowNext = !dynamic && state.size === 4 && selected.length > 0 && diagnostic.instructionVariant === "static_skip";
++    const actionMatches = async () => {
++      const current = await recheck(selected, expected);
++      diagnostic.completionAction = current.completionAction;
++      if (current.completionAction !== "verify" && !(allowSkip && current.completionAction === "skip") &&
++          !(allowNext && current.completionAction === "next")) fail("verify_unsupported");
++      return current.completionAction;
++    };
++    const completionAction = await actionMatches();
++    completionBinding = await frame.evaluateHandle(gridDOMBinding);
++    if (await actionMatches() !== completionAction) fail("verify_unsupported");
++    verifiedState = expected;
++    diagnostic.verifyAttempts = (diagnostic.verifyAttempts || 0) + 1;
++    nativeLog("reddit_prelogin_native_action", diagnostic);
++    const button = await gridBinding.getProperty("button");
++    try { check(); await button.asElement().click({ timeout: Math.max(1, deadline - Date.now()) }); }
++    finally { await button.dispose(); }
++    refinementArmed = false;
++    const completed = await finish(true);
++    if (completed === undefined) return;
++    if (completed.refineGrid) {
++      state = completed.refineGrid; refinementPixels = completed.refinementPixels; refinementArmed = true;
++      await completionBinding.dispose().catch(() => {}); completionBinding = undefined;
++      if (receiptStarted() || settled()) return await finish();
++      continue;
++    }
++    state = completed.nextGrid;
++    await gridBinding?.dispose().catch(() => {});
++    await completionBinding.dispose().catch(() => {});
++    gridBinding = completed.nextGridBinding;
++    completionBinding = undefined;
++    refinementUsed = false;
++    diagnostic.refinementReason = undefined;
++    diagnostic.completionTransition = undefined;
++    diagnostic.completionAction = undefined;
++    }
++  } finally {
++    await completionBinding?.dispose().catch(() => {});
++    await gridBinding?.dispose().catch(() => {});
++  }
++}
++
++// Only the native credential owner may enter this path after its first exact
++// HTTP 401 receipt. Success is its fresh, bound Enterprise checkbox callback.
++export async function clearRedditNativeLoginCheckbox(page, challenge, options) {
++  const diagnostic = { stage: "form_binding", solverReservations: 0, solverDispatches: 0, postAttempts: 0,
++    purpose: "credential_checkbox" };
++  nativeLog("reddit_prelogin_native_started", diagnostic);
++  try {
++    await solveRedditNativeWidget(page, challenge, { ...options, namespace: "enterprise", diagnostic });
++  } catch (error) {
++    nativeLog("reddit_prelogin_native_failed", diagnostic, nativeFailureReason(error, diagnostic.stage, currentLoginBudget()));
++    throw error;
++  }
++}
++
++export async function clearRedditNativeCaptcha(context, page, challenge, { formGuard, apiKey, timeoutMs, episodeTimeoutMs = timeoutMs }) {
++  const budget = currentLoginBudget();
++  const deadline = Math.min(Date.now() + episodeTimeoutMs, budget?.deadline ?? Infinity);
++  const check = () => { budget?.check(); if (Date.now() >= deadline) fail("native_deadline_exceeded"); };
++  const diagnostic = { stage: "form_binding", solverReservations: 0, solverDispatches: 0, postAttempts: 0 };
++  let formBinding;
++  nativeLog("reddit_prelogin_native_started", diagnostic);
++  try {
++    formBinding = await page.evaluateHandle(() => ({
++      form: document.forms[0], response: document.forms[0]?.querySelector('textarea[name="g-recaptcha-response"]'),
++      widget: document.forms[0]?.querySelector("[data-sitekey]"),
++    }));
++    const formMatches = async (matchResponse) => Boolean(await page.evaluate(formGuard, {
++      expectedSitekey: challenge.sitekey, expectedWebsiteURL: challenge.websiteURL,
++      expectedFormAction: challenge.formAction, expectedBinding: formBinding, matchResponse,
++    }));
++    diagnostic.stage = "submission_fence";
++    let postCount = 0;
++    let postAllowed = false;
++    let invalidPost = false;
++    let postFailureReason = "post_rejected";
++    let allowedRequest;
++    let postResponse;
++    let authorizations = 0;
++    let authorizedToken;
++    let resolveAuthorization;
++    const authorized = new Promise(resolve => { resolveAuthorization = resolve; });
++    const nativeFence = { name: `redditNativeFence_${crypto.randomBytes(16).toString("hex")}`, nonce: crypto.randomBytes(32).toString("hex") };
++    await page.exposeBinding(nativeFence.name, (source, snapshot) => {
++      authorizations++;
++      if (source.frame !== page.mainFrame() || authorizations !== 1 || snapshot?.nonce !== nativeFence.nonce ||
++        snapshot.accepted !== true || typeof snapshot.token !== "string" || !/^[A-Za-z0-9_.-]{20,16384}$/.test(snapshot.token)) {
++        invalidPost = true;
++        postFailureReason = "callback_rejected";
++        resolveAuthorization(false);
++        return;
++      }
++      authorizedToken = snapshot.token;
++      resolveAuthorization(true);
++    });
++    page.on("response", response => { if (response.request() === allowedRequest) postResponse = response; });
++    const routeGuard = async route => {
++      const request = route.request();
++      let protectedPost = request.isNavigationRequest();
++      try { protectedPost ||= new URL(request.url()).origin === "https://www.reddit.com"; } catch { protectedPost = true; }
++      if (request.method() !== "POST" || !protectedPost) return route.fallback();
++      const approved = [credentialRequests, loginAuxiliaryRequests, loginCaptchaRequests]
++        .map(requests => requests.get(page)).find(approval => approval?.request === request);
++      if (approved) {
++        try {
++          budget?.check();
++          if (approved.consumed || approved.budget !== budget) return route.abort("blockedbyclient");
++          approved.consumed = true;
++          return route.fallback();
++        } catch { return route.abort("blockedbyclient"); }
++      }
++      postCount++;
++      diagnostic.stage = "native_post";
++      diagnostic.postAttempts = postCount;
++      let valid = false;
++      try {
++        check();
++        const data = request.postData();
++        const values = typeof data === "string" && data.length <= 16384 ? [...new URLSearchParams(data)] : [];
++        const hasAuthorization = await Promise.race([authorized, loginSleep(Math.min(1000, Math.max(1, deadline - Date.now()))).then(() => false)]);
++        check();
++        valid = postCount === 1 && request.isNavigationRequest() && request.frame() === page.mainFrame() &&
++          request.url() === challenge.formAction && values.length === 1 && values[0][0] === "g-recaptcha-response" &&
++          hasAuthorization && values[0][1] === authorizedToken;
++      } catch { /* Provider details and form content never enter logs. */ }
++      if (!valid || invalidPost) {
++        if (!invalidPost) postFailureReason = postCount > 1 ? "post_repeated" : "post_rejected";
++        invalidPost = true; return route.abort("blockedbyclient");
++      }
++      postAllowed = true;
++      allowedRequest = request;
++      return route.fallback();
++    };
++    await page.route("**/*", routeGuard);
++    if (!await page.evaluate(formGuard, {
++      expectedSitekey: challenge.sitekey, expectedWebsiteURL: challenge.websiteURL,
++      expectedFormAction: challenge.formAction, expectedBinding: formBinding, nativeFence,
++    })) fail("fence_unsupported");
++    let navigationDone = false;
++    let navigationResponse;
++    let navigationFailed = false;
++    // Attach both outcomes before clicking; no unhandled rejected wait on failure.
++    void page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: Math.max(1, deadline - Date.now()) }).then(response => {
++      navigationDone = true; navigationResponse = response;
++    }, () => { navigationFailed = true; });
++    const settled = () => { check(); if (invalidPost) fail(postFailureReason); if (navigationFailed) fail("navigation_failed"); return navigationDone; };
++    await solveRedditNativeWidget(page, challenge, { ownerMatches: formMatches,
++      receiptStarted: () => postCount > 0, completed: settled, apiKey, timeoutMs, deadline, diagnostic });
++    if (postCount !== 1 || !postAllowed || !navigationResponse || !postResponse || postResponse.request().method() !== "POST" ||
++        postResponse.request().url() !== challenge.formAction) fail("native_receipt_missing");
++      console.log(JSON.stringify({ event: "reddit_prelogin_native_submitted", ...diagnostic, status: postResponse.status(), navigationStatus: navigationResponse.status() }));
++      return postResponse.status() >= 400 ? postResponse.status() : navigationResponse.status();
++  } catch (error) {
++    nativeLog("reddit_prelogin_native_failed", diagnostic, nativeFailureReason(error, diagnostic.stage, budget));
++    throw error;
++  } finally {
++    await formBinding?.dispose();
++  }
++}
+--- /dev/null
++++ b/src/proxy/bridge.js
+@@ -0,0 +1,158 @@
++import http from "node:http";
++import net from "node:net";
++import tls from "node:tls";
++
++function upstreamSocket(proxy) {
++  return new Promise((resolve, reject) => {
++    const options = { host: proxy.hostname, port: Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80)) };
++    const socket = proxy.protocol === "https:" ? tls.connect({ ...options, servername: proxy.hostname }) : net.connect(options);
++    socket.once(proxy.protocol === "https:" ? "secureConnect" : "connect", () => resolve(socket));
++    socket.once("error", reject);
++  });
++}
++
++export function createSocketReader(socket, signal) {
++  let data = Buffer.alloc(0);
++  let pending = null;
++  const onAbort = () => {
++    if (pending) pending.reject(signal?.reason || new Error("request cancelled"));
++    pending = null;
++  };
++  signal?.addEventListener("abort", onAbort, { once: true });
++  const onData = chunk => {
++    data = Buffer.concat([data, chunk]);
++    if (!pending || data.length < pending.length) return;
++    const { length, resolve } = pending;
++    pending = null;
++    const result = data.subarray(0, length);
++    data = data.subarray(length);
++    resolve(result);
++  };
++  socket.on("data", onData);
++  return {
++    read: length => {
++      if (data.length >= length) {
++        const result = data.subarray(0, length);
++        data = data.subarray(length);
++        return Promise.resolve(result);
++      }
++      return new Promise((resolve, reject) => { pending = { length, resolve, reject }; });
++    },
++    finish: () => {
++      signal?.removeEventListener("abort", onAbort);
++      socket.off("data", onData);
++      if (data.length) socket.unshift(data);
++      data = Buffer.alloc(0);
++    },
++  };
++}
++
++async function socksTunnel(proxy, target) {
++  const destination = new URL(`http://${target}`);
++  const socket = net.connect({ host: proxy.hostname, port: Number(proxy.port || 1080) });
++  await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
++  const reader = createSocketReader(socket);
++  const read = reader.read;
++  let established = false;
++  try {
++  const username = Buffer.from(decodeURIComponent(proxy.username || ""));
++  const password = Buffer.from(decodeURIComponent(proxy.password || ""));
++  socket.write(Buffer.from(username.length ? [5, 2, 0, 2] : [5, 1, 0]));
++  const greeting = await read(2);
++  if (greeting[0] !== 5) throw new Error("invalid SOCKS5 proxy response");
++  if (greeting[1] === 2) {
++    socket.write(Buffer.concat([Buffer.from([1, username.length]), username, Buffer.from([password.length]), password]));
++    const auth = await read(2);
++    if (auth[1] !== 0) throw new Error("SOCKS5 authentication failed");
++  } else if (greeting[1] !== 0) throw new Error("unsupported SOCKS5 authentication");
++  const host = Buffer.from(destination.hostname);
++  const port = Number(destination.port || 80);
++  socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, Buffer.from([port >> 8, port & 255])]));
++  const header = await read(4);
++  if (header[1] !== 0) throw new Error(`SOCKS5 connect failed (${header[1]})`);
++  const remaining = header[3] === 1 ? 4 : header[3] === 4 ? 16 : (await read(1))[0];
++  await read(remaining + 2);
++  reader.finish();
++  established = true;
++  return socket;
++  } finally {
++    if (!established) {
++      reader.finish();
++      socket.destroy();
++    }
++  }
++}
++
++async function tunnel(proxy, target) {
++  if (proxy.protocol === "socks5:") return socksTunnel(proxy, target);
++  if (!["http:", "https:"].includes(proxy.protocol)) throw new Error("unsupported CDP proxy scheme");
++  const socket = await upstreamSocket(proxy);
++  const authorization = proxy.username
++    ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString("base64")}\r\n`
++    : "";
++  socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${authorization}\r\n`);
++  await new Promise((resolve, reject) => {
++    let header = Buffer.alloc(0);
++    const onData = chunk => {
++      header = Buffer.concat([header, chunk]);
++      const end = header.indexOf("\r\n\r\n");
++      if (end < 0) {
++        if (header.length > 16_384) socket.destroy(new Error("proxy response headers are too large"));
++        return;
++      }
++      socket.off("data", onData);
++      const status = Number(header.toString("utf8", 0, end).split("\r\n")[0].split(" ")[1]);
++      const extra = header.subarray(end + 4);
++      if (status !== 200) {
++        socket.destroy();
++        reject(new Error(`proxy CONNECT failed (${status})`));
++        return;
++      }
++      if (extra.length) socket.unshift(extra);
++      resolve();
++    };
++    socket.on("data", onData);
++    socket.once("error", reject);
++  });
++  return socket;
++}
++
++// Chrome's CDP launch flags do not carry proxy credentials. This loopback-only
++// bridge keeps those credentials out of Chrome while preserving the caller's
++// exact per-account network affinity for every tunneled request.
++export async function startCDPProxyBridge(rawProxy) {
++  const proxy = new URL(rawProxy);
++  const sockets = new Set();
++  const server = http.createServer((request, response) => {
++    response.writeHead(405);
++    response.end();
++  });
++  server.on("connect", async (request, client, head) => {
++    sockets.add(client);
++    client.once("close", () => sockets.delete(client));
++    client.on("error", () => {});
++    let upstream;
++    try {
++      upstream = await tunnel(proxy, request.url);
++      sockets.add(upstream);
++      upstream.once("close", () => sockets.delete(upstream));
++      upstream.on("error", () => {});
++      client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
++      if (head.length) upstream.write(head);
++      upstream.pipe(client);
++      client.pipe(upstream);
++    } catch {
++      client.destroy();
++      upstream?.destroy();
++    }
++  });
++  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
++  return {
++    url: `http://127.0.0.1:${server.address().port}`,
++    close: async () => {
++      for (const socket of sockets) socket.destroy();
++      sockets.clear();
++      if (server.listening) await new Promise(resolve => server.close(resolve));
++    },
++  };
++}
+--- /dev/null
++++ b/src/signup/signup.js
+@@ -0,0 +1,297 @@
++import { MailTmMailbox } from "../email/mailtm.js";
++import { credentialSubmission, currentLoginBudget, loginSleep } from "../runtime/login-budget.js";
++import { advanceSignupState, randomSignupDetails, redditSignupCookies, SIGNUP_SELECTORS, xSignupCookies } from "./state.js";
++
++const NEXT = [/^next$/i, /^continue$/i];
++const SIGN_UP = [/^sign up$/i, /^create account$/i, /^create my account$/i];
++const VERIFY = [/^next$/i, /^verify$/i, /^confirm$/i, /^continue$/i, /^submit$/i];
++const OTP_TEXT = /verification code|confirmation code|security code|enter the code|we sent|check your email/i;
++const CAPTCHA_TEXT = /captcha|verify you are human|are you a robot/i;
++
++function timeout(maximum) {
++  return currentLoginBudget()?.timeout(maximum) ?? maximum;
++}
++
++async function field(page, selector, maximum = 20_000) {
++  const deadline = Date.now() + timeout(maximum);
++  for (;;) {
++    currentLoginBudget()?.check();
++    const locator = page.locator(selector).first();
++    if (await locator.count().catch(() => 0) && await locator.isVisible().catch(() => false)) return locator;
++    if (Date.now() >= deadline) return null;
++    await loginSleep(Math.min(200, Math.max(1, deadline - Date.now())));
++  }
++}
++
++async function type(locator, value) {
++  await locator.click({ timeout: 8000 });
++  if (typeof locator.pressSequentially === "function") {
++    await locator.pressSequentially(String(value), { delay: 45 });
++  } else {
++    await locator.fill(String(value));
++  }
++}
++
++async function button(page, patterns, { required = false, charge = false } = {}) {
++  for (const pattern of patterns) {
++    const locator = page.getByRole("button", { name: pattern }).first();
++    if (await locator.count().catch(() => 0) && !await locator.isDisabled().catch(() => false)) {
++      if (charge) credentialSubmission();
++      await locator.click({ timeout: 10_000 });
++      return true;
++    }
++  }
++  if (required) {
++    const submit = page.locator('button[type="submit"], input[type="submit"]').first();
++    if (await submit.count().catch(() => 0)) {
++      if (charge) credentialSubmission();
++      await submit.click({ timeout: 10_000 });
++      return true;
++    }
++    throw new Error("signup submit button not found");
++  }
++  return false;
++}
++
++async function cookies(context, platform) {
++  const all = await context.cookies();
++  return platform === "x" ? xSignupCookies(all) : redditSignupCookies(all);
++}
++
++async function success(page, context, platform) {
++  const map = await cookies(context, platform);
++  if (!map) return null;
++  const userAgent = await page.evaluate(() => navigator.userAgent).catch(() => "");
++  return {
++    ok: true,
++    finalUrl: page.url(),
++    cookies: map,
++    session: platform === "x"
++      ? { auth_token: map.auth_token, ct0: map.ct0, user_agent: userAgent }
++      : { reddit_session: map.reddit_session, token_v2: map.token_v2, loid: map.loid || null, user_agent: userAgent },
++    hints: [],
++  };
++}
++
++async function failure(page, platform, hint = "signup_failed") {
++  return {
++    ok: false,
++    finalUrl: page.url(),
++    cookies: {},
++    session: {},
++    hints: [hint],
++    failureType: hint,
++    retryable: hint === "captcha_required" || hint === "verification_timeout",
++    captcha: hint === "captcha_required",
++  };
++}
++
++async function selectDOB(page, details) {
++  const selections = [["Month", details.month], ["Day", details.day], ["Year", details.year]];
++  for (const [label, value] of selections) {
++    const select = page.getByLabel(label, { exact: true }).first();
++    if (await select.count().catch(() => 0)) {
++      await select.selectOption(label === "Month" ? { label: value } : { value });
++      continue;
++    }
++    return false;
++  }
++  return true;
++}
++
++async function injectCaptcha(page, token) {
++  return page.evaluate((value) => {
++    const elements = document.querySelectorAll('textarea[name="g-recaptcha-response"], #g-recaptcha-response, textarea.g-recaptcha-response, input[name="recaptcha_token"]');
++    for (const element of elements) {
++      element.value = value;
++      element.dispatchEvent(new Event("input", { bubbles: true }));
++      element.dispatchEvent(new Event("change", { bubbles: true }));
++    }
++    return elements.length > 0;
++  }, token).catch(() => false);
++}
++
++export class AccountSignup {
++  constructor({ openSession, mailFactory = MailTmMailbox.create, solveRedditCaptcha, clearPreloginCaptcha, applySolverCookies }) {
++    this.openSession = openSession;
++    this.mailFactory = mailFactory;
++    this.solveRedditCaptcha = solveRedditCaptcha;
++    this.clearPreloginCaptcha = clearPreloginCaptcha;
++    this.applySolverCookies = applySolverCookies;
++  }
++
++  async signup(platform, input, proxyUrl, profileKey, signal) {
++    if (!proxyUrl) throw new Error("sticky proxy is required for signup");
++    const details = randomSignupDetails();
++    const mailbox = await this.mailFactory({
++      proxyUrl,
++      signal: currentLoginBudget()?.signal || signal,
++      sleep: loginSleep,
++    });
++    if (platform === "x") return this.#x({ details, mailbox, proxyUrl, profileKey });
++    if (platform === "reddit") return this.#reddit({ details, mailbox, proxyUrl, profileKey });
++    throw new Error("unsupported signup platform");
++  }
++
++  async #x({ details, mailbox, proxyUrl, profileKey }) {
++    let state = advanceSignupState("start", "form");
++    const session = await this.openSession({ proxyUrl, profileKey, stealth: true });
++    const { context, page, close } = session;
++    try {
++      await page.goto("https://x.com/i/flow/signup", { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
++      await button(page, [/^accept all cookies$/i, /^accept all$/i]);
++      await button(page, [/^use email instead$/i, /^sign up with email$/i, /^create account$/i]);
++      let name;
++      let email;
++      let emailEntered = false;
++      for (let load = 0; load < 2; load++) {
++        name = await field(page, SIGNUP_SELECTORS.x.name, 1000);
++        email = await field(page, SIGNUP_SELECTORS.x.email, 30_000);
++        if (email) {
++          if (!name && !emailEntered) {
++            await type(email, mailbox.address);
++            emailEntered = true;
++            await button(page, NEXT, { required: true });
++            name = await field(page, SIGNUP_SELECTORS.x.name, 30_000);
++          }
++          if (name) break;
++          if (emailEntered) return failure(page, "x", "signup_form_unavailable");
++        }
++        if (load === 0) {
++          await page.reload({ waitUntil: "domcontentloaded", timeout: timeout(30_000) }).catch(() => {});
++          await button(page, [/^use email instead$/i, /^sign up with email$/i, /^create account$/i]);
++        }
++      }
++      if (!name) return failure(page, "x", "signup_form_unavailable");
++      await type(name, details.name);
++      if (!emailEntered) {
++        email = await field(page, SIGNUP_SELECTORS.x.email, 1000);
++        if (!email) return failure(page, "x", "signup_form_unavailable");
++        await type(email, mailbox.address);
++      }
++      if (!await selectDOB(page, details)) return failure(page, "x", "signup_form_unavailable");
++
++      let created = false;
++      for (let attempt = 0; attempt < 3 && !created; attempt++) {
++        if (await button(page, SIGN_UP, { charge: true })) {
++          created = true;
++          state = advanceSignupState(state, "submitted");
++          break;
++        }
++        if (!await button(page, NEXT)) break;
++        await loginSleep(700);
++        if (await field(page, SIGNUP_SELECTORS.x.otp, 1)) break;
++      }
++      if (!created && !await field(page, SIGNUP_SELECTORS.x.otp, 1)) {
++        if (!await button(page, SIGN_UP, { required: true, charge: true })) return failure(page, "x");
++        created = true;
++        state = advanceSignupState(state, "submitted");
++      }
++
++      let password = await field(page, SIGNUP_SELECTORS.x.password, 1500);
++      if (!password) {
++        const otp = await field(page, SIGNUP_SELECTORS.x.otp, 30_000);
++        if (otp || state === "verification") {
++          const verification = await mailbox.waitForVerification("x", { timeoutMs: timeout(90_000) });
++          if (verification.url) {
++            await page.goto(verification.url, { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
++          } else {
++            const codeField = await field(page, SIGNUP_SELECTORS.x.otp, 5000);
++            if (!codeField) return failure(page, "x", "verification_failed");
++            await type(codeField, verification.code);
++            await button(page, VERIFY, { required: true, charge: true });
++            state = advanceSignupState(state, "submitted");
++          }
++        }
++        password = await field(page, SIGNUP_SELECTORS.x.password, 30_000);
++      }
++      if (password) {
++        await type(password, details.password);
++        await button(page, NEXT, { required: true, charge: true });
++        state = advanceSignupState(state, "submitted");
++      }
++
++      const deadline = Date.now() + timeout(45_000);
++      for (;;) {
++        const result = await success(page, context, "x");
++        if (result) return result;
++        if (Date.now() >= deadline) break;
++        await button(page, [/^skip for now$/i, /^skip$/i, /^not now$/i]);
++        await loginSleep(500);
++      }
++      return failure(page, "x");
++    } finally {
++      await close("x_signup_complete");
++    }
++  }
++
++  async #reddit({ details, mailbox, proxyUrl, profileKey }) {
++    let state = advanceSignupState("start", "form");
++    const session = await this.openSession({ proxyUrl, profileKey, stealth: false });
++    const { context, page, close } = session;
++    let captchaSolved = false;
++    const solveCaptcha = async () => {
++      if (captchaSolved || !this.solveRedditCaptcha) return false;
++      captchaSolved = true;
++      state = advanceSignupState(state, "captcha");
++      const solved = await this.solveRedditCaptcha({ websiteURL: "https://www.reddit.com/register", pageAction: "register" });
++      await this.applySolverCookies?.(context, solved.cookies);
++      await injectCaptcha(page, solved.token);
++      state = advanceSignupState(state, "solved");
++      return true;
++    };
++    try {
++      // Warm the persistent profile on Reddit's home page before registration.
++      await page.goto("https://www.reddit.com/", { waitUntil: "domcontentloaded", timeout: timeout(60_000) }).catch(() => {});
++      await loginSleep(1000);
++      await page.goto("https://www.reddit.com/register/", { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
++      let email = await field(page, SIGNUP_SELECTORS.reddit.email, 5000);
++      if (!email && this.clearPreloginCaptcha) {
++        try {
++          await this.clearPreloginCaptcha(context, page, proxyUrl);
++          if (/[?&]captcha=1\b/.test(page.url())) return failure(page, "reddit", "captcha_required");
++        } catch (error) {
++          if (error?.code) throw error;
++          return failure(page, "reddit", "captcha_required");
++        }
++        email = await field(page, SIGNUP_SELECTORS.reddit.email, 45_000);
++      }
++      if (!email) return failure(page, "reddit", "signup_form_unavailable");
++      await type(email, mailbox.address);
++      await button(page, NEXT, { required: true });
++      const username = await field(page, SIGNUP_SELECTORS.reddit.username, 30_000);
++      const password = await field(page, SIGNUP_SELECTORS.reddit.password, 1000);
++      if (!username || !password) return failure(page, "reddit", "signup_form_unavailable");
++      await type(username, details.username);
++      await type(password, details.password);
++      await solveCaptcha();
++      await button(page, SIGN_UP, { required: true, charge: true });
++      state = advanceSignupState(state, "submitted");
++
++      const deadline = Date.now() + timeout(60_000);
++      for (;;) {
++        const result = await success(page, context, "reddit");
++        if (result) return result;
++        const otp = await field(page, SIGNUP_SELECTORS.reddit.otp, 1);
++        if (otp) {
++          const verification = await mailbox.waitForVerification("reddit", { timeoutMs: timeout(90_000) });
++          if (verification.url) await page.goto(verification.url, { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
++          else {
++            await type(otp, verification.code);
++            await button(page, VERIFY, { required: true, charge: true });
++          }
++        }
++        const body = await page.locator("body").innerText().catch(() => "");
++        if (CAPTCHA_TEXT.test(body) && await solveCaptcha()) {
++          await button(page, SIGN_UP, { charge: true });
++        }
++        if (Date.now() >= deadline) {
++          return failure(page, "reddit", CAPTCHA_TEXT.test(body) ? "captcha_required" : OTP_TEXT.test(body) ? "verification_timeout" : "signup_failed");
++        }
++        await loginSleep(750);
++      }
++    } finally {
++      await close("reddit_signup_complete");
++    }
++  }
++}
+--- /dev/null
++++ b/src/signup/state.js
+@@ -0,0 +1,78 @@
++import crypto from "node:crypto";
++
++export const SIGNUP_SELECTORS = Object.freeze({
++  x: Object.freeze({
++    name: 'input[name="name"], input[autocomplete="name"]',
++    email: 'input[name="email"], input[type="email"], input[autocomplete="email"], input[name="username_or_email"], input[name="text"]',
++    password: 'input[name="password"], input[type="password"]',
++    otp: 'input[name="code"], input[name="text"], input[name="verfication_code"], input[name="verification_code"], input[autocomplete="one-time-code"], input[inputmode="numeric"]',
++  }),
++  reddit: Object.freeze({
++    email: 'input[name="email"], input#register-email, input[type="email"]',
++    username: 'input[name="username"], input#register-username, input[autocomplete="username"]',
++    password: 'input[name="password"], input#register-password, input[type="password"]',
++    otp: 'input[name="otp"], input[name="code"], input[name="verificationCode"], input[autocomplete="one-time-code"], input[inputmode="numeric"]',
++  }),
++});
++
++export function randomSignupDetails() {
++  return {
++    name: `Scarlett ${crypto.randomBytes(3).toString("hex")}`,
++    username: `sn${crypto.randomBytes(7).toString("hex")}`,
++    password: `Sm!${crypto.randomBytes(20).toString("base64url")}`,
++    month: "January",
++    day: String(1 + crypto.randomInt(28)),
++    year: String(1985 + crypto.randomInt(18)),
++  };
++}
++
++function jwtSub(token) {
++  try {
++    const encoded = String(token || "").split(".")[1];
++    if (!encoded) return "";
++    return JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")).sub || "";
++  } catch {
++    return "";
++  }
++}
++
++function cookieDomain(cookie, domain) {
++  const value = String(cookie?.domain || "").replace(/^\./, "");
++  return value === domain || value.endsWith(`.${domain}`);
++}
++
++export function xSignupCookies(cookies) {
++  const map = {};
++  for (const cookie of cookies || []) {
++    if ((cookieDomain(cookie, "x.com") || cookieDomain(cookie, "twitter.com")) && ["auth_token", "ct0"].includes(cookie.name)) {
++      map[cookie.name] = cookie.value;
++    }
++  }
++  return map.auth_token && map.ct0 ? map : null;
++}
++
++export function redditSignupCookies(cookies) {
++  const map = {};
++  for (const cookie of cookies || []) {
++    if (cookieDomain(cookie, "reddit.com") && ["reddit_session", "token_v2", "loid", "csrf_token"].includes(cookie.name)) {
++      map[cookie.name] = cookie.value;
++    }
++  }
++  const sub = jwtSub(map.token_v2);
++  return map.reddit_session && sub && sub !== "loid" ? map : null;
++}
++
++export function advanceSignupState(current, event) {
++  const transitions = {
++    start: { form: "identity", identity: "identity" },
++    identity: { submitted: "verification", captcha: "captcha" },
++    verification: { submitted: "password", verified: "complete", captcha: "captcha" },
++    password: { submitted: "finishing", verified: "complete", captcha: "captcha" },
++    captcha: { solved: "finishing", verified: "complete" },
++    finishing: { submitted: "finishing", verified: "complete", captcha: "captcha", verification: "verification" },
++    complete: {},
++  };
++  const next = transitions[current]?.[event];
++  if (!next) throw new Error(`invalid signup transition: ${current} + ${event}`);
++  return next;
++}
+--- /dev/null
++++ b/test/aggregate-budget.test.js
+@@ -0,0 +1,9 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {LoginBudget} from '../src/runtime/login-budget.js';
++test('continuation restores aggregate counters and forbids fresh browser/password work',async()=>{
++ const first=new LoginBudget({max_browser_attempts:2,max_credential_attempts:1,max_solver_attempts:0});
++ first.use('browser');first.use('credential');const state=first.snapshot();await first.dispose();
++ const next=new LoginBudget({max_browser_attempts:0,max_credential_attempts:0,max_solver_attempts:0});
++ try {next.restore(state);assert.equal(next.deadline,state.deadline);assert.deepEqual(next.attempts,state.attempts);assert.throws(()=>next.use('browser'),e=>e.code==='attempts_exhausted');assert.throws(()=>next.use('credential'),e=>e.code==='attempts_exhausted');}finally{await next.dispose();}
++});
+--- /dev/null
++++ b/test/fixtures/reddit-otp-email.json
+@@ -0,0 +1,5 @@
++{
++  "from": {"address": "noreply@reddit.com"},
++  "subject": "Reddit verification code",
++  "text": "Your Reddit verification code is 482901. Enter it to finish creating your account."
++}
+--- /dev/null
++++ b/test/fixtures/x-confirmation-email.json
+@@ -0,0 +1,5 @@
++{
++  "from": {"address": "info@twitter.com"},
++  "subject": "Confirm your X account",
++  "html": ["<a href=\"https://x.com/i/flow/signup?confirmation_token=abc123\">Confirm your account</a>"]
++}
+--- /dev/null
++++ b/test/fixtures/x-otp-email.json
+@@ -0,0 +1,7 @@
++{
++  "id": "x-message",
++  "from": {"address": "verify@x.com"},
++  "subject": "Your X confirmation code",
++  "html": ["<html><body>Your X confirmation code is <strong>7K2P9Q</strong>.</body></html>"],
++  "createdAt": "2026-12-19T00:00:00.000Z"
++}
 --- /dev/null
 +++ b/test/interactive-x.test.js
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,190 @@
 +import assert from "node:assert/strict";
 +import test from "node:test";
 +import fs from "node:fs";
@@ -706,6 +2937,7 @@
 +const { chromium } = await import("playwright");
 +const { SocialLoginService } = await import("../src/service.js");
 +const { __test: runtime } = await import("../src/runtime/legacy.js");
++runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...params, stealth: true }));
 +const launch = chromium.launchPersistentContext.bind(chromium);
 +const req = (key = "fixture") => ({ platform: "x", profile_key: key, username: "synthetic-user", password: "synthetic-password", operation_owner: "owner".repeat(10), connection_id: "connection", generation: "1", revision: "1", recovery_claim: "claim", budget: { max_browser_attempts: 1, max_credential_attempts: 1, max_solver_attempts: 0, deadline_at: new Date(Date.now()+40000).toISOString() } });
 +const continuation = (input, challenge, code) => ({ ...input, username: "", password: "", challenge_id: challenge.id, verification_code: code, budget: { max_browser_attempts: 0, max_credential_attempts: 0, max_solver_attempts: 0 } });
@@ -883,14 +3115,301 @@
 + await waitForReleased(seen);assert.equal(result.result.ok,true);assert.equal(seen.passwords,0);assert.equal(seen.launches,1);assert.equal(seen.navigations,1);assert.equal(seen.closes,1);assert.equal(result.result.attempts.credential,0);
 +});
 --- /dev/null
-+++ b/test/aggregate-budget.test.js
-@@ -0,0 +1,9 @@
-+import assert from 'node:assert/strict';
-+import test from 'node:test';
-+import {LoginBudget} from '../src/runtime/login-budget.js';
-+test('continuation restores aggregate counters and forbids fresh browser/password work',async()=>{
-+ const first=new LoginBudget({max_browser_attempts:2,max_credential_attempts:1,max_solver_attempts:0});
-+ first.use('browser');first.use('credential');const state=first.snapshot();await first.dispose();
-+ const next=new LoginBudget({max_browser_attempts:0,max_credential_attempts:0,max_solver_attempts:0});
-+ try {next.restore(state);assert.equal(next.deadline,state.deadline);assert.deepEqual(next.attempts,state.attempts);assert.throws(()=>next.use('browser'),e=>e.code==='attempts_exhausted');assert.throws(()=>next.use('credential'),e=>e.code==='attempts_exhausted');}finally{await next.dispose();}
++++ b/test/mailtm.test.js
+@@ -0,0 +1,49 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import test from "node:test";
++import { extractVerification, MailTmMailbox } from "../src/email/mailtm.js";
++
++const fixture = (name) => JSON.parse(fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8"));
++const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(body) });
++
++test("X OTP and confirmation links are extracted only from matching senders", () => {
++  assert.deepEqual(extractVerification(fixture("x-otp-email.json"), "x"), { code: "7K2P9Q", url: "" });
++  assert.deepEqual(extractVerification(fixture("x-confirmation-email.json"), "x"), { code: "", url: "https://x.com/i/flow/signup?confirmation_token=abc123" });
++  assert.equal(extractVerification({ ...fixture("x-otp-email.json"), from: { address: "attacker@example.org" } }, "x"), null);
++  assert.equal(extractVerification(fixture("x-otp-email.json"), "reddit"), null);
++});
++
++test("Reddit OTP extraction ignores arbitrary digits and foreign senders", () => {
++  assert.deepEqual(extractVerification(fixture("reddit-otp-email.json"), "reddit"), { code: "482901", url: "" });
++  assert.equal(extractVerification({ ...fixture("reddit-otp-email.json"), text: "Your order 482901 has shipped" }, "reddit"), null);
++  assert.equal(extractVerification({ ...fixture("reddit-otp-email.json"), from: { address: "reddit@example.org" } }, "reddit"), null);
++});
++
++test("mail.tm account creation uses the active domain, short username and caller proxy, then polls full messages", async () => {
++  const calls = [];
++  let polls = 0;
++  const message = fixture("x-otp-email.json");
++  const fetchImpl = async (url, options) => {
++    calls.push({ url, options });
++    assert.equal(options.proxy, "socks5://user:pass@proxy.invalid:1080");
++    if (url.endsWith("/domains")) return response({ "hydra:member": [{ domain: "inactive.invalid", isActive: false }, { domain: "euploading.com", isActive: true }] });
++    if (url.endsWith("/accounts")) {
++      const body = JSON.parse(options.body);
++      assert.ok(body.address.endsWith("@euploading.com"));
++      assert.ok(body.address.split("@")[0].length <= 16);
++      return response({ id: "account" }, 201);
++    }
++    if (url.endsWith("/token")) return response({ token: "private-token" });
++    if (url.endsWith("/messages")) {
++      assert.equal(options.headers.authorization, "Bearer private-token");
++      polls++;
++      return response({ "hydra:member": polls === 1 ? [] : [{ id: "x-message", from: message.from, subject: message.subject, createdAt: new Date().toISOString() }] });
++    }
++    if (url.endsWith("/messages/x-message")) return response(message);
++    throw new Error(`unexpected URL ${url}`);
++  };
++  const mailbox = await MailTmMailbox.create({ proxyUrl: "socks5://user:pass@proxy.invalid:1080", fetchImpl, sleep: async () => {} });
++  assert.deepEqual(await mailbox.waitForVerification("x"), { code: "7K2P9Q", url: "" });
++  assert.equal(polls, 2);
++  assert.equal(calls.filter(call => call.url.endsWith("/accounts")).length, 1);
++});
+--- /dev/null
++++ b/test/signup-browser.test.js
+@@ -0,0 +1,110 @@
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import test from "node:test";
++import { chromium } from "playwright";
++import { AccountSignup } from "../src/signup/signup.js";
++
++const base = fs.mkdtempSync(path.join(os.tmpdir(), "native-browser-onboarding-"));
++const launch = chromium.launchPersistentContext.bind(chromium);
++const jwt = `header.${Buffer.from(JSON.stringify({ sub: "t2_fixture" })).toString("base64url")}.signature`;
++let sequence = 0;
++
++test.after(() => fs.rmSync(base, { recursive: true, force: true }));
++
++function xPage() {
++  return `<html><body><main>
++    <input name="name"><input name="email" type="email">
++    <select aria-label="Month"><option label="January" value="0"></option></select>
++    <select aria-label="Day">${Array.from({length:28},(_,i)=>`<option label="${i+1}" value="${i+1}"></option>`).join("")}</select>
++    <select aria-label="Year">${Array.from({length:18},(_,i)=>`<option label="${1985+i}" value="${1985+i}"></option>`).join("")}</select>
++    <button onclick="review()">Next</button>
++  </main><script>
++    function review(){document.querySelector('main').innerHTML='<p>Review your details</p><button onclick="confirmDetails()">Next</button>'}
++    function confirmDetails(){document.querySelector('main').innerHTML='<button onclick="createAccount()">Sign up</button>'}
++    function createAccount(){document.querySelector('main').innerHTML='<p>Enter your confirmation code</p><input name="verfication_code"><button onclick="verifyCode()">Next</button>'}
++    function verifyCode(){if(document.querySelector('input').value==='7K2P9Q')document.querySelector('main').innerHTML='<input name="password" type="password"><button onclick="finishSignup()">Next</button>'}
++    async function finishSignup(){await window.finishX();document.querySelector('main').innerHTML='Done'}
++  </script></body></html>`;
++}
++
++function redditPage(emailOnly = true) {
++  return `<html><body><main>
++    ${emailOnly ? '<input id="register-email" type="email"><button onclick="showIdentity()">Continue</button>' : '<input id="register-username"><input id="register-password" type="password"><textarea name="g-recaptcha-response"></textarea><button onclick="submitRegistration()">Sign up</button>'}
++  </main><script>
++    function showIdentity(){document.querySelector('main').innerHTML='<input id="register-username"><input id="register-password" type="password"><textarea name="g-recaptcha-response"></textarea><button onclick="submitRegistration()">Sign up</button>'}
++    function submitRegistration(){document.querySelector('main').innerHTML='<p>Enter your verification code</p><input name="otp"><button onclick="verifyEmail()">Verify</button>'}
++    async function verifyEmail(){if(document.querySelector('input').value==='482901'){await window.finishReddit();document.querySelector('main').innerHTML='Done'}}
++  </script></body></html>`;
++}
++
++async function fixture(t, platform, { xReload = false } = {}) {
++  const observed = { closes: 0, launches: 0, navigations: [], solver: 0 };
++  const dir = path.join(base, `${platform}-${sequence++}`);
++  const openSession = async () => {
++    observed.launches++;
++    const context = await launch(dir, { headless: true });
++    context.once("close", () => observed.closes++);
++    let xLoads = 0;
++    await context.exposeFunction("finishX", () => context.addCookies([
++      { name: "auth_token", value: "auth", domain: ".x.com", path: "/", secure: true },
++      { name: "ct0", value: "csrf", domain: ".x.com", path: "/", secure: true },
++    ]));
++    await context.exposeFunction("finishReddit", () => context.addCookies([
++      { name: "reddit_session", value: "session", domain: ".reddit.com", path: "/", secure: true },
++      { name: "token_v2", value: jwt, domain: ".reddit.com", path: "/", secure: true },
++    ]));
++    await context.route("**/*", async route => {
++      const url = route.request().url();
++      if (route.request().isNavigationRequest()) observed.navigations.push(url);
++      let body = "<html><body>Home</body></html>";
++      if (platform === "x") {
++        xLoads++;
++        body = xReload && xLoads === 1 ? "<html><body>Something went wrong</body></html>" : xPage();
++      } else if (url.includes("/register")) body = redditPage();
++      await route.fulfill({ contentType: "text/html", body });
++    });
++    const page = context.pages()[0];
++    return { context, page, close: async () => context.close() };
++  };
++  const signup = new AccountSignup({
++    openSession,
++    mailFactory: async () => ({
++      address: `fixture@euploading.com`,
++      waitForVerification: async requested => ({ code: requested === "x" ? "7K2P9Q" : "482901", url: "" }),
++    }),
++    solveRedditCaptcha: async ({ pageAction }) => {
++      assert.equal(pageAction, "register");
++      observed.solver++;
++      return { token: "captcha-token", cookies: null };
++    },
++    applySolverCookies: async () => {},
++  });
++  t.after(async () => {
++    assert.equal(observed.closes, 1, "browser profile was not closed");
++  });
++  return { signup, observed };
++}
++
++for (const xReload of [false, true]) {
++  test(`X native browser onboarding completes email verification and password${xReload ? " after one form reload" : ""}`, async t => {
++    const { signup, observed } = await fixture(t, "x", { xReload });
++    const result = await signup.signup("x", {}, "http://proxy.invalid:8080", "x-profile");
++    assert.equal(result.ok, true);
++    assert.equal(result.session.auth_token, "auth");
++    assert.equal(result.session.ct0, "csrf");
++    assert.equal(observed.launches, 1);
++    if (xReload) assert.ok(observed.navigations.length >= 2);
++  });
++}
++
++test("Reddit native browser onboarding uses the registration CAPTCHA hook and email verification", async t => {
++  const { signup, observed } = await fixture(t, "reddit");
++  const result = await signup.signup("reddit", {}, "socks5://proxy.invalid:1080", "reddit-profile");
++  assert.equal(result.ok, true);
++  assert.equal(result.session.reddit_session, "session");
++  assert.equal(result.session.token_v2, jwt);
++  assert.equal(observed.solver, 1);
++  assert.equal(observed.launches, 1);
++});
+--- /dev/null
++++ b/test/signup-service.test.js
+@@ -0,0 +1,74 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { SocialLoginService } from "../src/service.js";
++import { createServer } from "../src/server.js";
++import { currentLoginBudget } from "../src/runtime/login-budget.js";
++
++const input = {
++  platform: "x",
++  profile_key: "signup-fixture",
++  proxy_url: "http://user:pass@proxy.invalid:8080",
++  proxy_lease: "sticky-endpoint-1",
++};
++
++test("signup capability and dispatch preserve per-account network affinity and attempts", async () => {
++  let calls = 0;
++  const service = new SocialLoginService({ runtime: {
++    attachLoginMeta(result) { result.status = result.ok ? "verified" : "signup_failed"; },
++    runBrowserSignup: async (platform, details, proxy, profile, signal) => {
++      calls++;
++      assert.equal(platform, "x");
++      assert.deepEqual(details, {});
++      assert.equal(proxy, "http://user:pass@proxy.invalid:8080/");
++      assert.match(profile, /^[a-f0-9]{64}$/);
++      assert.equal(signal.aborted, false);
++      currentLoginBudget().use("browser");
++      return { ok: true, cookies: { auth_token: "auth", ct0: "csrf" }, session: { auth_token: "auth", ct0: "csrf" } };
++    },
++    drainRuntime: async () => {},
++  } });
++  assert.equal(service.capabilities().account_signup, 1);
++  assert.deepEqual(service.capabilities().signup_platforms, ["x", "reddit"]);
++  const { status, result } = await service.signup(input);
++  assert.equal(status, 200);
++  assert.equal(result.ok, true);
++  assert.deepEqual(result.attempts, { browser: 1, credential: 0, solver: 0, complete: true });
++  assert.equal(calls, 1);
++  await assert.rejects(service.signup({ ...input, proxy_url: "" }), error => error.code === "invalid_request");
++  await assert.rejects(service.signup({ ...input, platform: "facebook" }), error => error.code === "unsupported_platform");
++  await service.shutdown();
++});
++
++test("HTTP signup action is bearer protected and bounded route requires a budget", async () => {
++  let calls = 0;
++  const fake = {
++    health: () => ({}),
++    signup: async (request) => {
++      calls++;
++      assert.equal(request.profile_key, "http-fixture");
++      return { status: 200, result: { ok: true } };
++    },
++  };
++  const server = createServer(fake, "test-bearer");
++  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
++  try {
++    const url = `http://127.0.0.1:${server.address().port}`;
++    const unauthorized = await fetch(`${url}/v1/signup`, { method: "POST", body: "{}" });
++    assert.equal(unauthorized.status, 401);
++    const missingBudget = await fetch(`${url}/v1/signup/bounded`, {
++      method: "POST",
++      headers: { authorization: "Bearer test-bearer", "content-type": "application/json" },
++      body: JSON.stringify(input),
++    });
++    assert.equal(missingBudget.status, 400);
++    const accepted = await fetch(`${url}/v1/signup`, {
++      method: "POST",
++      headers: { authorization: "Bearer test-bearer", "content-type": "application/json" },
++      body: JSON.stringify({ ...input, profile_key: "http-fixture" }),
++    });
++    assert.equal(accepted.status, 200);
++    assert.equal(calls, 1);
++  } finally {
++    await new Promise(resolve => server.close(resolve));
++  }
++});
+--- /dev/null
++++ b/test/signup-state.test.js
+@@ -0,0 +1,54 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { advanceSignupState, randomSignupDetails, redditSignupCookies, SIGNUP_SELECTORS, xSignupCookies } from "../src/signup/state.js";
++
++const jwt = (sub) => `header.${Buffer.from(JSON.stringify({ sub })).toString("base64url")}.signature`;
++const cookie = (name, value, domain) => ({ name, value, domain, path: "/", secure: true });
++
++test("signup selectors cover native X and Reddit onboarding fields", () => {
++  for (const platform of ["x", "reddit"]) {
++    for (const [field, selector] of Object.entries(SIGNUP_SELECTORS[platform])) {
++      assert.ok(selector.includes("input"), `${platform} ${field}`);
++    }
++  }
++  assert.match(SIGNUP_SELECTORS.x.otp, /verfication_code/);
++  assert.match(SIGNUP_SELECTORS.reddit.email, /register-email/);
++});
++
++test("signup state transitions reject duplicate or out-of-order completion", () => {
++  let state = advanceSignupState("start", "form");
++  state = advanceSignupState(state, "submitted");
++  state = advanceSignupState(state, "submitted");
++  state = advanceSignupState(state, "submitted");
++  assert.equal(state, "finishing");
++  assert.equal(advanceSignupState(state, "verified"), "complete");
++  assert.throws(() => advanceSignupState("identity", "verified"));
++  assert.throws(() => advanceSignupState("complete", "submitted"));
++});
++
++test("generated onboarding identity uses short Reddit usernames and adult birth dates", () => {
++  const details = randomSignupDetails();
++  assert.ok(details.username.length <= 16);
++  assert.match(details.username, /^sn[a-f0-9]+$/);
++  assert.ok(Number(details.year) <= 2002);
++  assert.ok(details.password.length >= 24);
++});
++
++test("X cookie validation requires both cookies on an X domain", () => {
++  assert.deepEqual(xSignupCookies([
++    cookie("auth_token", "auth", ".x.com"),
++    cookie("ct0", "csrf", ".x.com"),
++    cookie("unrelated", "secret", ".example.org"),
++  ]), { auth_token: "auth", ct0: "csrf" });
++  assert.equal(xSignupCookies([cookie("auth_token", "auth", ".x.com")]), null);
++  assert.equal(xSignupCookies([cookie("auth_token", "auth", "x.com.evil.invalid"), cookie("ct0", "csrf", ".x.com")]), null);
++});
++
++test("Reddit cookie validation rejects anonymous tokens and cross-domain sessions", () => {
++  assert.deepEqual(redditSignupCookies([
++    cookie("reddit_session", "session", ".reddit.com"),
++    cookie("token_v2", jwt("t2_new_account"), ".reddit.com"),
++  ]), { reddit_session: "session", token_v2: jwt("t2_new_account") });
++  assert.equal(redditSignupCookies([cookie("reddit_session", "session", ".reddit.com"), cookie("token_v2", jwt("loid"), ".reddit.com")]), null);
++  assert.equal(redditSignupCookies([cookie("reddit_session", "session", "reddit.com.evil.invalid"), cookie("token_v2", jwt("t2_new_account"), ".reddit.com")]), null);
 +});

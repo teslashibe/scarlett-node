@@ -5,6 +5,14 @@ for browser login. A verification code continues the retained browser page.
 No TOTP seed is required. Source, license and patch provenance live in
 `third_party/social-login`; `scripts/verify-social-login.mjs` validates the pins.
 
+Local X and Reddit native browser onboarding is available through `POST /v1/signup` and
+`POST /v1/signup/bounded` with the same profile, sticky-proxy and budget binding
+as browser login. The mailbox and browser share the caller's HTTP/SOCKS5 proxy.
+Disposable email is supplied by [mail.tm](https://mail.tm/), whose OTP and
+confirmation messages are read locally; no mailbox credential or message body is
+logged. Signup returns only validated X `auth_token` + `ct0` cookies or an
+authenticated Reddit `reddit_session` + `token_v2` pair.
+
 ## Desktop prerequisites
 
 The native build supplies Node 22.23.3 and the lockfile-pinned Playwright library.

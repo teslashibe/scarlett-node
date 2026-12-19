@@ -1,0 +1,7 @@
+{
+  "id": "x-message",
+  "from": {"address": "verify@x.com"},
+  "subject": "Your X confirmation code",
+  "html": ["<html><body>Your X confirmation code is <strong>7K2P9Q</strong>.</body></html>"],
+  "createdAt": "2026-12-19T00:00:00.000Z"
+}
