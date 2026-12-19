@@ -50,7 +50,17 @@
        attempts: prior?.attempts || 0,
 --- a/src/runtime/legacy.js
 +++ b/src/runtime/legacy.js
-@@ -37,6 +37,7 @@
+@@ -26,7 +26,8 @@
+ import crypto from "node:crypto";
+ import fs from "node:fs";
+ import path from "node:path";
+-import { execFile } from "node:child_process";
++import { execFile, spawn } from "node:child_process";
++import net from "node:net";
+ import { pathToFileURL } from "node:url";
+ import process from "node:process";
+ import { promisify } from "node:util";
+@@ -37,6 +38,7 @@
  const PORT = parseInt(process.env.PORT || "8090", 10);
  const HEADLESS = String(process.env.CAP_HEADLESS || "true") !== "false";
  const BROWSER_CHANNEL = (process.env.CAP_BROWSER_CHANNEL || "").trim();
@@ -58,7 +68,7 @@
  const envInt = (name, fallback, min = 1) =>
    Math.max(min, parseInt(process.env[name] || String(fallback), 10) || fallback);
  const MAX_SESSIONS = envInt("SOCIAL_LOGIN_MAX_CONCURRENCY", 4);
-@@ -54,6 +55,8 @@
+@@ -54,6 +56,8 @@
  let drainPromise = null;
  let activeAdmissions = 0;
  const admissionQueue = [];
@@ -67,7 +77,7 @@
  const trackedSessions = new Set();
  
  function telemetry(event, data = {}) {
-@@ -77,7 +80,7 @@
+@@ -77,7 +81,7 @@
  }
  
  function dispatchAdmissions() {
@@ -76,7 +86,7 @@
      const item = admissionQueue.shift();
      clearTimeout(item.timer);
      if (item.cancelled()) {
-@@ -96,7 +99,7 @@
+@@ -96,7 +100,7 @@
  
  function acquireAdmission(cancelled = () => false, signal) {
    if (!accepting) return Promise.reject(new AdmissionError("shutting_down", "service is shutting down"));
@@ -85,7 +95,7 @@
      activeAdmissions++;
      return Promise.resolve(releaseAdmission);
    }
-@@ -127,7 +130,12 @@
+@@ -127,7 +131,12 @@
  // A verification resume reuses a browser already counted in challengeHolds.
  // Claim that exact hold before considering general capacity; callers without
  // the matching platform/profile key still use the normal FIFO admission path.
@@ -99,7 +109,7 @@
    const held = verificationCode ? takeChallengeHold(platform, profileKey) : null;
    if (held) {
      // Transfer the capacity charge from the parked-hold bucket to the active
-@@ -296,7 +304,7 @@
+@@ -296,7 +305,7 @@
  // and the version tracks Chrome automatically. See #444 follow-up (X detection).
  const UA =
    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
@@ -108,7 +118,92 @@
    ? { viewport: { width: 1280, height: 900 }, locale: "en-US" }
    : { userAgent: UA, viewport: { width: 1280, height: 900 }, locale: "en-US" };
  
-@@ -484,6 +492,7 @@
+@@ -475,15 +484,87 @@
+   try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
+ }
+ 
+-// openLoginSession returns { context, page, close }. With a profileKey and
+-// PROFILE_BASE configured it launches a PERSISTENT per-user Chrome profile
+-// (warmed cookies + a stable device identity); otherwise it falls back to an
+-// ephemeral context. The webdriver flag is hidden in both cases; stealth
+-// sessions additionally mask the SwiftShader WebGL renderer.
++// openCDPSession starts a dedicated persistent Chrome profile and attaches to
++// it through Chrome's supported DevTools protocol instead of Playwright's
++// launch flags. X's Castle flow currently rejects Playwright-launched Chrome
++// even when the same account works in an attached browser session.
++function cdpBrowserExecutable() {
++  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
++  const systemExecutable = process.platform === "darwin"
++    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
++    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
++  return fs.existsSync(systemExecutable) ? systemExecutable : chromium.executablePath();
++}
++
++async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
++  const budget = currentLoginBudget();
++  const dir = profileKey && PROFILE_BASE
++    ? path.join(PROFILE_BASE, sanitizeProfileKey(profileKey))
++    : path.join(os.tmpdir(), `social-login-cdp-${crypto.randomUUID()}`);
++  fs.mkdirSync(dir, { recursive: true });
++  const listener = net.createServer();
++  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
++  const port = listener.address().port;
++  await new Promise(resolve => listener.close(resolve));
++  const args = [
++    `--remote-debugging-port=${port}`,
++    `--user-data-dir=${dir}`,
++    "--no-first-run",
++    "--no-default-browser-check",
++  ];
++  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
++  const executable = cdpBrowserExecutable();
++  budget?.use("browser");
++  const child = spawn(executable, args, { detached: true, stdio: "ignore" });
++  let browser;
++  try {
++    const started = Date.now();
++    for (;;) {
++      budget?.check();
++      try {
++        const response = await fetch(`http://127.0.0.1:${port}/json/version`);
++        if (response.ok) break;
++      } catch {}
++      if (Date.now() - started > 15000) throw new Error("Chrome CDP endpoint did not start");
++      await new Promise(resolve => setTimeout(resolve, 200));
++    }
++    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
++    const context = browser.contexts()[0];
++    const session = trackSession({
++      context,
++      persistent: Boolean(profileKey && PROFILE_BASE),
++      rawClose: async () => {
++        await browser.close().catch(() => {});
++        child.kill("SIGTERM");
++      },
++    });
++    session.page = context.pages()[0] || await context.newPage();
++    return session;
++  } catch (error) {
++    if (browser) await browser.close().catch(() => {});
++    child.kill("SIGTERM");
++    throw error;
++  }
++}
++
++let cdpSessionOpener = openCDPSessionBrowser;
++
++// openLoginSession returns { context, page, close }. X uses a CDP-attached
++// browser; the other recipes use Playwright's persistent or ephemeral context.
+ async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
++  if (stealth) return cdpSessionOpener({ proxyUrl, profileKey });
++  return openPlaywrightLoginSession({ proxyUrl, profileKey, stealth, loadCapsolverExt });
++}
++
++// With a profileKey and PROFILE_BASE this launches a PERSISTENT per-user
++// Chrome profile (warmed cookies + a stable device identity); otherwise it
++// falls back to an ephemeral context. The webdriver flag is hidden in both
++// cases; stealth sessions additionally mask the SwiftShader WebGL renderer.
++async function openPlaywrightLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
    const budget = currentLoginBudget();
    const options = () => ({
      ...launchOptions(proxyUrl, { stealth, loadCapsolverExt }),
@@ -116,7 +211,16 @@
      timeout: budget ? budget.timeout(30_000) : 30_000,
    });
    const launch = async (fn) => {
-@@ -787,6 +796,10 @@
+@@ -513,7 +594,7 @@
+     budget?.check();
+     const hideWebdriver = () => Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+     await session.context.addInitScript(hideWebdriver);
+-    if (stealth && WEBGL_SPOOF) await session.context.addInitScript(webglSpoofInit);
++    if (stealth) await session.context.addInitScript(webglSpoofInit);
+     session.page = session.context.pages()[0] || await session.context.newPage();
+     budget?.check();
+     return session;
+@@ -787,6 +868,10 @@
  // explicitly so the caller can tell the user to retry later instead of
  // surfacing a generic credential failure.
  const X_RATE_LIMIT_RE = /temporarily limited your login|try again later/i;
@@ -127,7 +231,25 @@
  // X's new-device confirmation-code screen. Detected by on-screen copy so the
  // challenge is recognized even when the input selector varies by flow variant.
  const X_CODE_CHALLENGE_RE = /security code|sent you a code|enter the code|confirmation code|check your email|we sent|verification code/i;
-@@ -918,12 +931,64 @@
+@@ -885,9 +970,14 @@
+ // events. page.fill() sets the value without firing those, so the button stays
+ // effectively dead. Clear first, then type.
+ async function xType(locator, value) {
+-  await locator.click({ timeout: 8000 }).catch(() => {});
+-  try { await locator.fill(""); } catch {}
+-  await locator.pressSequentially(value, { delay: 55 });
++  for (let attempt = 0; attempt < 2; attempt++) {
++    await locator.click({ timeout: 8000 });
++    await locator.page().waitForTimeout(200);
++    try { await locator.fill(""); } catch {}
++    await locator.pressSequentially(value, { delay: attempt === 0 ? 120 : 240 });
++    if (await locator.inputValue() === value) return;
++  }
++  throw new Error("X input did not accept the full value");
+ }
+ 
+ // humanWarm simulates a returning user idling on a page: small mouse moves,
+@@ -918,12 +1008,64 @@
  // base page outside #layers — scoping only to the modal there silently finds
  // nothing, so the step is skipped and the login stalls. Returns null if neither
  // scope yields a visible field within the timeouts.
@@ -196,7 +318,7 @@
  }
  
  // xClick clicks the first enabled button in `scope` matching any pattern,
-@@ -936,7 +1001,7 @@
+@@ -936,7 +1078,7 @@
      for (const re of patterns) {
        const btn = root.getByRole("button", { name: re }).first();
        if (await btn.count().catch(() => 0)) {
@@ -205,13 +327,27 @@
          beforeSubmit();
          try { await btn.click({ timeout: 8000 }); return true; } catch { currentLoginBudget()?.check(); }
        }
-@@ -996,13 +1061,15 @@
+@@ -996,17 +1138,35 @@
    }
  }
  
 -async function loginX({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
 -  const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey, stealth: true });
 -  const capturedUserAgent = await page.evaluate(() => navigator.userAgent).catch(() => "");
++function xProfileWarmedRecently(profileKey) {
++  if (!profileKey || !PROFILE_BASE) return false;
++  try {
++    const metadata = JSON.parse(fs.readFileSync(path.join(PROFILE_BASE, sanitizeProfileKey(profileKey), ".social-login-profile.json"), "utf8"));
++    const created = Date.parse(metadata.created_at);
++    // smore-agents reuses a warmed profile for 24h. Give each profile one
++    // initial warm-up, then do not repeat that automated home-page visit on
++    // every cooldown retry. created_at is stable; last_used_at is not.
++    return Number.isFinite(created) && Date.now() - created >= 10 * 60 * 1000;
++  } catch {
++    return false;
++  }
++}
++
 +async function loginX({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey) {
 +  if (challengeHold) return finishXLogin(challengeHold, verificationCode, proxyUrl);
 +  if (verificationCode) throw new Error("challenge browser is required for code continuation");
@@ -223,13 +359,23 @@
 -  let needsVerification = false;
 +  let handedOff = false;
    try {
-     // Warm a persistent profile first: visiting x.com logged-out lets cf_clearance
-     // and the Castle device identity accrue so the subsequent login looks like a
-@@ -1015,7 +1082,13 @@
+-    // Warm a persistent profile first: visiting x.com logged-out lets cf_clearance
+-    // and the Castle device identity accrue so the subsequent login looks like a
+-    // returning user rather than a cold automation session. X's anti-bot edge
++    // Warm each persistent profile once: visiting x.com logged-out lets
++    // cf_clearance and the Castle device identity accrue so the subsequent login
++    // looks like a returning user rather than a cold automation session. Later
++    // retries skip this visit for 10 minutes (smore-agents reuses warmth for 24h).
++    // X's anti-bot edge
+     // shows "We've temporarily limited your login" at the username step when the
+     // session looks freshly automated (no warm cookies, instant deep-link to the
+     // login flow, no human input cadence). To get past it we (1) dwell on the
+@@ -1015,8 +1175,14 @@
      // "Sign in" affordance like a human, falling back to a direct nav only if the
      // link can't be found.
      let reachedLogin = false;
 -    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+-    await humanWarm(page);
 +    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: currentLoginBudget()?.timeout(60000) ?? 60000 });
 +    const existing = await context.cookies(["https://x.com"]);
 +    if (existing.some(c => c.name === "auth_token") && existing.some(c => c.name === "ct0") &&
@@ -237,10 +383,11 @@
 +      handedOff = true;
 +      return await finishXLogin(session, "", proxyUrl);
 +    }
-     await humanWarm(page);
++    if (!xProfileWarmedRecently(profileKey)) await humanWarm(page);
  
      // Try to enter the flow organically via the "Sign in" link/button.
-@@ -1048,20 +1121,9 @@
+     for (const re of [/^sign in$/i, /^log in$/i]) {
+@@ -1048,20 +1214,9 @@
      // Step 1 — username/email. The current flow redirects to
      // /i/jf/onboarding/web and labels the field name="username_or_email"; older
      // variants use name="text". Accept both.
@@ -264,7 +411,7 @@
      // Small human beat before the first keystroke so the username step isn't
      // entered the instant the field renders.
      await page.mouse.move(200 + Math.random() * 300, 200 + Math.random() * 200, { steps: 5 }).catch(() => {});
-@@ -1070,6 +1132,7 @@
+@@ -1070,6 +1225,7 @@
      await xClick(page, modal, [/^next$/i, /^continue$/i, /^log in$/i]);
      await page.waitForTimeout(2500);
  
@@ -272,7 +419,7 @@
      let limited = X_RATE_LIMIT_RE.test(await bodyText());
  
      // Optional interstitial: X asks to re-enter the username/email/phone to
-@@ -1099,98 +1162,79 @@
+@@ -1099,98 +1255,79 @@
        limited = limited || X_RATE_LIMIT_RE.test(await bodyText());
      }
  
@@ -441,7 +588,27 @@
    }
  }
  
-@@ -2664,8 +2708,8 @@
+@@ -2259,6 +2396,11 @@
+   Math.max(1, parseInt(process.env.REDDIT_CAPSOLVER_ATTEMPTS || "3", 10) || 3),
+ );
+ 
++function normalizeRedditUsername(value) {
++  // Spreadsheet exports often prefix usernames with an Excel text marker.
++  return String(value || "").trim().replace(/^'+/, "");
++}
++
+ function redditCookieMap(cookies) {
+   const map = {};
+   for (const c of cookies) {
+@@ -2502,6 +2644,7 @@
+ // CapSolver, fall back to the warmed-profile in-page click path.
+ // Returns the reddit_session + token_v2 cookies the Go client reuses.
+ async function loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
++  username = normalizeRedditUsername(username);
+   const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey });
+   try {
+     const bodyText = () => page.locator("body").innerText().catch(() => "");
+@@ -2664,8 +2807,8 @@
        loginLinkedIn({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey),
    },
    x: {
@@ -452,7 +619,7 @@
    },
    tiktok: {
      run: ({ username, password, verificationCode }, proxyUrl, profileKey) =>
-@@ -2710,7 +2754,7 @@
+@@ -2710,7 +2853,7 @@
      };
    }
    const cancelled = () => Boolean(signal?.aborted);
@@ -461,7 +628,7 @@
    if (cancelled()) {
      admission.release();
      throw new AdmissionError("request_cancelled", "request cancelled before browser login");
-@@ -2719,7 +2763,22 @@
+@@ -2719,7 +2862,22 @@
    const recipeFlight = withProfileLock(profileKey, () => {
      currentLoginBudget()?.check();
      if (input.challengeHold) currentLoginBudget()?.bind(() => input.challengeHold.close("cancelled"));
@@ -485,7 +652,7 @@
    })
      .finally(admission.release);
    const flight = recipeFlight;
-@@ -2736,15 +2795,15 @@
+@@ -2736,15 +2894,15 @@
    const reasons = [];
    let processCount = -1;
    if (!accepting) reasons.push("admission_closed");
@@ -504,7 +671,22 @@
      const { stdout } = await execFileAsync("ps", ["-e", "-o", "pid="], { timeout: 1500 });
      processCount = stdout.trim() ? stdout.trim().split(/\n/).length : 0;
      if (processCount >= MAX_PROCESSES) reasons.push("process_threshold");
-@@ -2818,10 +2877,12 @@
+@@ -2799,6 +2957,14 @@
+   harvestX,
+   runProfileHarvest,
+   openLoginSession,
++  openPlaywrightLoginSession,
++  cdpBrowserExecutable,
++  normalizeRedditUsername,
++  setCDPSessionOpener(opener) {
++    const previous = cdpSessionOpener;
++    cdpSessionOpener = opener;
++    return () => { cdpSessionOpener = previous; };
++  },
+   loginRedditViaCapSolver,
+   xClick,
+   launchPersistentContextWithRecovery,
+@@ -2818,10 +2984,12 @@
      return () => { BROWSER_LOGIN_RECIPES[platform] = previous; };
    },
    reset() {
@@ -690,9 +872,33 @@
      return result;
    }
  
+--- a/test/recovery-contract.test.js
++++ b/test/recovery-contract.test.js
+@@ -11,10 +11,21 @@
+ const { chromium } = await import("playwright");
+ const { SocialLoginService } = await import("../src/service.js");
+ const { __test: runtime } = await import("../src/runtime/legacy.js");
++runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...params, stealth: true }));
+ const { LoginBudget, loginBudgetScope, currentLoginBudget } = await import("../src/runtime/login-budget.js");
+ const { ChallengeStore } = await import("../src/runtime/challenges.js");
+ const { FakeClock } = await import("./fake-clock.js");
+ const originalLaunch = chromium.launchPersistentContext.bind(chromium);
++
++test("Reddit usernames strip spreadsheet text markers", () => {
++ assert.equal(runtime.normalizeRedditUsername("'Annual-Monitor6423"), "Annual-Monitor6423");
++ assert.equal(runtime.normalizeRedditUsername("  ''Ok-Bar-9165  "), "Ok-Bar-9165");
++});
++
++test("CDP browser falls back to Playwright Chromium when system Chrome is absent", (t) => {
++ t.mock.method(fs, "existsSync", () => false);
++ assert.equal(runtime.cdpBrowserExecutable(), chromium.executablePath());
++});
+ 
+ const request = (platform, key, limits = {}) => ({
+   platform, profile_key: key, username: "", password: "",
 --- /dev/null
 +++ b/test/interactive-x.test.js
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,190 @@
 +import assert from "node:assert/strict";
 +import test from "node:test";
 +import fs from "node:fs";
@@ -706,6 +912,7 @@
 +const { chromium } = await import("playwright");
 +const { SocialLoginService } = await import("../src/service.js");
 +const { __test: runtime } = await import("../src/runtime/legacy.js");
++runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...params, stealth: true }));
 +const launch = chromium.launchPersistentContext.bind(chromium);
 +const req = (key = "fixture") => ({ platform: "x", profile_key: key, username: "synthetic-user", password: "synthetic-password", operation_owner: "owner".repeat(10), connection_id: "connection", generation: "1", revision: "1", recovery_claim: "claim", budget: { max_browser_attempts: 1, max_credential_attempts: 1, max_solver_attempts: 0, deadline_at: new Date(Date.now()+40000).toISOString() } });
 +const continuation = (input, challenge, code) => ({ ...input, username: "", password: "", challenge_id: challenge.id, verification_code: code, budget: { max_browser_attempts: 0, max_credential_attempts: 0, max_solver_attempts: 0 } });

@@ -9,7 +9,7 @@
     "inject-capsolver-key.mjs": "f0ddb442d28b7d9e94f79292585963661c4afd34ddead7f7a83c02e607fba04e",
     "package-lock.json": "ce62e924e70c3070878493507bb8bd11e7f6bd1a56a550a3ebabfa09bd4a2236",
     "package.json": "8e8d62d7dc19b96ca9f82e33fb7bad22c11f89a752862d4924f9bee79b3f35a1",
-    "patches/interactive-x.patch": "114742f110e045fc06cb64310be283c1d6aef7c12694f517019de2d7bb621cba",
+    "patches/interactive-x.patch": "a4405dc5ae6ad61d5b91a2d91405dd9b203c6903c0f97e19bb154b52b162f0a3",
     "src/http/envelopes.js": "df0d6a1ee05c0a74b5ef3912ccb67694b291fad67095ed09c1036aa0a1f74748",
     "src/http/errors.js": "79740a6a8d48d9d9522c2434b9825e6956097d7f6d85ecca8465c5e8809015d6",
     "src/platforms/index.js": "b97425bbe05dc2febb119ce55681fe9cd4884d8f0921b80926f3638359401379",
@@ -19,7 +19,7 @@
     "src/runtime/browser-holds.js": "468de895e144455a6d4e5706922aeeb1c7f1f948da9c72e849943d3a268944f9",
     "src/runtime/challenges.js": "1d0fb92d84a154b8bb1aaae58370f493506f743be7a0866e305f5ef137999e27",
     "src/runtime/clock.js": "966010fda23ebda0bcbeaa7d5bbd5f89b9eb8ee662309f7fd1745f5ef704f101",
-    "src/runtime/legacy.js": "fcd4f963641aead30bc956fb2773a3457d0fe3b747639ac090d073256b8855c6",
+    "src/runtime/legacy.js": "519cb0e7f7b20f427c86ba21597b07a2e9f61781663dcdd33b34d70fe45a4870",
     "src/runtime/login-budget.js": "665cbd1e0e78c7111c84eacf9ff9f1b3785e873d3e6770ef0bd9b9dc90c5e218",
     "src/runtime/profiles.js": "2c810ff9ee0647090b0734398d00d6468261273e20415c725229048ba1948a37",
     "src/server.js": "78684177123964e61e3443dbc33e010abb774a0d8cf2b19fb1fa78ee0012280a",
@@ -31,6 +31,6 @@
     "test/interactive-x.test.js": "1470f3a426680f495d916c99849fd1d5f4e925e45511886b1259c932e45c33a0",
     "test/prewarm.test.js": "8366a67e135d57ef7dcbbc7dcaf0e8ba379c659c8f7ed5992a0063fdaea136bc",
     "test/profile-delete.test.js": "7aa2ca2b41aa177c86746f93cf75d828818e723ce1b870ca483e362085d4454f",
-    "test/recovery-contract.test.js": "b1f22b96e534c82439a35aa17f59af21c036d8ea5901d2748e4caaf7005f89f9"
+    "test/recovery-contract.test.js": "c63fea172cf61b3fea9105124be58a81462280bb47263c1b1e8bc130b0dc84f5"
   }
 }

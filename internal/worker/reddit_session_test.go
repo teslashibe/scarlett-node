@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -137,17 +136,10 @@ func TestReadRedditSessionRejectsMalformedPublicAndIncompleteSessions(t *testing
 	if err := localfs.WriteAtomic(path, valid, true); err != nil {
 		t.Fatal(err)
 	}
-	if runtimePublic(path) {
-		t.Fatal("unexpected public fixture")
+	if err := makeSessionPublic(path); err != nil {
+		t.Fatal(err)
 	}
-	if err := os.Chmod(path, 0644); err == nil {
-		if RedditConfigured(path) {
-			t.Fatal("shared Reddit session accepted")
-		}
+	if RedditConfigured(path) {
+		t.Fatal("shared Reddit session accepted")
 	}
-}
-
-func runtimePublic(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().Perm()&0077 != 0
 }
