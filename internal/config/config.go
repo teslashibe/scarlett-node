@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/teslashibe/scarlett-node/internal/attempts"
 	"github.com/teslashibe/scarlett-node/internal/localfs"
+	"hash/fnv"
 	"io"
 	"net"
 	"net/url"
@@ -93,7 +94,7 @@ type Config struct {
 	// target is dialled through (SCARLETT_WEB_EGRESS_PROXY), such as a
 	// residential proxy in front of a cloud server. It never leaves this node.
 	WebEgressProxy *WebProxy
-	// XEgressProxy, when set, is the HTTP CONNECT proxy every X read uses:
+	// XEgressProxy, when set, is the HTTP CONNECT or SOCKS5 proxy every X read uses:
 	// the node's own X API calls (validation, bootstrap, refresh) and the
 	// prover's connection to x.com both tunnel through it
 	// (SCARLETT_X_EGRESS_PROXY), such as a rotating residential proxy so X
@@ -527,8 +528,11 @@ func (c *Config) loadWebBrowser(goos string) error {
 // non-intercepting CONNECT tunnels work: TLS runs end to end between the
 // target and the verifier, so the proxy sees only ciphertext.
 type WebProxy struct {
-	Host string
-	Port int
+	// Scheme is "http" for web and X HTTP CONNECT proxies, or "socks5" for
+	// sticky X sessions. Web egress continues to accept only HTTP.
+	Scheme string
+	Host   string
+	Port   int
 	// Authorization is the exact Proxy-Authorization value, or empty.
 	Authorization string
 }
@@ -542,16 +546,23 @@ func (WebProxy) GoString() string { return "config.WebProxy{}" }
 // with the port required and no path, query or fragment. Errors never repeat
 // the value, which may hold credentials.
 func ParseWebProxy(raw string) (*WebProxy, error) {
-	invalid := errors.New("invalid SCARLETT_WEB_EGRESS_PROXY; use http://[user:pass@]host:port")
+	return parseProxy(raw, "SCARLETT_WEB_EGRESS_PROXY", false)
+}
+
+func parseProxy(raw, setting string, allowSOCKS5 bool) (*WebProxy, error) {
+	invalid := errors.New("invalid " + setting + "; use http://[user:pass@]host:port")
+	if allowSOCKS5 {
+		invalid = errors.New("invalid " + setting + "; use (http|socks5)://[user:pass@]host:port")
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.Opaque != "" || u.Host == "" || u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
+	if err != nil || u.Scheme != "http" && (!allowSOCKS5 || u.Scheme != "socks5") || u.Opaque != "" || u.Host == "" || u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
 		return nil, invalid
 	}
 	port, err := strconv.Atoi(u.Port())
 	if err != nil || strconv.Itoa(port) != u.Port() {
 		return nil, invalid
 	}
-	p := &WebProxy{Host: u.Hostname(), Port: port}
+	p := &WebProxy{Scheme: u.Scheme, Host: u.Hostname(), Port: port}
 	if u.User != nil {
 		password, _ := u.User.Password()
 		if u.User.Username() == "" {
@@ -566,7 +577,7 @@ func ParseWebProxy(raw string) (*WebProxy, error) {
 }
 
 func (p WebProxy) valid() bool {
-	if p.Port < 1 || p.Port > 65535 || p.Host == "" || len(p.Host) > 253 || len(p.Authorization) > 4096 || strings.ContainsAny(p.Authorization, "\r\n\x00") {
+	if p.Scheme != "" && p.Scheme != "http" && p.Scheme != "socks5" || p.Port < 1 || p.Port > 65535 || p.Host == "" || len(p.Host) > 253 || len(p.Authorization) > 4096 || strings.ContainsAny(p.Authorization, "\r\n\x00") {
 		return false
 	}
 	if ip := net.ParseIP(p.Host); ip != nil {
@@ -580,52 +591,17 @@ func (p WebProxy) valid() bool {
 	return true
 }
 
-// parseXProxy reads SCARLETT_X_EGRESS_PROXY: http://[user:pass@]host:port.
-// The password may hold any character a rotating residential endpoint uses
-// (periods, dashes, a port suffix in the username), so the userinfo is taken
-// as written: anything before the first ':' is the username, anything after
-// it the password. Errors never repeat the value, which may hold credentials.
+// parseXProxy applies the reviewed proxy URL and credential parsing to
+// SCARLETT_X_EGRESS_PROXY, additionally allowing SOCKS5 sticky sessions.
 func parseXProxy(raw string) (*WebProxy, error) {
-	invalid := errors.New("invalid SCARLETT_X_EGRESS_PROXY; use http://[user:pass@]host:port")
-	rest := strings.TrimSpace(raw)
-	if !strings.HasPrefix(rest, "http://") {
-		return nil, invalid
-	}
-	authority := strings.TrimPrefix(rest, "http://")
-	if authority == "" || strings.ContainsAny(authority, "/?#") {
-		return nil, invalid
-	}
-	userinfo, hostport := "", authority
-	if at := strings.LastIndex(authority, "@"); at >= 0 {
-		userinfo, hostport = authority[:at], authority[at+1:]
-	}
-	host, portText, ok := strings.Cut(hostport, ":")
-	if !ok || host == "" || portText == "" {
-		return nil, invalid
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || port < 1 || port > 65535 {
-		return nil, invalid
-	}
-	p := &WebProxy{Host: host, Port: port}
-	if userinfo != "" {
-		user, password, _ := strings.Cut(userinfo, ":")
-		if user == "" {
-			return nil, invalid
-		}
-		p.Authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+password))
-	}
-	if !p.valid() {
-		return nil, invalid
-	}
-	return p, nil
+	return parseProxy(raw, "SCARLETT_X_EGRESS_PROXY", true)
 }
 
 // XEgressProxyURL resolves the proxy for the separate browser-login command,
 // which has the state directory but does not load the node's full run config.
 // Invalid or absent settings produce no proxy here; `run` still rejects an
 // invalid setting through Load before accepting work.
-func XEgressProxyURL(stateDir string) string {
+func XEgressProxyURL(stateDir string, accountID ...string) string {
 	raw := os.Getenv("SCARLETT_X_EGRESS_PROXY")
 	if raw == "" {
 		raw = privateProxyFile(stateDir, "x-egress-proxy")
@@ -633,6 +609,9 @@ func XEgressProxyURL(stateDir string) string {
 	proxy, err := parseXProxy(raw)
 	if err != nil {
 		return ""
+	}
+	if len(accountID) == 1 {
+		proxy = proxy.ForAccount(accountID[0])
 	}
 	return proxy.URL()
 }
@@ -670,7 +649,11 @@ func (p *WebProxy) URL() string {
 	if p == nil {
 		return ""
 	}
-	u := &url.URL{Scheme: "http", Host: net.JoinHostPort(p.Host, strconv.Itoa(p.Port))}
+	scheme := p.Scheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	u := &url.URL{Scheme: scheme, Host: net.JoinHostPort(p.Host, strconv.Itoa(p.Port))}
 	if p.Authorization != "" {
 		if encoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(p.Authorization, "Basic ")); err == nil {
 			user, pw, _ := strings.Cut(string(encoded), ":")
@@ -678,6 +661,45 @@ func (p *WebProxy) URL() string {
 		}
 	}
 	return u.String()
+}
+
+// ForAccount assigns one sticky Webshare SOCKS5 endpoint per local X account.
+// The operator supplies the first endpoint from a block of 100; x01 through
+// x100 select them in order and other IDs use a stable hash. This preserves
+// each account's exit across login, warm-up and proofs while spreading accounts
+// over distinct residential addresses. Other proxies pass through unchanged.
+func (p *WebProxy) ForAccount(accountID string) *WebProxy {
+	if p == nil || p.Scheme != "socks5" || p.Host != "p.webshare.io" || p.Port != 1080 || p.Authorization == "" {
+		return p
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(p.Authorization, "Basic "))
+	if err != nil {
+		return p
+	}
+	username, password, _ := strings.Cut(string(raw), ":")
+	hyphen := strings.LastIndex(username, "-")
+	if hyphen < 0 {
+		return p
+	}
+	base, err := strconv.Atoi(username[hyphen+1:])
+	if err != nil || base < 1 {
+		return p
+	}
+	index := -1
+	if len(accountID) >= 2 && len(accountID) <= 4 && accountID[0] == 'x' {
+		if n, err := strconv.Atoi(accountID[1:]); err == nil && n >= 1 && n <= 100 {
+			index = n - 1
+		}
+	}
+	if index < 0 {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(accountID))
+		index = int(h.Sum32() % 100)
+	}
+	username = username[:hyphen+1] + strconv.Itoa(base+index)
+	copy := *p
+	copy.Authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
+	return &copy
 }
 
 // WebEgress is how this node reaches web targets: "proxy" through
