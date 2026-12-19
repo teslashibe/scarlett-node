@@ -1061,6 +1061,20 @@ async function harvestProfile(platform, proxyUrl, profileKey) {
   }
 }
 
+function xProfileWarmedRecently(profileKey) {
+  if (!profileKey || !PROFILE_BASE) return false;
+  try {
+    const metadata = JSON.parse(fs.readFileSync(path.join(PROFILE_BASE, sanitizeProfileKey(profileKey), ".social-login-profile.json"), "utf8"));
+    const created = Date.parse(metadata.created_at);
+    // smore-agents reuses a warmed profile for 24h. Give each profile one
+    // initial warm-up, then do not repeat that automated home-page visit on
+    // every cooldown retry. created_at is stable; last_used_at is not.
+    return Number.isFinite(created) && Date.now() - created >= 10 * 60 * 1000;
+  } catch {
+    return false;
+  }
+}
+
 async function loginX({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey) {
   if (challengeHold) return finishXLogin(challengeHold, verificationCode, proxyUrl);
   if (verificationCode) throw new Error("challenge browser is required for code continuation");
@@ -1071,9 +1085,11 @@ async function loginX({ username, password, verificationCode, challengeHold }, p
   // collects one via the in-chat social_two_factor card.
   let handedOff = false;
   try {
-    // Warm a persistent profile first: visiting x.com logged-out lets cf_clearance
-    // and the Castle device identity accrue so the subsequent login looks like a
-    // returning user rather than a cold automation session. X's anti-bot edge
+    // Warm each persistent profile once: visiting x.com logged-out lets
+    // cf_clearance and the Castle device identity accrue so the subsequent login
+    // looks like a returning user rather than a cold automation session. Later
+    // retries skip this visit for 10 minutes (smore-agents reuses warmth for 24h).
+    // X's anti-bot edge
     // shows "We've temporarily limited your login" at the username step when the
     // session looks freshly automated (no warm cookies, instant deep-link to the
     // login flow, no human input cadence). To get past it we (1) dwell on the
@@ -1089,7 +1105,7 @@ async function loginX({ username, password, verificationCode, challengeHold }, p
       handedOff = true;
       return await finishXLogin(session, "", proxyUrl);
     }
-    await humanWarm(page);
+    if (!xProfileWarmedRecently(profileKey)) await humanWarm(page);
 
     // Try to enter the flow organically via the "Sign in" link/button.
     for (const re of [/^sign in$/i, /^log in$/i]) {
