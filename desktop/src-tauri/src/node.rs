@@ -395,7 +395,22 @@ fn web_browser_concurrency_env(browser: u8, web: u8) -> Option<String> {
 
 fn read_health(value: &Value) -> Value {
     let mut reads = serde_json::Map::new();
-    for op in ["search", "profile", "post", "thread"] {
+    if let Some(until) = value["search_rest_until"]
+        .as_u64()
+        .filter(|n| (1..=253402300799).contains(n))
+    {
+        reads.insert("search_rest_until".into(), until.into());
+    }
+    for op in [
+        "search",
+        "profile",
+        "post",
+        "thread",
+        "subreddit_search",
+        "subreddit_listing",
+        "post_info",
+        "post_comments",
+    ] {
         let Some(r) = value.get(op) else { continue };
         let (Some(http), Some(at), Some(served)) =
             (r["http"].as_u64(), r["at"].as_u64(), r["served"].as_bool())
@@ -1075,7 +1090,10 @@ impl Node {
         // Updater rehearsals: honoured only by debug apps, and only by a node
         // built with the rehearsal tag (never a release).
         if cfg!(debug_assertions) {
-            for name in ["SCARLETT_SIGNING_REHEARSAL", "SCARLETT_UPDATER_REHEARSAL_TRUST"] {
+            for name in [
+                "SCARLETT_SIGNING_REHEARSAL",
+                "SCARLETT_UPDATER_REHEARSAL_TRUST",
+            ] {
                 if let Some(value) = std::env::var_os(name) {
                     cmd.env(name, value);
                 }
@@ -1856,7 +1874,7 @@ impl Node {
             s.accounts_available = true;
             s.accounts = accounts;
         }
-        if let Ok(raw) = self.call(&["status"], None, 5).await {
+        if let Ok(raw) = self.call_bounded(&["status"], None, 5, 128 * 1024).await {
             s.observation = observation_projection(&raw).ok();
         }
         s.relay_halt_marker = self.relay_halt_marker();
@@ -1965,6 +1983,20 @@ esac
         assert_eq!(v["attempts"], json!([]));
         assert_eq!(v["summaries"], json!([]));
     }
+    #[test]
+    fn all_provider_accounts_keep_bounded_read_metadata() {
+        let accounts = vec![
+            json!({"reads":{"search_rest_until":456,"post_comments":{"at":123,"http":403,"served":false,"body":"private"}}});
+            MAX_ACCOUNT_RECORDS
+        ];
+        let raw = serde_json::to_vec(&json!({"accounts":accounts})).unwrap();
+        let projected = observation_projection(&raw).unwrap();
+        let reads = &projected["accounts"][MAX_ACCOUNT_RECORDS - 1]["reads"];
+        assert_eq!(reads["search_rest_until"], 456);
+        assert_eq!(reads["post_comments"]["http"], 403);
+        assert!(!projected.to_string().contains("private"));
+    }
+
     #[test]
     fn read_evidence_excludes_private_fields() {
         let raw = br#"{"accounts":[{"reads":{"search":{"at":123,"http":403,"code":64,"served":false,"body":"private"},"extra":"private"}}]}"#;
@@ -2950,8 +2982,15 @@ esac
                 health.push(json!({"id":id,"service":service,"state":"ready"}));
             }
         }
-        assert_eq!(account_projection(&serde_json::to_vec(&accounts).unwrap()).unwrap().len(), 64);
-        let status = observation_projection(&serde_json::to_vec(&json!({"accounts":health})).unwrap()).unwrap();
+        assert_eq!(
+            account_projection(&serde_json::to_vec(&accounts).unwrap())
+                .unwrap()
+                .len(),
+            64
+        );
+        let status =
+            observation_projection(&serde_json::to_vec(&json!({"accounts":health})).unwrap())
+                .unwrap();
         assert_eq!(status["accounts"].as_array().unwrap().len(), 64);
     }
     #[test]

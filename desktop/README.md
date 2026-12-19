@@ -446,8 +446,8 @@ building or testing this component.
 
 The native heartbeat optionally includes `active_leases[{job_id,attempt,fence}]` per service, bounded by its in-flight count and containing only canonical coordinator UUIDs. Account admission and release own these references; accepted work keeps them until reporting returns. They let a supporting coordinator deduplicate its committed live lease from the same reported local work. Unknown work remains additive. A rejected heartbeat is logged and backed off; the node does not resend it without `active_leases` or `proof_modes`. The desktop status projection omits lease identifiers.
 
-### X account responses
+### X and Reddit account responses
 
-Ready for jobs describes scheduling. Each X account shows its most recent search, profile, post and thread results from real jobs in this session. A successful profile lookup tells you nothing about search access. A 404 alone doesn't establish suspension. The time beside a response is local. Cooldown times show when the node can reconsider an account.
+Login verification and read results are separate. Each account shows its last search response and any other reads the node attempted this session. A profile can succeed while search is on cooldown. A 404 alone doesn't establish suspension. X can deny a search even with HTTP 200. Times are local. A cooldown shows when the node can reconsider the operation.
 
-The node joins the private x-reads.json snapshot to the matching status heartbeat. A restart or changed login starts a fresh history. No extra X requests are sent. The UI receives only the operation, timestamp, HTTP status, success flag and recognized restriction codes or gate.
+These results describe local reads. Check the job in the console for verification and settlement. The node joins the private `x-reads.json` snapshot to the matching status heartbeat by service and account. Restarting or changing a login clears that history. The node makes no additional requests. It records only the operation, timestamp, HTTP status, outcome, recognized X restriction codes or gate, and search cooldown.

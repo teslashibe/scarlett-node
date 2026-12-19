@@ -66,6 +66,7 @@ type Config struct {
 	ExpectedXStamp         string
 	ExpectedXIdentity      string
 	ExpectedRedditStamp    string
+	ObserveRedditRead      func(operation string, httpStatus int, served bool) `json:"-"`
 	ExpectedRedditIdentity string
 	// XRelay lets this node take X jobs proven by keyed relay, where the
 	// verifier holds the TLS session keys. On by default: relay cuts a node's

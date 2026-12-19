@@ -358,6 +358,7 @@ type redditBinding struct {
 	sent      int
 	done      int
 	totalSent int
+	lastHTTP  int
 }
 
 type redditMatchKind int
@@ -504,7 +505,9 @@ func (b *redditBinding) roundTrip(req *http.Request) (*http.Response, error) {
 	req = req.WithContext(withXExchange(req.Context(), ordinal))
 	response, err := b.proof.RoundTrip(req)
 	b.done++
+	b.lastHTTP = 0
 	if err == nil {
+		b.lastHTTP = response.StatusCode
 		fallback := match == redditExact && response.StatusCode == http.StatusForbidden && len(redditHTMLAlternatives(spec.Target, "")) > 0
 		if !fallback {
 			b.next++
@@ -615,6 +618,14 @@ func (w Reddit) Run(ctx context.Context, l coordinator.Lease) string {
 	code, err = w.read(ctx, client, *l.RedditRequest, binding)
 	if err == nil && code == "" && binding.fulfilled() != len(plan.Exchanges) {
 		code = "reddit_incomplete"
+	}
+	if observe := w.Config.ObserveRedditRead; observe != nil {
+		binding.mu.Lock()
+		sent, status := binding.totalSent, binding.lastHTTP
+		binding.mu.Unlock()
+		if sent > 0 {
+			observe(l.RedditRequest.Operation, status, err == nil && code == "" && status >= 200 && status < 300)
+		}
 	}
 	if err == nil {
 		return code

@@ -95,6 +95,9 @@ const OUTCOMES: &[&str] = &[
     "cache_miss",
     "service_unavailable",
     "x_request_failed",
+    "reddit_request_failed",
+    "reddit_rate_limited",
+    "reddit_incomplete",
     "execution_uncertain",
     "relay_misuse",
     "web_egress_denied",
@@ -308,9 +311,11 @@ mod tests {
             );
         }
         let output = serde_json::to_string(&safe).unwrap();
-        assert!(std::str::from_utf8(raw)
-            .unwrap()
-            .contains("quota_snapshots"));
+        assert!(
+            std::str::from_utf8(raw)
+                .unwrap()
+                .contains("quota_snapshots")
+        );
         assert!(!output.contains("quota_snapshots"));
         assert!(!output.contains("remaining"));
         assert!(safe.summaries.iter().any(|s| s.samples == 31));
@@ -550,6 +555,9 @@ mod tests {
         for code in [
             "service_unavailable",
             "x_request_failed",
+            "reddit_request_failed",
+            "reddit_rate_limited",
+            "reddit_incomplete",
             "execution_uncertain",
             "relay_misuse",
             "web_egress_denied",

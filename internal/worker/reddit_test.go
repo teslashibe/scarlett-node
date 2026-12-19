@@ -446,3 +446,26 @@ func TestRedditProofTrafficBound(t *testing.T) {
 		}
 	}
 }
+
+func TestRedditObservedRead(t *testing.T) {
+	request := coordinator.RedditRequest{Operation: "search", Query: "fixture", Limit: 2}
+	for _, status := range []int{200, 404, 0} {
+		c, l, _ := redditFixture(t, request)
+		count := 0
+		c.ObserveRedditRead = func(op string, httpStatus int, served bool) {
+			count++
+			if op != "search" || httpStatus != status || served != (status == 200) {
+				t.Errorf("wrong read %q %d %t", op, httpStatus, served)
+			}
+		}
+		redditRun(c, l, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if status == 0 {
+				return nil, errors.New("unavailable")
+			}
+			return xResponse(req, status, redditListing("null")), nil
+		}))
+		if count != 1 {
+			t.Errorf("status %d observed %d times", status, count)
+		}
+	}
+}

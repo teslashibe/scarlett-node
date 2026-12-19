@@ -47,6 +47,7 @@ export const layout = `
   </section>
   <section class="panel accounts-panel" aria-labelledby="accounts-heading">
     <div class="section-head"><div><h2 id="accounts-heading" tabindex="-1">Connected accounts</h2><p class="section-description">Credentials stay on this device</p></div><span id="account-note" class="muted"></span></div>
+    <p id="search-summary" class="section-description" hidden></p>
     <div id="accounts"></div>
     <p id="accounts-empty" class="empty-state" hidden>Connect an X account to start serving work</p>
     <details id="connect-accounts" class="connect-details">

@@ -141,16 +141,22 @@ export function availableNetworkSlots(s: Snapshot): number | undefined {
   const reddit = availableRedditSlots(s);
   return x === undefined && reddit === undefined ? undefined : (x ?? 0) + (reddit ?? 0);
 }
+function verifiedLogins(s: Snapshot, service: "x_read" | "reddit_read"): number | undefined {
+  const o = s.observation;
+  if (!o?.accounts || (o.state !== "running" && o.state !== "draining")) return undefined;
+  const rows = o.accounts.filter(a => a.service === service &&
+    (a.state === "ready" || a.state === "configured" || a.state === "exhausted"));
+  if (rows.some(a => !a.username)) return undefined;
+  return new Set(rows.map(a => a.username!.toLowerCase())).size;
+}
 export function localCapacity(s: Snapshot): string {
-  const verified = s.observation?.accounts?.filter((a) => a.service === "x_read" && a.state !== "duplicate_account" && a.state !== "identity_unverified" && a.state !== "draining");
-  const verifiedCount = verified?.every((a) => a.username) ? new Set(verified.map((a) => a.username!.toLowerCase())).size : undefined;
+  const verifiedCount = verifiedLogins(s, "x_read");
   const next = s.observation?.accounts?.filter((a) => a.service === "x_read").map((a) => Date.parse(a.rest_until ?? "")).filter((at) => Number.isFinite(at) && at > Date.now());
   const capacity = availableXSlots(s) ?? "Unknown";
   const count = (n: number | "Unknown", singular: string) => `${n} ${singular}${n === 1 ? "" : "s"}`;
   const journal = journalNote(s);
   const savedReddit = s.accounts.filter((a) => a.service === "reddit_read").length;
-  const redditVerified = s.observation?.accounts?.filter((a) => a.service === "reddit_read" && a.state !== "duplicate_account" && a.state !== "identity_unverified" && a.state !== "draining");
-  const redditVerifiedCount = redditVerified?.every((a) => a.username) ? new Set(redditVerified.map((a) => a.username!.toLowerCase())).size : undefined;
+  const redditVerifiedCount = verifiedLogins(s, "reddit_read");
   const redditText = savedReddit > 0 ? ` · ${count(savedReddit, "saved Reddit account")} · ${count(redditVerifiedCount ?? "Unknown", "verified Reddit account")} · ${count(availableRedditSlots(s) ?? "Unknown", "available Reddit slot")}` : "";
   return `${count(s.accounts.filter((a) => a.service === "x_read").length, "saved account")} · ${count(verifiedCount ?? "Unknown", "verified X account")} · ${count(capacity, "available X slot")}${redditText} · ${count(s.observation?.in_flight ?? "Unknown", "job")} in flight${journal ? ` · ${journal}` : ""}${next?.length ? ` · earliest cooldown end ${clockTime(new Date(Math.min(...next)).toISOString())}` : ""}${s.observation?.updated_at ? ` · status ${clockTime(s.observation.updated_at)}` : ""}`;
 }

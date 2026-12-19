@@ -229,7 +229,7 @@ func localCommandDir(dir, command string, output io.Writer) error {
 		}
 	}
 	status := runtimeStatus{Version: coordinator.Version, State: "offline", Release: coordinator.NodeRelease, Services: []coordinator.ServiceHealth{}}
-	raw, err := readLocalFile(filepath.Join(dir, "status.json"), 16384)
+	raw, err := readLocalFile(filepath.Join(dir, "status.json"), maxStatusBytes)
 	if err == nil && otherProtocol(raw) {
 		// Written by a build on another protocol, which is not the one
 		// running now: right after an update or a rollback, until the
@@ -319,6 +319,9 @@ func drainRequested(dir string) (bool, error) {
 	}
 	return true, nil
 }
+
+// Bound both readers consistently, including full registries and draining rows.
+const maxStatusBytes = 64 << 10
 
 func saveRuntimeStatus(dir string, status runtimeStatus) error {
 	status.UpdatedAt = time.Now().UTC()

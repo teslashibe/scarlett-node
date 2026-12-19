@@ -1,7 +1,11 @@
 {
- "schemaVersion":1,
- "version":"0.1.26",
- "date":"2026-12-19",
- "title":"X account health by operation",
- "highlights":["See when each X account last handled a search, profile, post or thread request","Check HTTP responses, X restrictions and cooldown times separately from login status"]
+  "schemaVersion": 1,
+  "version": "0.1.26",
+  "date": "2026-12-19",
+  "title": "X and Reddit account health",
+  "highlights": [
+    "See how many accounts last succeeded, failed or have yet to run a search this session",
+    "Check the response, time and reason for each account’s last read, separately from login status",
+    "See when search is paused while other X reads remain available"
+  ]
 }
