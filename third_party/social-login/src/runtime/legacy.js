@@ -484,6 +484,14 @@ function webglSpoofInit() {
   try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
 }
 
+function cdpBrowserExecutable() {
+  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
+  const system = process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  return fs.existsSync(system) ? system : chromium.executablePath();
+}
+
 // openCDPSession starts a dedicated persistent Chrome profile and attaches to
 // it through Chrome's supported DevTools protocol instead of Playwright's
 // launch flags. X's Castle flow currently rejects Playwright-launched Chrome
@@ -505,9 +513,7 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
     "--no-default-browser-check",
   ];
   if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
-  const executable = BROWSER_EXECUTABLE || (process.platform === "darwin"
-    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+  const executable = cdpBrowserExecutable();
   budget?.use("browser");
   const child = spawn(executable, args, { detached: true, stdio: "ignore" });
   let browser;
@@ -2952,6 +2958,7 @@ export const __test = {
   runProfileHarvest,
   openLoginSession,
   openPlaywrightLoginSession,
+  cdpBrowserExecutable,
   normalizeRedditUsername,
   setCDPSessionOpener(opener) {
     const previous = cdpSessionOpener;
