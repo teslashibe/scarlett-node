@@ -1,0 +1,7 @@
+{
+ "schemaVersion":1,
+ "version":"0.1.26",
+ "date":"2026-12-19",
+ "title":"X account health by operation",
+ "highlights":["See when each X account last handled a search, profile, post or thread request","Check HTTP responses, X restrictions and cooldown times separately from login status"]
+}

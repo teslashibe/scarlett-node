@@ -393,6 +393,27 @@ fn web_browser_concurrency_env(browser: u8, web: u8) -> Option<String> {
     }
 }
 
+fn read_health(value: &Value) -> Value {
+    let mut reads = serde_json::Map::new();
+    for op in ["search", "profile", "post", "thread"] {
+        let Some(r) = value.get(op) else { continue };
+        let (Some(http), Some(at), Some(served)) =
+            (r["http"].as_u64(), r["at"].as_u64(), r["served"].as_bool())
+        else {
+            continue;
+        };
+        if http > 599 || !(1..=253402300799).contains(&at) {
+            continue;
+        }
+        let code = r["code"].as_u64().filter(|n| matches!(*n, 64 | 326));
+        reads.insert(
+            op.into(),
+            json!({"http":http,"at":at,"served":served,"code":code,"gate":r["gate"]==true}),
+        );
+    }
+    Value::Object(reads)
+}
+
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 32
@@ -687,6 +708,7 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
                 "in_flight",
                 "last_error_code",
                 "rest_until",
+                "reads",
                 "username",
             ][..],
         ),
@@ -705,7 +727,9 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
                             let Some(value) = obj.get(*field) else {
                                 continue;
                             };
-                            if *field == "username" {
+                            if *field == "reads" {
+                                safe.insert("reads".into(), read_health(value));
+                            } else if *field == "username" {
                                 if let Some(name) = value.as_str().filter(|name| x_username(name)) {
                                     safe.insert((*field).into(), Value::String(name.into()));
                                 }
@@ -1862,6 +1886,14 @@ esac
         assert_eq!(v["attempts"], json!([]));
         assert_eq!(v["summaries"], json!([]));
     }
+    #[test]
+    fn read_evidence_excludes_private_fields() {
+        let raw = br#"{"accounts":[{"reads":{"search":{"at":123,"http":403,"code":64,"served":false,"body":"private"},"extra":"private"}}]}"#;
+        let projected = observation_projection(raw).unwrap();
+        assert_eq!(projected["accounts"][0]["reads"]["search"]["code"], 64);
+        assert!(!projected.to_string().contains("private"));
+    }
+
     #[test]
     fn browser_inventory_and_failures_never_project_paths_or_credentials() {
         let profile = json!({"id":"firefox_0123456789abcdef0123456789abcdef", "browser":"firefox", "label":"Firefox / Isolated"});

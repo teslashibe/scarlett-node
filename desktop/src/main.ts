@@ -9,6 +9,7 @@ import { failureNotice, updatedBanner, updateSummary, updateToast, validVersion,
 import { availableXSlots, diagnosticsNote, localCapacity, renderDiagnostics, webPagesServed, xDiagnostics, type Diagnostics } from "./diagnostics.ts";
 import {
   accountHealth,
+  xReadHealth,
   accountTitle,
   validWebConcurrency,
   validWebBrowserConcurrency,
@@ -246,7 +247,22 @@ function render(s: Snapshot) {
       : expired
         ? accountHealth(s, a)
         : `${accountHealth(s, a)} · ${a.service === "x_read" ? "one X job at a time" : `limit ${a.concurrency}`}`;
+    if (!waiting && a.service === "x_read" && !expired) {
+      const status = accountHealth(s, a);
+      state.textContent = status === "ready" ? "Ready for jobs" : status === "exhausted" ? "Temporarily unavailable" : status;
+    }
     text.append(title, state);
+    if (!waiting && a.service === "x_read") {
+      for (const { label, detail, tone } of xReadHealth(s, a)) {
+        const line = document.createElement("p");
+        line.className = "read-health";
+        const badge = document.createElement("b");
+        badge.dataset.tone = tone;
+        badge.textContent = label;
+        line.append(badge, detail);
+        text.append(line);
+      }
+    }
     const actions = document.createElement("div");
     actions.className = "actions";
     if (expired) {

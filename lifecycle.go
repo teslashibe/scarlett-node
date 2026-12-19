@@ -271,6 +271,9 @@ func localCommandDir(dir, command string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if status.State == "running" || status.State == "draining" {
+		loadReads(dir, &status)
+	}
 	return json.NewEncoder(output).Encode(status)
 }
 
@@ -319,6 +322,7 @@ func drainRequested(dir string) (bool, error) {
 
 func saveRuntimeStatus(dir string, status runtimeStatus) error {
 	status.UpdatedAt = time.Now().UTC()
+	saveReads(dir, &status)
 	raw, err := json.Marshal(status)
 	if err != nil {
 		return err
