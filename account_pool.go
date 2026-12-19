@@ -691,7 +691,8 @@ func (p *servicePool) settle(a *pooledAccount, code string, validation bool, kno
 func (p *servicePool) accountStatus() []accountStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.refresh(time.Now())
+	now := time.Now()
+	p.refresh(now)
 	out := []accountStatus{}
 	keys := []string{}
 	for key := range p.accounts {
@@ -730,7 +731,15 @@ func (p *servicePool) accountStatus() []accountStatus {
 			state = "draining"
 			capacity = 0
 		}
-		out = append(out, accountStatus{ID: a.spec.ID, Service: a.spec.Service, State: state, Capacity: capacity, InFlight: a.entry.inFlight, LastError: lastError, RestUntil: a.entry.restUntil, Username: a.identity.Username})
+		// Report temporary identity holds without persisting them as
+		// credential failures or modifying any in-flight lease.
+		restUntil := a.entry.restUntil
+		if a.spec.Service == "x_read" && (state == "ready" || state == "configured") {
+			if next := p.xFirstReadAt(a, now, p.xReadyAt(a, now)); next.After(now) {
+				state, capacity, restUntil = "exhausted", a.entry.inFlight, next.UTC()
+			}
+		}
+		out = append(out, accountStatus{ID: a.spec.ID, Service: a.spec.Service, State: state, Capacity: capacity, InFlight: a.entry.inFlight, LastError: lastError, RestUntil: restUntil, Username: a.identity.Username})
 	}
 	return out
 }

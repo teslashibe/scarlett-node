@@ -520,3 +520,32 @@ func TestLegacySearchRestKeepsThreadCapacity(t *testing.T) {
 		t.Fatal("did not recover")
 	}
 }
+
+func TestXStatusReflectsTemporaryReadAvailability(t *testing.T) {
+	p := xLeasePool(t, true)
+	until := time.Now().Add(6 * time.Hour)
+	all := true
+	p.xEligibility = func(id, op string, now time.Time) time.Time {
+		if all || op == "search" {
+			return until
+		}
+		return now
+	}
+	status := p.accountStatus()
+	if len(status) != 1 || status[0].State != "exhausted" || status[0].Capacity != 0 || !status[0].RestUntil.Equal(until) || !validAccountStatuses(status) {
+		t.Fatalf("all reads unavailable: %+v", status)
+	}
+	all = false
+	if s := p.accountStatus()[0]; s.State == "exhausted" || s.Capacity == 0 || !s.RestUntil.IsZero() {
+		t.Fatalf("search pause hid eligible reads: %+v", s)
+	}
+	if _, ok := p.acquireAccount("x_read", "search"); ok {
+		t.Fatal("status inspection cleared search rest")
+	}
+	until = time.Now().Add(-time.Second)
+	lease, ok := p.acquireAccount("x_read", "search")
+	if !ok {
+		t.Fatal("expired pause prevented search")
+	}
+	p.finishAccount(lease, "")
+}
