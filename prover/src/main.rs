@@ -28,6 +28,7 @@ mod dial;
 mod fake;
 mod policy;
 mod prove;
+mod redditpolicy;
 mod relay;
 mod serve;
 #[cfg(unix)]
@@ -68,6 +69,20 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&summary)?);
             Ok(())
         }
+        ["prove-reddit"] => {
+            let mut input = Vec::new();
+            tokio::io::stdin().take(1 << 20).read_to_end(&mut input).await?;
+            let summary = xprove::run_reddit(serde_json::from_slice(&input)?).await?;
+            println!("{}", serde_json::to_string(&summary)?);
+            Ok(())
+        }
+        ["relay-reddit"] => {
+            let mut input = Vec::new();
+            tokio::io::stdin().take(1 << 20).read_to_end(&mut input).await?;
+            let summary = relay::node::run_reddit(serde_json::from_slice(&input)?).await?;
+            println!("{}", serde_json::to_string(&summary)?);
+            Ok(())
+        }
         ["relay-web"] => {
             match relay::node::relay_web(&mut tokio::io::BufReader::new(tokio::io::stdin())).await {
                 Ok(relay::node::RelayWeb::Hop(summary)) => {
@@ -94,6 +109,6 @@ async fn main() -> Result<()> {
         ["fake-openai", listen, ca_out] => fake::run(listen, ca_out).await,
         #[cfg(not(unix))]
         ["verifier"] | ["fake-openai", ..] => bail!("this platform supports the proof client only"),
-        _ => bail!("usage: scarlett-prover prove | prove-x | relay-x | relay-web | serve | verifier | fake-openai <addr> <ca-out>"),
+        _ => bail!("usage: scarlett-prover prove | prove-x | relay-x | prove-reddit | relay-reddit | relay-web | serve | verifier | fake-openai <addr> <ca-out>"),
     }
 }

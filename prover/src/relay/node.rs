@@ -39,9 +39,10 @@ use super::{
     wire::{self, CHUNK, FrameReader},
 };
 use crate::{
-    dial,
     diagnostics::{Outcome, Phase, Run, Snapshot, Trace},
+    dial,
     policy::find,
+    redditpolicy,
     serve::{Step, Steps},
     webpolicy,
     xpolicy::{self, HOST},
@@ -164,33 +165,49 @@ pub async fn run(request: Request) -> Result<Summary> {
 }
 
 async fn run_observed(request: Request, trace: &Trace) -> Result<Summary> {
+    run_read(request, trace, ReadKind::X).await
+}
+
+pub async fn run_reddit(request: Request) -> Result<Summary> {
+    let diagnostics = Run::new();
+    let mut summary = run_read(request, &diagnostics.trace(), ReadKind::Reddit).await?;
+    summary.diagnostics = Some(diagnostics.success());
+    Ok(summary)
+}
+
+#[derive(Clone, Copy)]
+enum ReadKind {
+    X,
+    Reddit,
+}
+
+async fn run_read(request: Request, trace: &Trace, kind: ReadKind) -> Result<Summary> {
     let raw = STANDARD.decode(request.request.as_bytes()).context("request is not base64")?;
-    if raw.len() > MAX_REQUEST || !raw.starts_with(b"GET /i/api/graphql/") {
-        bail!("request must be an X GraphQL GET of at most {MAX_REQUEST} bytes");
-    }
+    let host = match kind {
+        ReadKind::X if raw.len() <= MAX_REQUEST && raw.starts_with(b"GET /i/api/graphql/") => HOST.to_owned(),
+        ReadKind::X => bail!("request must be an X GraphQL GET of at most {MAX_REQUEST} bytes"),
+        ReadKind::Reddit if raw.len() <= MAX_REQUEST => redditpolicy::request_host(&raw)?,
+        ReadKind::Reddit => {
+            bail!("request must be a Reddit public GET of at most {MAX_REQUEST} bytes")
+        }
+    };
     if request.token.len() != 64 || !request.token.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("verifier token must be 64 hex characters");
     }
     let started = Instant::now();
-    // Reach X first: presenting the token spends one of the job's attempts.
-    let server = trace.measure(Phase::XTcpConnect, async {
-        dial::hostname(HOST, 443, request.proxy.as_ref()).await.map_err(dial::Error::into_inner).context("x.com unreachable")
-    }).await?;
+    // Reach the provider first: presenting the token spends one attempt.
+    let server = trace.measure(Phase::XTcpConnect, async { dial::hostname(&host, 443, request.proxy.as_ref()).await.map_err(dial::Error::into_inner).context("public read host unreachable") }).await?;
     server.set_nodelay(true)?;
     let (socket, traffic) = crate::control::connect_observed(&request.verifier, request.verifier_ca_file.as_deref(), request.plaintext_fixture, Some(trace)).await?;
-    // One X session per connection: it closes when this returns.
+    // One public-read session per connection: it closes when this returns.
     let mut conn = RelayConn::new(socket);
     conn.present(&request.token).await?;
-    let response = trace.measure(Phase::RelaySession, x_session(&mut conn, server, &raw, HOST, X_SESSION_LIMIT, trace)).await?;
-    Ok(Summary {
-        verifier_transport: traffic.snapshot(),
-        status: "proof_sent",
-        received_bytes: response.len(),
-        response: STANDARD.encode(&response),
-        sent_bytes: raw.len(),
-        duration_ms: started.elapsed().as_millis(),
-        diagnostics: None,
-    })
+    let mode = match kind {
+        ReadKind::X => Mode::X,
+        ReadKind::Reddit => Mode::Reddit,
+    };
+    let response = trace.measure(Phase::RelaySession, read_session(&mut conn, server, &raw, &host, X_SESSION_LIMIT, mode, trace)).await?;
+    Ok(Summary { verifier_transport: traffic.snapshot(), status: "proof_sent", received_bytes: response.len(), response: STANDARD.encode(&response), sent_bytes: raw.len(), duration_ms: started.elapsed().as_millis(), diagnostics: None })
 }
 
 /// How long an X session may run once its token is presented.
@@ -204,8 +221,16 @@ where
     V: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     X: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    read_session(conn, server, raw, host, limit, Mode::X, trace).await
+}
+
+async fn read_session<V, X>(conn: &mut RelayConn<V>, server: X, raw: &[u8], host: &str, limit: Duration, mode: Mode<'_>, trace: &Trace) -> Result<Vec<u8>>
+where
+    V: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    X: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let sealing = Sealing::default();
-    match tokio::time::timeout(limit, exchange(conn, server, raw, host, Mode::X, &sealing, trace)).await {
+    match tokio::time::timeout(limit, exchange(conn, server, raw, host, mode, &sealing, trace)).await {
         Ok(result) => result.map(|(response, ..)| response),
         Err(_) => Err(sealing.timed_out()),
     }
@@ -554,7 +579,9 @@ pub async fn finish(hop: &Hop, token: &str, source: Source, trace: &Trace, prese
     let server = match server {
         Ok(server) => server,
         // Nothing went out on the verifier connection: it can serve another hop.
-        Err(error) => return Err(Failed { error, presented: false, link }),
+        Err(error) => {
+            return Err(Failed { error, presented: false, link });
+        }
     };
     let (server, target) = crate::control::metered(server);
     let host = webpolicy::url_host(&request.url);
@@ -592,19 +619,7 @@ pub async fn finish(hop: &Hop, token: &str, source: Source, trace: &Trace, prese
     };
     hop.detail(format_args!("session done at {} ms (keep {keep})", hop.ms()));
     let (target_sent_bytes, target_received_bytes) = target.bytes();
-    let summary = WebSummary {
-        verifier_transport: link.used(),
-        status: "proof_sent",
-        hop: outcome.hop,
-        url: outcome.url,
-        status_code: outcome.status_code,
-        is_final: outcome.is_final,
-        next_url: outcome.next_url,
-        target_sent_bytes,
-        target_received_bytes,
-        duration_ms: hop.started.elapsed().as_millis(),
-        diagnostics: None,
-    };
+    let summary = WebSummary { verifier_transport: link.used(), status: "proof_sent", hop: outcome.hop, url: outcome.url, status_code: outcome.status_code, is_final: outcome.is_final, next_url: outcome.next_url, target_sent_bytes, target_received_bytes, duration_ms: hop.started.elapsed().as_millis(), diagnostics: None };
     // A kept connection waits for the next token from now, with the long wait.
     let kept = keep.then(|| {
         link.waiting_since = Instant::now();
@@ -619,11 +634,7 @@ pub async fn finish(hop: &Hop, token: &str, source: Source, trace: &Trace, prese
 /// on a fresh socket, and so a new source port, while the hop has time. One
 /// the target or the proxy turns away is not. Nothing has gone to the
 /// verifier yet, so a retry costs time only (shorter in tests).
-const CONNECT_ATTEMPTS: [Duration; 3] = if cfg!(test) {
-    [Duration::from_secs(1), Duration::from_secs(1), Duration::from_secs(1)]
-} else {
-    [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(10)]
-};
+const CONNECT_ATTEMPTS: [Duration; 3] = if cfg!(test) { [Duration::from_secs(1), Duration::from_secs(1), Duration::from_secs(1)] } else { [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(10)] };
 
 /// The hop's TCP connection to its target, which comes before its token.
 async fn connect_target(hop: &Hop, trace: &Trace) -> Result<TcpStream, WebError> {
@@ -635,8 +646,12 @@ async fn connect_target(hop: &Hop, trace: &Trace) -> Result<TcpStream, WebError>
                 let until = (tokio::time::Instant::now() + limit).min(hop.deadline);
                 match tokio::time::timeout_at(until, dial::target(hop.ip, request.port, request.proxy.as_ref())).await {
                     Ok(Ok(server)) => return Ok(server),
-                    Ok(Err(dial::Error::Connect(error))) => return Err(WebError { class: "connect_failed", error }),
-                    Ok(Err(dial::Error::Proxy(error))) => return Err(WebError { class: "proxy_failed", error }),
+                    Ok(Err(dial::Error::Connect(error))) => {
+                        return Err(WebError { class: "connect_failed", error });
+                    }
+                    Ok(Err(dial::Error::Proxy(error))) => {
+                        return Err(WebError { class: "proxy_failed", error });
+                    }
                     Err(_) if tokio::time::Instant::now() >= hop.deadline => break,
                     Err(_) => hop.detail(format_args!("target connection attempt {} had no answer in {} ms", attempt + 1, limit.as_millis())),
                 }
@@ -741,17 +756,19 @@ pub async fn relay_web<R: tokio::io::AsyncBufRead + Unpin>(input: &mut R) -> Res
             let dial_trace = trace.clone();
             let dial = tokio::spawn(async move { Link::dial(&verifier, Some(&dial_trace)).await });
             // The token line: `{"token":"<64 lowercase hex>"}`; end of input aborts.
-            let next = async {
-                read_line(input, 1 << 10).await.ok().flatten().map(|line| serde_json::from_slice::<TokenLine>(&line).map(|line| line.token).unwrap_or_default())
-            };
+            let next = async { read_line(input, 1 << 10).await.ok().flatten().map(|line| serde_json::from_slice::<TokenLine>(&line).map(|line| line.token).unwrap_or_default()) };
             match wait_for_token(&hop, Source::Dialing(dial), next, &trace).await {
                 Waited::Token(token, source) => (token, source),
                 Waited::Ended(link) => {
                     let verifier_transport = link.map(|link| link.used()).unwrap_or_else(|| crate::control::Traffic::default().snapshot());
                     return Ok(RelayWeb::Aborted(Aborted { verifier_transport, status: "predial_aborted", duration_ms: hop.started.elapsed().as_millis(), diagnostics: Some(diagnostics.success()) }));
                 }
-                Waited::TimedOut(_) => return Err(WebError::fetch(anyhow::anyhow!("no token before the hop deadline"))),
-                Waited::Invalid(_) => return Err(WebError::fetch(anyhow::anyhow!("invalid pre-dial token line"))),
+                Waited::TimedOut(_) => {
+                    return Err(WebError::fetch(anyhow::anyhow!("no token before the hop deadline")));
+                }
+                Waited::Invalid(_) => {
+                    return Err(WebError::fetch(anyhow::anyhow!("invalid pre-dial token line")));
+                }
             }
         }
     };
@@ -849,9 +866,14 @@ pub async fn wait_for_token(hop: &Hop, source: Source, next: impl Future<Output 
 pub const KEEPALIVE_AFTER: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
 
 /// The hidden ranges of a request and the bytes in them.
-fn secrets(raw: &[u8]) -> Result<(Vec<Range<usize>>, Vec<u8>)> {
+fn secrets(raw: &[u8], mode: Mode<'_>) -> Result<(Vec<Range<usize>>, Vec<u8>)> {
     let head_end = find(raw, b"\r\n\r\n").context("request has no header terminator")?;
-    let hidden = xpolicy::secret_spans(raw, head_end)?.into_iter().filter(|range| !range.is_empty()).collect::<Vec<_>>();
+    let hidden = match mode {
+        Mode::X => xpolicy::secret_spans(raw, head_end)?,
+        Mode::Reddit => redditpolicy::secret_spans(raw, head_end)?,
+        Mode::Web { .. } => Vec::new(),
+    };
+    let hidden = hidden.into_iter().filter(|range| !range.is_empty()).collect::<Vec<_>>();
     let secret = hidden.iter().flat_map(|range| raw[range.clone()].to_vec()).collect();
     Ok((hidden, secret))
 }
@@ -893,7 +915,9 @@ impl<V: AsyncRead + AsyncWrite + Unpin> RelayConn<V> {
         wire::send(&mut self.writer, wire::PING, &[]).await?;
         match tokio::time::timeout(within, self.reader.recv()).await {
             Ok(Ok((wire::PONG, _))) => Ok(()),
-            Ok(Ok((kind, _))) => bail!("verifier sent frame {kind} to a connection without a session"),
+            Ok(Ok((kind, _))) => {
+                bail!("verifier sent frame {kind} to a connection without a session")
+            }
             Ok(Err(e)) => Err(e.context("verifier connection ended")),
             Err(_) => bail!("verifier did not answer a ping"),
         }
@@ -906,7 +930,9 @@ impl<V: AsyncRead + AsyncWrite + Unpin> RelayConn<V> {
         use futures::FutureExt;
         match self.reader.recv().now_or_never() {
             None => Ok(()),
-            Some(Ok((kind, _))) => bail!("verifier sent frame {kind} to a connection without a session"),
+            Some(Ok((kind, _))) => {
+                bail!("verifier sent frame {kind} to a connection without a session")
+            }
             Some(Err(e)) => Err(e.context("verifier connection ended")),
         }
     }
@@ -929,7 +955,8 @@ where
     V: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     X: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    exchange(&mut RelayConn::new(verifier), server, raw, host, Mode::X, &Sealing::default(), trace).await.map(|(response, ..)| response)
+    let mode = if redditpolicy::valid_host(host) { Mode::Reddit } else { Mode::X };
+    exchange(&mut RelayConn::new(verifier), server, raw, host, mode, &Sealing::default(), trace).await.map(|(response, ..)| response)
 }
 
 /// Runs one web hop over an established verifier socket and a connection to
@@ -960,6 +987,7 @@ where
 #[derive(Clone, Copy)]
 enum Mode<'a> {
     X,
+    Reddit,
     Web { hop: u32, url: &'a str },
 }
 
@@ -1011,13 +1039,17 @@ where
     X: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let web = matches!(mode, Mode::Web { .. });
+    let recv_limit = match mode {
+        Mode::Reddit => redditpolicy::MAX_RECV,
+        _ => MAX_RECV,
+    };
     // These begin together. Authorization is the locally observed wait until
     // MATERIAL confirms readiness; it also includes any remaining TLS/OT work.
     let mut authorization = Some(trace.span(Phase::RelayAuthorization));
     let mut tls_ready = Some(trace.span(Phase::XTlsReady));
     let mut ot_ready = Some(trace.span(Phase::OtReady));
     // A web request is public: nothing in it is hidden from the verifier.
-    let (hidden, secret) = if web { (Vec::new(), Vec::new()) } else { secrets(raw)? };
+    let (hidden, secret) = if web { (Vec::new(), Vec::new()) } else { secrets(raw, mode)? };
     let bits = tag::hidden_bits(raw.len(), &hidden)?;
     let mut public = raw.to_vec();
     hidden.iter().for_each(|range| public[range.clone()].fill(0));
@@ -1125,7 +1157,9 @@ where
                     bail!("verifier tried to send more than its handshake");
                 }
                 to_server.write_all(&handshake.admit(&payload, host)?).await?;
-                if handshake.finished && let Some(span) = tls_ready.take() {
+                if handshake.finished
+                    && let Some(span) = tls_ready.take()
+                {
                     span.finish(Outcome::Success);
                 }
             }
@@ -1151,7 +1185,7 @@ where
                 if web {
                     bail!("verifier sent page plaintext in a web session");
                 }
-                if !record_sent || response.len() + payload.len() > MAX_RECV {
+                if !record_sent || response.len() + payload.len() > recv_limit {
                     bail!("verifier returned an unexpected or oversized response");
                 }
                 if response.is_empty() && !payload.is_empty() {
@@ -1165,7 +1199,10 @@ where
             Event::Frame(wire::OPENING, mut payload) => {
                 // Check framing once, after the verifier stopped returning data,
                 // to avoid a new repeated full-body scan for small PLAIN frames.
-                if !web && xpolicy::response_complete(&response) && let Some(at) = response_last_byte.take() {
+                if !web
+                    && xpolicy::response_complete_limit(&response, recv_limit)
+                    && let Some(at) = response_last_byte.take()
+                {
                     trace.milestone_at(Phase::ResponseComplete, at);
                 }
                 let record = sealed.take().context("verifier opened a record that was not sent")?;
