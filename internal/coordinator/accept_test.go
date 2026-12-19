@@ -444,7 +444,7 @@ func TestAcceptRetryWaitsRetryAfterAndStopsOnCancel(t *testing.T) {
 // is unsafe.
 func TestValidOfferToleratesSlowLocalClock(t *testing.T) {
 	now := time.Now()
-	for _, service := range []string{"codex", "x_read", "web"} {
+	for _, service := range []string{"codex", "x_read", "reddit_read", "web"} {
 		offer := Lease{Version: Version, ServiceType: service, JobID: "synthetic", Attempt: "attempt", Fence: "fence", AcceptanceRequired: true, SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64)}
 		lifetime := OfferLifetime(service)
 		for _, tc := range []struct {
@@ -469,10 +469,15 @@ func TestValidOfferLifetimePerService(t *testing.T) {
 	web := readLeaseFixture(t, "lease-web-offer.json")
 	xRead := readLeaseFixture(t, "lease-x-pages10.json")
 	xRead.VerifierToken = "" // the offer form of the accepted fixture
+	redditRead := readLeaseFixture(t, "lease-reddit.json")
+	redditRead.VerifierToken = ""
+	redditRead.AcceptanceRequired = true
+	redditRead.SignedJobID = strings.Repeat("a", 64)
+	redditRead.RequestSHA256 = strings.Repeat("b", 64)
 	bare := Lease{Version: Version, ServiceType: "x_read", JobID: "synthetic", Attempt: "attempt", Fence: "fence", AcceptanceRequired: true, SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64)}
 	codex := bare
 	codex.ServiceType = "codex"
-	if OfferLifetime("web") != 300*time.Second || OfferLifetime("x_read") != 300*time.Second || OfferLifetime("codex") != 120*time.Second {
+	if OfferLifetime("web") != 300*time.Second || OfferLifetime("x_read") != 300*time.Second || OfferLifetime("reddit_read") != 300*time.Second || OfferLifetime("codex") != 120*time.Second {
 		t.Fatal("lifetimes")
 	}
 	for _, tc := range []struct {
@@ -487,6 +492,10 @@ func TestValidOfferLifetimePerService(t *testing.T) {
 		{xRead, 298 * time.Second, true},
 		{xRead, 300*time.Second + OfferClockSkew, true},
 		{xRead, 300*time.Second + OfferClockSkew + time.Second, false},
+		{redditRead, 118 * time.Second, true},
+		{redditRead, 298 * time.Second, true},
+		{redditRead, 300*time.Second + OfferClockSkew, true},
+		{redditRead, 300*time.Second + OfferClockSkew + time.Second, false},
 		{bare, 121 * time.Second, true},
 		{bare, 298 * time.Second, true},
 		{bare, 306 * time.Second, false},

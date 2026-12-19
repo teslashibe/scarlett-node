@@ -337,6 +337,29 @@ func TestRedditRejectedPlansNeverReachTransport(t *testing.T) {
 	}
 }
 
+func TestRedditProviderFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		code     string
+		cooldown bool
+	}{{401, "auth_required", false}, {400, "reddit_request_failed", false}, {429, "reddit_rate_limited", true}} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			request := coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 25}
+			c, l, _ := redditFixture(t, request)
+			var waited time.Duration
+			c.AccountCooldown = func(wait time.Duration) { waited = wait }
+			var calls atomic.Int32
+			proof := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return xResponse(req, tc.status, `provider failure`), nil
+			})
+			if code := redditRun(c, l, proof); code != tc.code || calls.Load() != 1 || (waited > 0) != tc.cooldown {
+				t.Fatal("provider failure classification", code, calls.Load(), waited)
+			}
+		})
+	}
+}
+
 func TestRedditRelayAndStickyProxy(t *testing.T) {
 	request := coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 25}
 	c, l, plan := redditFixture(t, request)

@@ -95,6 +95,30 @@ func TestRedditPoolAdmitsTwentyAccounts(t *testing.T) {
 	}
 }
 
+func TestRedditPoolSettlesProviderFailures(t *testing.T) {
+	p, _ := redditPoolFixture(t)
+	limited, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("rate-limit account unavailable")
+	}
+	failed, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("failed-read account unavailable")
+	}
+	p.finishAccount(limited, "reddit_rate_limited")
+	p.finishAccount(failed, "reddit_request_failed")
+	states := map[string]accountStatus{}
+	for _, row := range p.accountStatus() {
+		states[row.ID] = row
+	}
+	if got := states[limited.id]; got.State != "exhausted" || got.LastError != "reddit_rate_limited" || got.RestUntil.IsZero() {
+		t.Fatal("Reddit rate limit did not rest its account", got)
+	}
+	if got := states[failed.id]; got.State != "unreachable" || got.LastError != "reddit_request_failed" {
+		t.Fatal("Reddit read failure did not rest its account", got)
+	}
+}
+
 func TestRedditPoolRequiresVerifiedCurrentSession(t *testing.T) {
 	p, f := redditPoolFixture(t)
 	writePrivateFixture(f.Accounts[0].Path, []byte(redditCredential("changed")), 0600)
