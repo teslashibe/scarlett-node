@@ -412,7 +412,7 @@ async function solveRedditNativeWidget(page, challenge, { ownerMatches, receiptS
       const captured = await frame.evaluateHandle(gridDOMBinding, { dynamic: parsed.dynamic });
       let retained = false;
       try {
-        await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
+        await loginSleep(Math.min(250, Math.max(1, deadline - Date.now())));
         if (!await bound()) {
           if (receiptStarted() || settled()) return null;
           fail("next_grid_changed");
@@ -450,7 +450,7 @@ async function solveRedditNativeWidget(page, challenge, { ownerMatches, receiptS
       };
       const first = await read();
       if (!first) return null;
-      await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
+      await loginSleep(Math.min(250, Math.max(1, deadline - Date.now())));
       const second = await read();
       if (!second) return null;
       if (JSON.stringify(second) !== JSON.stringify(first)) fail("dynamic_refinement_changed");
@@ -529,7 +529,7 @@ async function solveRedditNativeWidget(page, challenge, { ownerMatches, receiptS
               return { nextGrid: nextGrid.state, nextGridBinding: nextGrid.binding };
             }
             transition("not_ready");
-            await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
+            await loginSleep(Math.min(250, Math.max(1, deadline - Date.now())));
             continue;
           }
           if (!["hidden", "detached", "frame_detached", "not_ready", "unchanged"].includes(state)) fail("grid_changed_after_verify");
@@ -548,7 +548,7 @@ async function solveRedditNativeWidget(page, challenge, { ownerMatches, receiptS
           }
         }
         if (!receiptStarted() && unchangedSince !== undefined && Date.now() - unchangedSince >= 10000) fail("captcha_no_progress");
-        await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
+        await loginSleep(Math.min(250, Math.max(1, deadline - Date.now())));
       }
       return;
     };
@@ -570,7 +570,7 @@ async function solveRedditNativeWidget(page, challenge, { ownerMatches, receiptS
         if (receiptStarted() || settled()) return await finish();
         throw error;
       }
-      await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
+      await loginSleep(Math.min(250, Math.max(1, deadline - Date.now())));
     }
     if (settled() || receiptStarted()) return await finish();
     diagnostic.stage = "checkbox_click";
@@ -589,7 +589,7 @@ async function solveRedditNativeWidget(page, challenge, { ownerMatches, receiptS
       const challenges = frames(`/recaptcha/${namespace}/bframe`);
       if (challenges.length > 1) fail("challenge_frame_ambiguous");
       if (challenges.length === 1 && await (await challenges[0].frameElement()).isVisible()) { frame = challenges[0]; break; }
-      await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
+      await loginSleep(Math.min(250, Math.max(1, deadline - Date.now())));
     }
     if (settled()) return await finish();
     const frameURL = frame.url();
@@ -599,7 +599,7 @@ async function solveRedditNativeWidget(page, challenge, { ownerMatches, receiptS
     while (!settled()) {
       state = await frame.evaluate(gridState, { namespace });
       if (state) break;
-      await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
+      await loginSleep(Math.min(250, Math.max(1, deadline - Date.now())));
     }
     if (settled() || receiptStarted()) return await finish();
     while (true) {
@@ -681,7 +681,7 @@ async function solveRedditNativeWidget(page, challenge, { ownerMatches, receiptS
             }
             previous = current;
           } else if (previous) fail("replacement_changed");
-          await loginSleep(Math.min(100, Math.max(1, deadline - Date.now())));
+          await loginSleep(Math.min(250, Math.max(1, deadline - Date.now())));
         }
         // Commit exactly the observed candidate node before dispatch; every
         // subsequent read binds all nine nodes and immutable solver pixels.

@@ -243,9 +243,9 @@ export class AccountSignup {
     try {
       // Warm the persistent profile on Reddit's home page before registration.
       await page.goto("https://www.reddit.com/", { waitUntil: "domcontentloaded", timeout: timeout(60_000) }).catch(() => {});
-      await loginSleep(1000);
+      await loginSleep(5000);
       await page.goto("https://www.reddit.com/register/", { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
-      let email = await field(page, SIGNUP_SELECTORS.reddit.email, 5000);
+      let email = await field(page, SIGNUP_SELECTORS.reddit.email, 15000);
       if (!email && this.clearPreloginCaptcha) {
         try {
           await this.clearPreloginCaptcha(context, page, proxyUrl);
