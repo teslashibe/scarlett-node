@@ -1,5 +1,7 @@
 # Preserve exact upstream bytes for the snapshot and patch integrity checks.
 third_party/x-go/** -text
+third_party/reddit-go/** -text
+third_party/impersonate-go/** -text
 third_party/social-login/** -text
 # Pinned bytes: the Chrome for Testing inventories are checked against their
 # sha256 at release preparation and by the node, on every platform.
