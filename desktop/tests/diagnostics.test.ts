@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { diagnosticsNote, duration, groupTitle, historyBytes, historyMayBeTruncated, localCapacity, MAX_ATTEMPT_BYTES, MAX_HISTORY_BYTES, MAX_RETAINED_ATTEMPTS, outcomeCounts, phase, recentAttempts, summaryCells, timelineAxes, webPagesServed, xDiagnostics, type Diagnostics, type DiagnosticsRecord, type DiagnosticsSpan } from "../src/diagnostics.ts";
+import { availableNetworkSlots, diagnosticsNote, duration, groupTitle, historyBytes, historyMayBeTruncated, localCapacity, MAX_ATTEMPT_BYTES, MAX_HISTORY_BYTES, MAX_RETAINED_ATTEMPTS, outcomeCounts, phase, recentAttempts, summaryCells, timelineAxes, webPagesServed, xDiagnostics, type Diagnostics, type DiagnosticsRecord, type DiagnosticsSpan } from "../src/diagnostics.ts";
 import type { AccountHealth, Snapshot } from "../src/model.ts";
 
 const record: DiagnosticsRecord = {
@@ -86,6 +86,16 @@ test("Current capacity does not count duplicate names as independent X accounts 
   // Exhausted only because the journal is full: the line says why no slot is free.
   const full: Snapshot = {...s, observation: {...s.observation, in_flight: 0, journal_full: true, services: [{kind: "x_read", state: "exhausted", capacity: 1, in_flight: 0}]}};
   assert.match(localCapacity(full), /0 available X slots · 0 jobs in flight · Receipt journal full · waiting for receipts to clear/);
+});
+test("Network slots combine X and Reddit without confusing their health", () => {
+  const base: Snapshot = {runtime_available:true,accounts_available:true,helper_available:true,codex_login_available:false,paired:true,supervised:true,login_pending:false,accounts:[],observation:{state:"running",services:[{kind:"x_read",state:"ready",capacity:2,in_flight:1},{kind:"reddit_read",state:"ready",capacity:3,in_flight:1}]}};
+  assert.equal(availableNetworkSlots(base), 3);
+  const reddit: Snapshot = {...base, accounts:[{id:"r01",service:"reddit_read",concurrency:1}], observation:{state:"running",services:[{kind:"reddit_read",state:"ready",capacity:1,in_flight:0}],accounts:[{id:"r01",service:"reddit_read",state:"ready",username:"Annual-Monitor6423"}]}};
+  assert.match(localCapacity(reddit), /1 saved Reddit account · 1 verified Reddit account · 1 available Reddit slot/);
+  base.observation!.services![1].state = "auth_required";
+  assert.equal(availableNetworkSlots(base), 1);
+  base.observation!.services = [];
+  assert.equal(availableNetworkSlots(base), undefined);
 });
 test("Verified X account counts stay unknown when a countable account has no handle", async (t) => {
   const named: AccountHealth = {id: "named", service: "x_read", state: "ready", username: "same_user"};

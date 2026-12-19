@@ -20,6 +20,8 @@ import {
   accountTitle,
   drainingAccounts,
   needsXReimport,
+  needsRedditReconnect,
+  REDDIT_SESSION_EXPIRED,
   relayState,
   journalNote,
   JOURNAL_FULL,
@@ -260,6 +262,25 @@ test("X rows distinguish verified handles, unverified identity and duplicate quo
   assert.match(accountHealth(withX("duplicate_account"), xAccount), /shares quota/);
   assert.match(errorMessage("duplicate_account"), /already connected under another local name/);
 });
+test("Reddit rows show verified usernames and session health", () => {
+  const account = { id: "r01", service: "reddit_read" as const, concurrency: 1, username: "Annual-Monitor6423" };
+  assert.equal(accountTitle(base, account), "Reddit · @Annual-Monitor6423 · r01");
+  const snapshot: Snapshot = {
+    ...base,
+    accounts: [account],
+    observation: { state: "running", accounts: [{ id: account.id, service: "reddit_read", state: "auth_required" }] },
+  };
+  assert.equal(accountHealth(snapshot, account), REDDIT_SESSION_EXPIRED);
+  assert.equal(needsRedditReconnect(snapshot, account), true);
+  assert.equal(needsXReimport(snapshot, account), false);
+  for (const state of ["identity_unverified", "duplicate_account"]) {
+    snapshot.observation!.accounts![0].state = state;
+    assert.match(accountHealth(snapshot, account), /Reddit|Duplicate/);
+    assert.equal(needsRedditReconnect(snapshot, account), false);
+  }
+  assert.match(layout, /id="reddit-form"/);
+  assert.match(layout, /Reddit session JSON/);
+});
 test("A full receipt journal is explained while the node runs", () => {
   const running = { ...base, supervised: true, observation: { state: "running", journal_full: true } };
   assert.equal(journalNote(running), JOURNAL_FULL);
@@ -303,12 +324,11 @@ test("Serve web pages applies on the next start and says so while the node runs"
 });
 test("With web on, the no-account copy does not say an X account is needed to earn", () => {
   const web = { ...base, accounts: [], web_enabled: true };
-  assert.equal(accountsEmptyText(web), "Web pages need no account. Connect an X account to serve X jobs too");
-  assert.equal(servingNote(web), "Serve web pages, and X network jobs with the accounts connected to this device");
-  // Web off, or a node that has not said: the X-only wording is unchanged.
+  assert.equal(accountsEmptyText(web), "Web pages need no account. Connect an X or Reddit account to serve network jobs too");
+  assert.equal(servingNote(web), "Serve web pages, and X and Reddit jobs with the accounts connected to this device");
   for (const s of [{ ...base, accounts: [], web_enabled: false }, { ...base, accounts: [] }]) {
-    assert.equal(accountsEmptyText(s), "Connect an X account to start serving work");
-    assert.equal(servingNote(s), "Serve X network jobs with the accounts connected to this device");
+    assert.equal(accountsEmptyText(s), "Connect an X or Reddit account to start serving work");
+    assert.equal(servingNote(s), "Serve X and Reddit jobs with the accounts connected to this device");
   }
 });
 

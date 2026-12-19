@@ -362,6 +362,27 @@ func TestXProxySOCKS5AssignsStickyAccounts(t *testing.T) {
 	}
 }
 
+func TestRedditProxySOCKS5AssignsStickyAccounts(t *testing.T) {
+	proxy, err := parseRedditProxy("socks5://qvxmslta-us-994526:password@p.webshare.io:1080")
+	if err != nil || proxy.Scheme != "socks5" {
+		t.Fatal("SOCKS5 Reddit proxy rejected", err)
+	}
+	for account, want := range map[string]string{"r01": "qvxmslta-us-994526", "r02": "qvxmslta-us-994527", "r03": "qvxmslta-us-994528", "r10": "qvxmslta-us-994535", "r100": "qvxmslta-us-994625"} {
+		u, err := url.Parse(proxy.ForRedditAccount(account).URL())
+		if err != nil || u.Scheme != "socks5" || u.User.Username() != want {
+			t.Fatalf("%s received the wrong Reddit sticky endpoint: %v %v", account, u, err)
+		}
+	}
+	first := proxy.ForRedditAccount("research").URL()
+	if first != proxy.ForRedditAccount("research").URL() || first == proxy.ForRedditAccount("other").URL() {
+		t.Fatal("custom Reddit account endpoint assignment is not stable and distinct")
+	}
+	parsed, _ := url.Parse(proxy.ForAccount("r02").URL())
+	if parsed.User.Username() == "qvxmslta-us-994527" {
+		t.Fatal("X routing consumed Reddit's numbered lane")
+	}
+}
+
 func TestWebServiceConfiguration(t *testing.T) {
 	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
 	t.Setenv("SCARLETT_PROFILE", "synthetic")
@@ -375,7 +396,7 @@ func TestWebServiceConfiguration(t *testing.T) {
 	if err != nil || !c.Enabled("web") || c.Enabled("x_read") || c.WebConcurrency != 4 || c.WebEgressProxy != nil || c.WebEgress() != "direct" {
 		t.Fatal("web-only node", err, c.WebConcurrency)
 	}
-	for services, ok := range map[string]bool{"codex,x_read,web": true, "x_read,web": true, "web,web": false, "web,browser": false, "codex,x_read,web,web": false, "": false} {
+	for services, ok := range map[string]bool{"codex,x_read,web": true, "codex,x_read,reddit_read": true, "codex,x_read,reddit_read,web": true, "reddit_read": true, "x_read,web": true, "web,web": false, "web,browser": false, "codex,x_read,web,web": false, "": false} {
 		t.Setenv("SCARLETT_SERVICES", services)
 		if _, err := Load(); (err == nil) != ok {
 			t.Errorf("SCARLETT_SERVICES=%q: %v", services, err)

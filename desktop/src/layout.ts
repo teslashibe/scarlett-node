@@ -25,8 +25,8 @@ export const layout = `
   </section>
   <section id="relay-banner" class="relay-banner" aria-labelledby="relay-heading" hidden><div><h2 id="relay-heading">Keyed relay is paused on this node</h2><p id="relay-detail" tabindex="-1"></p><p id="relay-confirm-detail" hidden>Resume only after the operator confirms the verifier has been checked. The node keeps running, its current work continues, and relay resumes at the next status update.</p></div><div class="actions"><button id="relay-resume" type="button">Resume relay</button><button id="relay-cancel" type="button" class="secondary" aria-describedby="relay-confirm-detail" hidden>Keep paused</button><button id="relay-confirm" type="button" aria-describedby="relay-confirm-detail" hidden>Confirm resume</button></div></section>
   <div class="metrics" role="group" aria-label="Local node activity">
-    <div class="metric"><span class="metric-label">Saved X accounts</span><strong id="metric-accounts">—</strong><span class="metric-note">On this device</span></div>
-    <div class="metric"><span class="metric-label">Available X slots</span><strong id="metric-capacity">—</strong><span class="metric-note">Ready for new work</span></div>
+    <div class="metric"><span class="metric-label">Saved network accounts</span><strong id="metric-accounts">—</strong><span class="metric-note">X and Reddit on this device</span></div>
+    <div class="metric"><span class="metric-label">Available network slots</span><strong id="metric-capacity">—</strong><span class="metric-note">Ready for new work</span></div>
     <div class="metric"><span class="metric-label">Jobs in flight</span><strong id="metric-jobs">—</strong><span class="metric-note">Currently running</span></div>
     <div class="metric"><span class="metric-label">Awaiting reconciliation</span><strong id="metric-pending">—</strong><span class="metric-note">Pending confirmation</span></div>
   </div>
@@ -46,7 +46,7 @@ export const layout = `
     <form id="pair-form" class="inline-form"><label>Pairing code<input id="pair-code" type="password" autocomplete="off" spellcheck="false" maxlength="64" required></label><button type="submit">Pair node</button></form>
   </section>
   <section class="panel accounts-panel" aria-labelledby="accounts-heading">
-    <div class="section-head"><div><h2 id="accounts-heading" tabindex="-1">Connected X accounts</h2><p class="section-description">Credentials stay on this device</p></div><span id="account-note" class="muted"></span></div>
+    <div class="section-head"><div><h2 id="accounts-heading" tabindex="-1">Connected accounts</h2><p class="section-description">Credentials stay on this device</p></div><span id="account-note" class="muted"></span></div>
     <div id="accounts"></div>
     <p id="accounts-empty" class="empty-state" hidden>Connect an X account to start serving work</p>
     <details id="connect-accounts" class="connect-details">
@@ -83,8 +83,17 @@ export const layout = `
             <label>ct0<input id="x-ct0" type="password" autocomplete="off" spellcheck="false" maxlength="160" required></label><button type="submit">Connect X</button><p id="x-import-note" class="muted"></p>
           </form>
         </details>
+        <details id="reddit-panel" class="connection">
+          <summary aria-label="Connect a Reddit session"><span class="provider-mark" aria-hidden="true">R</span><span>Connect a Reddit session<span class="method-note">Use a saved token, cookies and sticky proxy</span></span></summary>
+          <form id="reddit-form" class="connection-body">
+            <div id="reddit-reconnect" class="reimport" hidden><strong id="reddit-reconnect-title"></strong><p>Paste a fresh session for this Reddit account. The account keeps its local ID and job limit.</p><button id="reddit-reconnect-cancel" type="button" class="quiet">Cancel reconnect</button></div>
+            <label>Local Reddit account ID<input id="reddit-id" autocomplete="off" pattern="[a-z0-9_-]{1,32}" maxlength="32" placeholder="r01" required></label><input id="reddit-capacity" type="hidden" value="1">
+            <label>Reddit session JSON<textarea id="reddit-session" rows="6" autocomplete="off" spellcheck="false" maxlength="65536" required></textarea></label>
+            <button type="submit">Connect Reddit</button><p class="muted">Paste the saved session object with token, cookies and proxy. Credentials stay on this device</p>
+          </form>
+        </details>
       </div>
-      <p class="muted setup-note">Each X account runs one job at a time. Set the total across accounts in Device settings</p>
+      <p class="muted setup-note">Each X or Reddit account runs one job at a time. Set the total across accounts in Device settings</p>
     </details>
   </section>
   <div class="settings-stack">

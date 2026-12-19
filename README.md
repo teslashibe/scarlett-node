@@ -94,7 +94,7 @@ For X there are two ways to run step 2. **MPC-TLS** is the standard TLSNotary mo
     </td>
     <td width="33%" valign="top">
       <b>Multiple accounts</b><br>
-      Up to 16 Codex and 16 X accounts per node, fair rotation, and per-account cooldowns that survive restart.
+      Up to 16 Codex, 16 X and 16 Reddit accounts per node, fair rotation, and per-account cooldowns that survive restart.
     </td>
     <td width="33%" valign="top">
       <b>Desktop or headless</b><br>
@@ -189,7 +189,7 @@ cargo build --release --manifest-path prover/Cargo.toml
 
 ## Services
 
-Set `SCARLETT_EXECUTOR=services` and choose one or more of `codex`, `x_read` and `web` in `SCARLETT_SERVICES` (for example `codex,x_read,web`). This is the only mode that uses proven execution for every service.
+Set `SCARLETT_EXECUTOR=services` and choose one or more of `codex`, `x_read`, `reddit_read` and `web` in `SCARLETT_SERVICES` (for example `codex,x_read,web`). This is the only mode that uses proven execution for every service.
 
 ### Codex
 
@@ -211,6 +211,8 @@ The coordinator constructs the request; buyers cannot supply URLs, query IDs, fe
 Set `SCARLETT_X_EGRESS_PROXY=(http|socks5)://[user:pass@]host:port` to route X browser logins, session validation, bootstrap requests and both proof modes through a non-intercepting proxy. Use a residential endpoint when X should not see this machine's address. X and web proxies are independent, so each service can use a different provider, endpoint, region or rotation behavior. For a desktop-launched node, save the X URL alone in the private 0600 file `x-egress-proxy` inside the node state directory. The proxy sees only the tunnel to `x.com:443`; its address and credentials never enter jobs, proofs, logs or heartbeats.
 
 For Webshare sticky sessions, set the first SOCKS5 endpoint from the generated block of 100. The node assigns `x01` through `x100` to consecutive endpoints and other local IDs by a stable hash, so each X account keeps one residential IP across login, validation and proofs. For example, `socks5://user-us-994516:password@p.webshare.io:1080` assigns `x01` to session 994516, `x02` to 994517 and so on.
+
+Reddit account sessions use the same sticky routing through `SCARLETT_REDDIT_EGRESS_PROXY` or the private state file `reddit-egress-proxy`. The Reddit Webshare block starts at 994526, immediately after the first ten X endpoints: `r01` selects 994526, `r02` selects 994527 and `r100` selects 994625; other local IDs use a stable hash. A saved Reddit session's own `proxy` takes precedence and is preserved across verification and reconnect.
 
 ### X proof modes
 
@@ -283,17 +285,20 @@ Settings come from the environment, typically via `~/.config/scarlett-node/node.
 | `SCARLETT_COORDINATOR` | HTTPS origin of the coordinator the node polls |
 | `SCARLETT_PROFILE` | Profile name sent when pairing and heartbeating |
 | `SCARLETT_EXECUTOR` | Execution mode; `services` for proven community work |
-| `SCARLETT_SERVICES` | Which services to serve: one or more of `codex`, `x_read` and `web` |
+| `SCARLETT_SERVICES` | Which services to serve: one or more of `codex`, `x_read`, `reddit_read` and `web` |
 | `SCARLETT_VERIFIER` | `host:port` of the operator-run TLSNotary verifier |
 | `SCARLETT_VERIFIER_CA_FILE` | Absolute PEM path for a private verifier CA; control connection only |
 | `SCARLETT_COORDINATOR_CA_FILE` | Absolute PEM path adding roots for the coordinator transport only |
 | `SCARLETT_PROVER` | Path to the `scarlett-prover` helper when it is not beside the node |
 | `SCARLETT_CODEX_HOME` | Absolute Codex home holding a writable `auth.json` (single-account mode) |
 | `SCARLETT_X_SESSION` | Absolute path to a private x-go session JSON file (single-account mode) |
+| `SCARLETT_REDDIT_SESSION` | Absolute path to a private Reddit session JSON file (single-account mode) |
 | `SCARLETT_ACCOUNTS_FILE` | Absolute path of the multi-account registry, if not in the state directory |
 | `SCARLETT_X_RELAY` | Serve X jobs proven by keyed relay; `0` serves MPC-TLS only |
 | `SCARLETT_CODEX_CONCURRENCY` | Total simultaneous Codex jobs across accounts |
 | `SCARLETT_X_CONCURRENCY` | Total simultaneous X jobs across accounts, 1–32 headless or 1–8 in desktop Device settings |
+| `SCARLETT_REDDIT_CONCURRENCY` | Total simultaneous Reddit jobs across accounts, 1–32 |
+| `SCARLETT_REDDIT_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 proxy for Reddit session validation; desktop uses private state file `reddit-egress-proxy`; Webshare sticky endpoints are assigned per account |
 | `SCARLETT_X_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 proxy for every X login, API request and proof connection; desktop uses private state file `x-egress-proxy`; Webshare sticky endpoints are assigned per account |
 | `SCARLETT_X_ACCOUNT_CONCURRENCY` | Optional ceiling per authenticated X account, 1–32; CLI default 32 retains the registry limit, desktop sets 1 |
 | `SCARLETT_WEB_CONCURRENCY` | Simultaneous web pages, 1–32, or `auto` to adapt between 2 and 16 from 4 (default 4) |
@@ -331,11 +336,15 @@ scarlett-node relay-resume                 # clear a keyed-relay halt after chec
 scarlett-node web-runtime check            # verify the bundled web runtime; --with-browser also fetches and probes the browser
 scarlett-node accounts add codex work /absolute/private/codex-home 1
 scarlett-node accounts add x_read research /absolute/private/x-session.json 1
+scarlett-node accounts add reddit_read r01 /absolute/private/reddit-session.json 1
 scarlett-node accounts list
 scarlett-node accounts reconnect x_read research   # replace an expired X session; cookie JSON on stdin
+scarlett-node accounts reconnect reddit_read r01  # replace a Reddit session; session JSON on stdin
 scarlett-node accounts login-x research 1        # browser login with hidden prompts and verification code
 scarlett-node accounts login-x research 1 reconnect # verify saved session first, then recover if expired
 ```
+
+Reddit account registration accepts the saved `{username,token,cookies,proxy}` session schema. The node verifies each identity with Reddit's `MeContext` through its sticky proxy, rejects duplicate identities, and binds the verified identity to the exact credential bytes. Reconnect requires the same Reddit identity. The desktop Connect a Reddit session form uses the same verified flow. Coordinator pricing, Reddit proof execution and public-read dispatch are separate from this account infrastructure.
 
 ## Development
 

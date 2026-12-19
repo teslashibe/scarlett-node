@@ -356,7 +356,7 @@ func newOwnedXSessionPath(dir, id string) (string, error) {
 }
 
 func newOwnedAccountDirectory(dir, service, id string) (string, error) {
-	if !validAccountID(id) || service != "x_read" && service != "codex" {
+	if !validAccountID(id) || service != "x_read" && service != "reddit_read" && service != "codex" {
 		return "", errors.New("invalid account ID")
 	}
 	accounts := filepath.Join(dir, "accounts")

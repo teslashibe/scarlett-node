@@ -27,6 +27,21 @@ func validStatusUsername(name string) bool {
 	return true
 }
 
+func validAccountStatusUsername(service, name string) bool {
+	if service != "reddit_read" {
+		return validStatusUsername(name)
+	}
+	if len(name) > 32 {
+		return false
+	}
+	for _, c := range name {
+		if c != '_' && c != '-' && !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
 // Identity cooldowns outlive a local nickname or session. They contain no
 // credentials and are independent of account-health's credential-local errors.
 func (p *servicePool) loadXCooldowns(now time.Time) {

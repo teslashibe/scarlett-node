@@ -431,6 +431,27 @@ async fn connect_x(
     node.connect_x(id, concurrency, auth_token, ct0).await
 }
 #[tauri::command]
+async fn connect_reddit(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+    id: String,
+    concurrency: u8,
+    session: String,
+) -> node::Result<()> {
+    local_window(&window)?;
+    node.connect_reddit(id, concurrency, session).await
+}
+#[tauri::command]
+async fn reconnect_reddit(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+    id: String,
+    session: String,
+) -> node::Result<()> {
+    local_window(&window)?;
+    node.reconnect_reddit(id, session).await
+}
+#[tauri::command]
 async fn start_x_login(
     window: WebviewWindow,
     node: State<'_, Arc<Node>>,
@@ -655,6 +676,8 @@ fn main() {
             control_node,
             open_network,
             connect_x,
+            connect_reddit,
+            reconnect_reddit,
             start_x_login,
             continue_x_login,
             cancel_x_login,

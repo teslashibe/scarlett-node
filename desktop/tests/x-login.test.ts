@@ -8,7 +8,7 @@ test("X challenge copy asks for a code without exposing protocol method names", 
 });
 test("A reconnect identity mismatch gives the operator a bounded next step", () => {
  const expected = "This login belongs to a different X account. Add it as a new account";
- assert.equal(errorMessage("identity_mismatch"), expected);
+ assert.equal(errorMessage("identity_mismatch"), "This login belongs to a different account. Add it as a new account");
  assert.equal(xLoginMessage({status:"error",code:"identity_mismatch"}), expected);
 });
 test("X cooldown and recovery failures preserve the operator's saved session", () => {
