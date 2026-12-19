@@ -33,8 +33,8 @@ type XTransport struct {
 	Relay            bool
 	Base             http.RoundTripper
 	// Proxy, when set, makes the prover dial x.com:443 through the operator's
-	// HTTP CONNECT proxy, so X sees the proxy's address rather than this
-	// machine's. It carries credentials and is sent on stdin only.
+	// HTTP CONNECT or SOCKS5 proxy, so X sees the proxy's address rather than
+	// this machine's. It carries credentials and is sent on stdin only.
 	Proxy *xProxyInput
 }
 

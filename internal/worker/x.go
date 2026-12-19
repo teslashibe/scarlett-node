@@ -57,7 +57,7 @@ const xRelayPolicy = "x-relay-v1"
 // xTransport is the proving transport a validated plan asks for.
 func xTransport(c config.Config, plan xPlan, token string) XTransport {
 	relay, ok := plan.relay(c)
-	return XTransport{Prover: c.Prover, Verifier: c.Verifier, VerifierCA: c.VerifierCA, PlaintextFixture: c.VerifierPlaintextFixture, Token: token, Relay: relay && ok, Proxy: xProxyFor(c.XEgressProxy)}
+	return XTransport{Prover: c.Prover, Verifier: c.Verifier, VerifierCA: c.VerifierCA, PlaintextFixture: c.VerifierPlaintextFixture, Token: token, Relay: relay && ok, Proxy: xProxyFor(c.XEgressProxy, c.LocalAccountID)}
 }
 
 // XOfferServable reports whether this node could serve an x_read offer's

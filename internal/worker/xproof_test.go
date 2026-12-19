@@ -32,7 +32,7 @@ func fakeXProver(mode string) {
 		command = "relay-x"
 	}
 	if mode == "xfail" || err != nil || len(os.Args) != 2 || os.Args[1] != command || in.Verifier != "verifier:7047" || len(in.Token) != 64 ||
-		mode == "xproxy" && (in.Proxy == nil || in.Proxy.Host != "proxy.example" || in.Proxy.Port != 8080 || in.Proxy.Authorization != "Basic secret") ||
+		mode == "xproxy" && (in.Proxy == nil || in.Proxy.Scheme != "socks5" || in.Proxy.Host != "proxy.example" || in.Proxy.Port != 8080 || in.Proxy.Authorization != "Basic secret") ||
 		!strings.HasPrefix(req, "GET /i/api/graphql/") || !strings.Contains(req, "\r\nConnection: close\r\n") ||
 		!strings.Contains(req, "\r\nAccept-Encoding: gzip\r\n") || !strings.HasSuffix(req, "\r\n\r\n") {
 		fmt.Fprintln(os.Stderr, "bad prove-x input")
@@ -125,7 +125,7 @@ func TestXTransport(t *testing.T) {
 	}
 
 	t.Setenv("SCARLETT_FAKE_PROVER", "xproxy")
-	proxied := &http.Client{Transport: XTransport{Prover: os.Args[0], Verifier: "verifier:7047", Token: strings.Repeat("ab", 32), Proxy: &xProxyInput{Host: "proxy.example", Port: 8080, Authorization: "Basic secret"}}}
+	proxied := &http.Client{Transport: XTransport{Prover: os.Args[0], Verifier: "verifier:7047", Token: strings.Repeat("ab", 32), Proxy: &xProxyInput{Scheme: "socks5", Host: "proxy.example", Port: 8080, Authorization: "Basic secret"}}}
 	if resp, err := proxied.Get(read); err != nil {
 		t.Fatalf("proxy input was not sent to the prover: %v", err)
 	} else {

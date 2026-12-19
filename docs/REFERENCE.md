@@ -461,14 +461,20 @@ The browser tier's filtering proxy chains through the same proxy, sending
 `CONNECT <checked-ip>:<port>` for both its forms. The browser download itself
 uses ordinary system networking, never the egress proxy.
 
-`SCARLETT_X_EGRESS_PROXY=http://[user:pass@]host:port` applies the same local
-CONNECT requirement to X. Browser login, session validation and transaction
-bootstrap use it, and `prove-x` or `relay-x` sends `CONNECT x.com:443` through
-it before starting TLS. MPC-TLS and relay therefore keep their existing proof
-and trust properties while X sees the proxy exit instead of the machine's own
-address. Each proven read opens a new tunnel, allowing a rotating residential
-endpoint to rotate exits. Proxy credentials travel only to the local helper on
-stdin and are never revealed to the verifier or coordinator.
+`SCARLETT_X_EGRESS_PROXY=(http|socks5)://[user:pass@]host:port` applies the same
+non-intercepting tunnel requirement to X. Browser login, session validation and
+transaction bootstrap use it, and `prove-x` or `relay-x` tunnels `x.com:443`
+through it before starting TLS. MPC-TLS and relay therefore keep their existing
+proof and trust properties while X sees the proxy exit instead of the machine's
+own address. Proxy credentials travel only to the local helper on stdin and are
+never revealed to the verifier or coordinator.
+
+A Webshare SOCKS5 URL names the first endpoint in a generated block of 100. The
+node replaces its numeric session ID per account: `x01` through `x100` select
+consecutive IDs and other local names use a stable hash. Login, warm-up and
+proofs for one account therefore share a sticky residential exit, while separate
+accounts use separate exits. HTTP proxies and other SOCKS5 endpoints pass through
+unchanged.
 
 For desktop launches, where the app supplies no proxy environment, save each
 URL as one line in `web-egress-proxy` or `x-egress-proxy` in the node state

@@ -233,7 +233,7 @@ func (c *XClients) account(cfg config.Config, id, path string, base http.RoundTr
 		base = c.Base
 	}
 	if base == nil {
-		if t := xEgressTransport(cfg.XEgressProxy); t != nil {
+		if t := xEgressTransport(cfg.XEgressProxy, id); t != nil {
 			base = t
 		}
 	}

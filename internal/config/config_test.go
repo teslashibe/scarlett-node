@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -337,6 +338,27 @@ func TestXAndWebProxyStateFiles(t *testing.T) {
 	t.Setenv("SCARLETT_X_EGRESS_PROXY", "http://user:secret@proxy.example:8080/path")
 	if _, err := Load(); err == nil || strings.Contains(err.Error(), "secret") {
 		t.Fatal("invalid X proxy was accepted or leaked", err)
+	}
+}
+
+func TestXProxySOCKS5AssignsStickyAccounts(t *testing.T) {
+	proxy, err := parseXProxy("socks5://qvxmslta-us-994516:password@p.webshare.io:1080")
+	if err != nil || proxy.Scheme != "socks5" {
+		t.Fatal("SOCKS5 proxy rejected", err)
+	}
+	for account, want := range map[string]string{"x01": "qvxmslta-us-994516", "x02": "qvxmslta-us-994517", "x03": "qvxmslta-us-994518", "x100": "qvxmslta-us-994615"} {
+		u, err := url.Parse(proxy.ForAccount(account).URL())
+		if err != nil || u.Scheme != "socks5" || u.User.Username() != want {
+			t.Fatalf("%s received the wrong sticky endpoint: %v %v", account, u, err)
+		}
+	}
+	first := proxy.ForAccount("research").URL()
+	if first != proxy.ForAccount("research").URL() || first == proxy.ForAccount("other").URL() {
+		t.Fatal("custom account endpoint assignment is not stable and distinct")
+	}
+	httpProxy, _ := ParseWebProxy("http://proxy.example:8080")
+	if httpProxy.ForAccount("x02") != httpProxy {
+		t.Fatal("HTTP proxy changed by account")
 	}
 }
 

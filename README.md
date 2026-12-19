@@ -208,7 +208,9 @@ The node serves four public reads, the ones published in [`api/x-request-catalog
 
 The coordinator constructs the request; buyers cannot supply URLs, query IDs, feature flags, extra variables or an initial cursor. Only the values of the `auth_token`, `ct0` and `kdt` cookies and of `X-Csrf-Token` are hidden. Writes, other `x.com/i/api/` requests, other hosts and hidden response bytes are refused. Results are what X showed the node's account at that moment; the proof does not show that X returned everything that exists.
 
-Set `SCARLETT_X_EGRESS_PROXY=http://[user:pass@]host:port` to route X browser logins, session validation, bootstrap requests and both proof modes through a non-intercepting HTTP `CONNECT` proxy. Use a rotating residential endpoint when X should not see this machine's address. X and web proxies are independent, so each service can use a different provider, endpoint, region or rotation behavior. For a desktop-launched node, save the X URL alone in the private 0600 file `x-egress-proxy` inside the node state directory. The proxy sees only the tunnel to `x.com:443`; its address and credentials never enter jobs, proofs, logs or heartbeats.
+Set `SCARLETT_X_EGRESS_PROXY=(http|socks5)://[user:pass@]host:port` to route X browser logins, session validation, bootstrap requests and both proof modes through a non-intercepting proxy. Use a residential endpoint when X should not see this machine's address. X and web proxies are independent, so each service can use a different provider, endpoint, region or rotation behavior. For a desktop-launched node, save the X URL alone in the private 0600 file `x-egress-proxy` inside the node state directory. The proxy sees only the tunnel to `x.com:443`; its address and credentials never enter jobs, proofs, logs or heartbeats.
+
+For Webshare sticky sessions, set the first SOCKS5 endpoint from the generated block of 100. The node assigns `x01` through `x100` to consecutive endpoints and other local IDs by a stable hash, so each X account keeps one residential IP across login, validation and proofs. For example, `socks5://user-us-994516:password@p.webshare.io:1080` assigns `x01` to session 994516, `x02` to 994517 and so on.
 
 ### X proof modes
 
@@ -292,7 +294,7 @@ Settings come from the environment, typically via `~/.config/scarlett-node/node.
 | `SCARLETT_X_RELAY` | Serve X jobs proven by keyed relay; `0` serves MPC-TLS only |
 | `SCARLETT_CODEX_CONCURRENCY` | Total simultaneous Codex jobs across accounts |
 | `SCARLETT_X_CONCURRENCY` | Total simultaneous X jobs across accounts, 1–32 headless or 1–8 in desktop Device settings |
-| `SCARLETT_X_EGRESS_PROXY` | Optional HTTP `CONNECT` proxy for every X login, API request and proof connection; desktop uses private state file `x-egress-proxy` |
+| `SCARLETT_X_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 proxy for every X login, API request and proof connection; desktop uses private state file `x-egress-proxy`; Webshare sticky endpoints are assigned per account |
 | `SCARLETT_X_ACCOUNT_CONCURRENCY` | Optional ceiling per authenticated X account, 1–32; CLI default 32 retains the registry limit, desktop sets 1 |
 | `SCARLETT_WEB_CONCURRENCY` | Simultaneous web pages, 1–32, or `auto` to adapt between 2 and 16 from 4 (default 4) |
 | `SCARLETT_WEB_EGRESS_PROXY` | Optional HTTP `CONNECT` proxy for web targets, such as a US-region residential proxy; desktop uses private state file `web-egress-proxy`; never logged or reported |

@@ -117,7 +117,6 @@ func (b *lazyXLoginBackend) Cancel(ctx context.Context, o x.BrowserLoginOperatio
 
 type xLoginOperation struct {
 	dir            string
-	proxyURL       string
 	backend        xLoginBackend
 	verify         func(context.Context, x.Session, string, string) (string, error)
 	verifyImported xSessionVerifier
@@ -138,7 +137,7 @@ func opaqueLoginID() string {
 	return hex.EncodeToString(b[:])
 }
 func newXLoginOperation(dir string, backend xLoginBackend) *xLoginOperation {
-	return &xLoginOperation{dir: dir, proxyURL: config.XEgressProxyURL(dir), backend: backend, verify: verifyXLoginSession, verifyImported: func(ctx context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
+	return &xLoginOperation{dir: dir, backend: backend, verify: verifyXLoginSession, verifyImported: func(ctx context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
 		return worker.VerifyXSession(ctx, session)
 	}, now: time.Now}
 }
@@ -333,8 +332,8 @@ func (o *xLoginOperation) handle(ctx context.Context, m xLoginMessage) xLoginSta
 	// Fresh browser logins use the same X egress proxy as later reads. The
 	// verified session keeps this URL as affinity metadata; the warm client
 	// replaces it with the node's proof-aware proxy transport.
-	if o.proxyURL != "" {
-		o.operation.ProxyURL = o.proxyURL
+	if proxyURL := config.XEgressProxyURL(o.dir, m.ID); proxyURL != "" {
+		o.operation.ProxyURL = proxyURL
 		o.operation.ProxyLease = owner
 	}
 	if m.Reconnect {
