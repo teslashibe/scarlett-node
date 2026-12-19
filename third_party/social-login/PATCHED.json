@@ -19,7 +19,7 @@
     "src/runtime/browser-holds.js": "468de895e144455a6d4e5706922aeeb1c7f1f948da9c72e849943d3a268944f9",
     "src/runtime/challenges.js": "1d0fb92d84a154b8bb1aaae58370f493506f743be7a0866e305f5ef137999e27",
     "src/runtime/clock.js": "966010fda23ebda0bcbeaa7d5bbd5f89b9eb8ee662309f7fd1745f5ef704f101",
-    "src/runtime/legacy.js": "2b207ea1ab4f3cdbd6376bd7aeb7cf775a8b9be85ce60e210cd547fb167e7d98",
+    "src/runtime/legacy.js": "fcd4f963641aead30bc956fb2773a3457d0fe3b747639ac090d073256b8855c6",
     "src/runtime/login-budget.js": "665cbd1e0e78c7111c84eacf9ff9f1b3785e873d3e6770ef0bd9b9dc90c5e218",
     "src/runtime/profiles.js": "2c810ff9ee0647090b0734398d00d6468261273e20415c725229048ba1948a37",
     "src/server.js": "78684177123964e61e3443dbc33e010abb774a0d8cf2b19fb1fa78ee0012280a",
@@ -31,6 +31,6 @@
     "test/interactive-x.test.js": "1470f3a426680f495d916c99849fd1d5f4e925e45511886b1259c932e45c33a0",
     "test/prewarm.test.js": "8366a67e135d57ef7dcbbc7dcaf0e8ba379c659c8f7ed5992a0063fdaea136bc",
     "test/profile-delete.test.js": "7aa2ca2b41aa177c86746f93cf75d828818e723ce1b870ca483e362085d4454f",
-    "test/recovery-contract.test.js": "f8de825611c487d431f5b8a1d907df65f621b6b9ba02fc5ad1a68dcd3419b747"
+    "test/recovery-contract.test.js": "b1f22b96e534c82439a35aa17f59af21c036d8ea5901d2748e4caaf7005f89f9"
   }
 }

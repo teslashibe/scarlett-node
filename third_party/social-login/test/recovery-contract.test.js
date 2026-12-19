@@ -17,6 +17,11 @@ const { ChallengeStore } = await import("../src/runtime/challenges.js");
 const { FakeClock } = await import("./fake-clock.js");
 const originalLaunch = chromium.launchPersistentContext.bind(chromium);
 
+test("Reddit usernames strip spreadsheet text markers", () => {
+ assert.equal(runtime.normalizeRedditUsername("'Annual-Monitor6423"), "Annual-Monitor6423");
+ assert.equal(runtime.normalizeRedditUsername("  ''Ok-Bar-9165  "), "Ok-Bar-9165");
+});
+
 const request = (platform, key, limits = {}) => ({
   platform, profile_key: key, username: "", password: "",
   operation_owner: "owner".repeat(10), connection_id: "connection", generation: "1", revision: "1", recovery_claim: "claim",

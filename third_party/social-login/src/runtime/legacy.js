@@ -2390,6 +2390,11 @@ const REDDIT_CAPSOLVER_ATTEMPTS = Math.min(
   Math.max(1, parseInt(process.env.REDDIT_CAPSOLVER_ATTEMPTS || "3", 10) || 3),
 );
 
+function normalizeRedditUsername(value) {
+  // Spreadsheet exports often prefix usernames with an Excel text marker.
+  return String(value || "").trim().replace(/^'+/, "");
+}
+
 function redditCookieMap(cookies) {
   const map = {};
   for (const c of cookies) {
@@ -2633,6 +2638,7 @@ async function loginRedditViaCapSolver(context, page, { username, password, otp 
 // CapSolver, fall back to the warmed-profile in-page click path.
 // Returns the reddit_session + token_v2 cookies the Go client reuses.
 async function loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
+  username = normalizeRedditUsername(username);
   const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey });
   try {
     const bodyText = () => page.locator("body").innerText().catch(() => "");
@@ -2946,6 +2952,7 @@ export const __test = {
   runProfileHarvest,
   openLoginSession,
   openPlaywrightLoginSession,
+  normalizeRedditUsername,
   setCDPSessionOpener(opener) {
     const previous = cdpSessionOpener;
     cdpSessionOpener = opener;
