@@ -57,6 +57,7 @@ type xLoginStatus struct {
 }
 type xLoginBackend interface {
 	Start(context.Context, x.BrowserLoginRequest) (*x.BrowserLoginResult, error)
+	Harvest(context.Context, x.BrowserLoginOperation) (*x.BrowserLoginResult, error)
 	Continue(context.Context, x.BrowserLoginOperation, string, string) (*x.BrowserLoginResult, error)
 	Cancel(context.Context, x.BrowserLoginOperation) error
 }
@@ -101,6 +102,13 @@ func (b *lazyXLoginBackend) Start(ctx context.Context, r x.BrowserLoginRequest) 
 	}
 	return client.Start(ctx, r)
 }
+func (b *lazyXLoginBackend) Harvest(ctx context.Context, o x.BrowserLoginOperation) (*x.BrowserLoginResult, error) {
+	client, err := b.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return client.Harvest(ctx, o)
+}
 func (b *lazyXLoginBackend) Continue(ctx context.Context, o x.BrowserLoginOperation, id, code string) (*x.BrowserLoginResult, error) {
 	client, err := b.get(ctx)
 	if err != nil {
@@ -124,6 +132,7 @@ type xLoginOperation struct {
 	request        xLoginMessage // Password/Code are never retained here.
 	operation      x.BrowserLoginOperation
 	pending        *x.BrowserLoginChallenge
+	proxyCloser    io.Closer
 	original       *providerAccount
 	prior          []byte
 	lock           *os.File
@@ -179,6 +188,10 @@ func (o *xLoginOperation) close() {
 	}
 	clear(o.prior)
 	o.prior = nil
+	if o.proxyCloser != nil {
+		_ = o.proxyCloser.Close()
+		o.proxyCloser = nil
+	}
 	o.original = nil
 	o.operation = x.BrowserLoginOperation{}
 	o.pending = nil
@@ -329,15 +342,39 @@ func (o *xLoginOperation) handle(ctx context.Context, m xLoginMessage) xLoginSta
 		return fail("login_failed")
 	}
 	o.operation = x.BrowserLoginOperation{ProfileKey: hex.EncodeToString(hash[:]), OperationOwner: owner, ConnectionID: owner, Generation: owner, Revision: owner, RecoveryClaim: owner, Budget: x.BrowserLoginBudget{DeadlineAt: o.now().Add(4 * time.Minute), MaxBrowserAttempts: 1, MaxCredentialAttempts: 1, MaxSolverAttempts: 0}}
+	// Fresh browser logins use the same X egress proxy as later reads. The
+	// verified session keeps this URL as affinity metadata; the warm client
+	// replaces it with the node's proof-aware proxy transport.
+	proxyURL, proxyCloser, err := startXLoginForwardProxy(config.XEgressProxyURL(o.dir, m.ID))
+	if err != nil {
+		o.close()
+		return fail("login_failed")
+	}
+	o.proxyCloser = proxyCloser
+	if proxyURL != "" {
+		o.operation.ProxyURL = proxyURL
+		o.operation.ProxyLease = owner
+	}
 	if m.Reconnect {
 		var prior x.Session
-		if json.Unmarshal(o.prior, &prior) == nil && prior.Proxy != "" {
-			o.operation.ProxyURL = prior.Proxy
+		if json.Unmarshal(o.prior, &prior) == nil && prior.Proxy != "" && o.operation.ProxyURL == "" {
+			proxyURL, proxyCloser, err := startXLoginForwardProxy(prior.Proxy)
+			if err != nil {
+				o.close()
+				return fail("login_failed")
+			}
+			o.proxyCloser = proxyCloser
+			o.operation.ProxyURL = proxyURL
 			o.operation.ProxyLease = owner
 		}
 	}
 	bounded, cancel := context.WithDeadline(ctx, o.deadline())
 	defer cancel()
+	// A previous browser login may already hold a valid session. Harvest it
+	// before spending another password attempt on X's anti-automation throttle.
+	if result, harvestErr := o.backend.Harvest(bounded, o.operation); harvestErr == nil && result != nil && result.Session != nil {
+		return o.finish(bounded, result, nil)
+	}
 	result, err := o.backend.Start(bounded, x.BrowserLoginRequest{Username: m.Username, Password: m.Password, Operation: o.operation})
 	return o.finish(bounded, result, err)
 }

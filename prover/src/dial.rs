@@ -1,8 +1,8 @@
 //! The supplier's TCP connection to a web target. The node resolves the
 //! name and checks the address before the prover runs, so the prover only
 //! ever dials that literal address: straight from this host, or through a
-//! local HTTP CONNECT proxy that tunnels it. TLS stays end to end between
-//! the verifier and the target, so only a non-intercepting tunnel works.
+//! local HTTP CONNECT or SOCKS5 proxy that tunnels it. TLS stays end to end
+//! between the verifier and the target, so only a non-intercepting tunnel works.
 //!
 //! Proxy settings are local configuration. Nothing here prints the proxy's
 //! address or credentials.
@@ -10,6 +10,7 @@
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -22,6 +23,9 @@ const MAX_REPLY: usize = 8 << 10;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proxy {
+    /// HTTP CONNECT by default; SOCKS5 for sticky X sessions.
+    #[serde(default)]
+    pub scheme: Option<String>,
     pub host: String,
     pub port: u16,
     /// The exact `Proxy-Authorization` value, when the proxy needs one.
@@ -36,9 +40,22 @@ pub enum Error {
     Proxy(anyhow::Error),
 }
 
+impl Error {
+    /// X connections have one fixed public target, so direct and proxy
+    /// failures share its established `x.com unreachable` context.
+    pub fn into_inner(self) -> anyhow::Error {
+        match self {
+            Self::Connect(error) | Self::Proxy(error) => error,
+        }
+    }
+}
+
 impl Proxy {
     fn validate(&self) -> Result<()> {
         let printable = |s: &str| s.bytes().all(|b| (0x21..=0x7e).contains(&b));
+        if self.scheme.as_deref().is_some_and(|scheme| scheme != "http" && scheme != "socks5") {
+            bail!("invalid egress proxy scheme");
+        }
         if self.host.is_empty() || self.host.len() > 253 || !printable(&self.host) || self.port == 0 {
             bail!("invalid egress proxy address");
         }
@@ -55,13 +72,90 @@ impl Proxy {
 pub async fn target(ip: IpAddr, port: u16, proxy: Option<&Proxy>) -> Result<TcpStream, Error> {
     let stream = match proxy {
         None => TcpStream::connect(SocketAddr::new(ip, port)).await.context("target unreachable").map_err(Error::Connect)?,
-        Some(proxy) => tunnel(proxy, SocketAddr::new(ip, port)).await.map_err(Error::Proxy)?,
+        Some(proxy) => tunnel(proxy, &SocketAddr::new(ip, port).to_string()).await.map_err(Error::Proxy)?,
     };
     stream.set_nodelay(true).map_err(|e| Error::Connect(e.into()))?;
     Ok(stream)
 }
 
-async fn tunnel(proxy: &Proxy, target: SocketAddr) -> Result<TcpStream> {
+/// Opens a TCP connection to a fixed DNS target such as x.com:443. Unlike web
+/// hops, X is not pre-resolved by the node: with a proxy, CONNECT carries the
+/// hostname and the residential exit resolves it.
+pub async fn hostname(host: &str, port: u16, proxy: Option<&Proxy>) -> Result<TcpStream, Error> {
+    if host.is_empty() || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
+        return Err(Error::Connect(anyhow::anyhow!("invalid target hostname")));
+    }
+    let stream = match proxy {
+        None => TcpStream::connect((host, port)).await.context("target unreachable").map_err(Error::Connect)?,
+        Some(proxy) if proxy.scheme.as_deref() == Some("socks5") => socks5_tunnel(proxy, host, port).await.map_err(Error::Proxy)?,
+        Some(proxy) => tunnel(proxy, &format!("{host}:{port}")).await.map_err(Error::Proxy)?,
+    };
+    stream.set_nodelay(true).map_err(|e| Error::Connect(e.into()))?;
+    Ok(stream)
+}
+
+async fn socks5_tunnel(proxy: &Proxy, host: &str, port: u16) -> Result<TcpStream> {
+    proxy.validate()?;
+    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await.context("egress proxy unreachable")?;
+    let (username, password) = match &proxy.authorization {
+        None => (None, None),
+        Some(value) => {
+            let decoded = STANDARD.decode(value.strip_prefix("Basic ").context("invalid SOCKS5 authorization")?).context("invalid SOCKS5 authorization")?;
+            let credentials = String::from_utf8(decoded).context("invalid SOCKS5 authorization")?;
+            let (username, password) = credentials.split_once(':').context("invalid SOCKS5 authorization")?;
+            if username.is_empty() || username.len() > 255 || password.len() > 255 {
+                bail!("invalid SOCKS5 authorization");
+            }
+            (Some(username.to_owned()), Some(password.to_owned()))
+        }
+    };
+    if username.is_some() {
+        stream.write_all(&[5, 2, 0, 2]).await.context("SOCKS5 greeting failed")?;
+    } else {
+        stream.write_all(&[5, 1, 0]).await.context("SOCKS5 greeting failed")?;
+    }
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await.context("SOCKS5 greeting reply failed")?;
+    if method[0] != 5 || method[1] == 0xff || username.is_some() != (method[1] == 2) {
+        bail!("SOCKS5 proxy refused authentication");
+    }
+    if let (Some(username), Some(password)) = (username, password) {
+        let mut auth = vec![1, username.len() as u8];
+        auth.extend_from_slice(username.as_bytes());
+        auth.push(password.len() as u8);
+        auth.extend_from_slice(password.as_bytes());
+        stream.write_all(&auth).await.context("SOCKS5 authentication failed")?;
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await.context("SOCKS5 authentication reply failed")?;
+        if reply != [1, 0] {
+            bail!("SOCKS5 proxy rejected credentials");
+        }
+    }
+    let mut connect = vec![5, 1, 0, 3, host.len() as u8];
+    connect.extend_from_slice(host.as_bytes());
+    connect.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&connect).await.context("SOCKS5 CONNECT failed")?;
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await.context("SOCKS5 CONNECT reply failed")?;
+    if head[0] != 5 || head[1] != 0 || head[3] != 1 && head[3] != 3 && head[3] != 4 {
+        bail!("SOCKS5 proxy refused the tunnel");
+    }
+    let remaining = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await.context("SOCKS5 reply failed")?;
+            len[0] as usize
+        }
+        _ => unreachable!(),
+    };
+    let mut suffix = vec![0u8; remaining + 2];
+    stream.read_exact(&mut suffix).await.context("SOCKS5 reply failed")?;
+    Ok(stream)
+}
+
+async fn tunnel(proxy: &Proxy, target: &str) -> Result<TcpStream> {
     proxy.validate()?;
     let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await.context("egress proxy unreachable")?;
     // SocketAddr brackets an IPv6 address, as the authority form requires.
@@ -135,7 +229,7 @@ mod tests {
                 }
             }
         });
-        (Proxy { host: "127.0.0.1".into(), port, authorization: Some(SECRET.into()) }, seen)
+        (Proxy { scheme: None, host: "127.0.0.1".into(), port, authorization: Some(SECRET.into()) }, seen)
     }
 
     fn message(error: Error) -> (bool, String) {
@@ -161,6 +255,73 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), b"CONNECT [2606:2800:220:1::1]:443 HTTP/1.1\r\nHost: [2606:2800:220:1::1]:443\r\n\r\n");
     }
 
+    async fn socks5_proxy() -> (Proxy, Arc<Mutex<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 4];
+            tcp.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 2, 0, 2]);
+            tcp.write_all(&[5, 2]).await.unwrap();
+            let mut auth = vec![0u8; 2];
+            tcp.read_exact(&mut auth[..2]).await.unwrap();
+            let ulen = auth[1] as usize;
+            auth.extend_from_slice(&vec![0u8; ulen]);
+            tcp.read_exact(&mut auth[2..]).await.unwrap();
+            let mut plen = [0u8; 1];
+            tcp.read_exact(&mut plen).await.unwrap();
+            let mut password = vec![0u8; plen[0] as usize];
+            tcp.read_exact(&mut password).await.unwrap();
+            auth.push(plen[0]);
+            auth.extend_from_slice(&password);
+            *log.lock().unwrap() = auth;
+            tcp.write_all(&[1, 0]).await.unwrap();
+            let mut head = [0u8; 5];
+            tcp.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..4], &[5, 1, 0, 3]);
+            let mut target = vec![0u8; head[4] as usize + 2];
+            tcp.read_exact(&mut target).await.unwrap();
+            log.lock().unwrap().extend_from_slice(&target);
+            tcp.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).await.unwrap();
+            let mut buf = [0u8; 64];
+            while let Ok(n @ 1..) = tcp.read(&mut buf).await {
+                if tcp.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (Proxy { scheme: Some("socks5".into()), host: "127.0.0.1".into(), port, authorization: Some(SECRET.into()) }, seen)
+    }
+
+    #[tokio::test]
+    async fn a_socks5_tunnel_authenticates_and_carries_the_x_hostname() {
+        let (config, seen) = socks5_proxy().await;
+        let mut stream = hostname("x.com", 443, Some(&config)).await.ok().unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        let seen = seen.lock().unwrap();
+        assert!(seen.windows(9).any(|w| w == b"synthetic"));
+        assert!(seen.windows(12).any(|w| w == b"proxy-secret"));
+        assert!(seen.windows(5).any(|w| w == b"x.com"));
+    }
+
+    #[tokio::test]
+    async fn a_proxy_tunnel_carries_an_x_hostname_without_resolving_it_locally() {
+        let (config, seen) = proxy(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+        let mut stream = hostname("x.com", 443, Some(&config)).await.ok().unwrap();
+        assert_eq!(*seen.lock().unwrap(), format!("CONNECT x.com:443 HTTP/1.1\r\nHost: x.com:443\r\nProxy-Authorization: {SECRET}\r\n\r\n").into_bytes());
+        stream.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        assert!(hostname("bad host", 443, None).await.is_err());
+    }
+
     #[tokio::test]
     async fn refusals_extra_bytes_and_bad_replies_are_proxy_failures_without_credentials() {
         for reply in [
@@ -182,11 +343,11 @@ mod tests {
             let (mut tcp, _) = listener.accept().await.unwrap();
             let _ = tcp.write_all(&vec![b'a'; 3 * MAX_REPLY]).await;
         });
-        let config = Proxy { host: "127.0.0.1".into(), port, authorization: None };
+        let config = Proxy { scheme: None, host: "127.0.0.1".into(), port, authorization: None };
         assert!(matches!(target("93.184.215.14".parse().unwrap(), 443, Some(&config)).await, Err(Error::Proxy(_))));
         // Invalid local settings fail before any connection.
         for (host, auth) in [("", None), ("bad host", None), ("127.0.0.1", Some("a\r\nX-Injected: 1"))] {
-            let config = Proxy { host: host.into(), port: 1, authorization: auth.map(Into::into) };
+            let config = Proxy { scheme: None, host: host.into(), port: 1, authorization: auth.map(Into::into) };
             let (is_proxy, text) = message(target("93.184.215.14".parse().unwrap(), 443, Some(&config)).await.err().unwrap());
             assert!(is_proxy && !text.contains("Injected"), "{text}");
         }
@@ -195,7 +356,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_proxy_or_target_is_classified() {
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
-        let config = Proxy { host: "127.0.0.1".into(), port: closed, authorization: None };
+        let config = Proxy { scheme: None, host: "127.0.0.1".into(), port: closed, authorization: None };
         assert!(matches!(target("93.184.215.14".parse().unwrap(), 443, Some(&config)).await, Err(Error::Proxy(_))));
         assert!(matches!(target("127.0.0.1".parse().unwrap(), closed, None).await, Err(Error::Connect(_))));
         let open = TcpListener::bind("127.0.0.1:0").await.unwrap();

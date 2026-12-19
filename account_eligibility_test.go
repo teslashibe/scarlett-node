@@ -502,3 +502,65 @@ func TestAccountEligibilityDeadlinePostsAvailabilityBeforePeriodicTick(t *testin
 		t.Fatalf("eligible operation wake granted generic readiness or missed search supply: %+v", after)
 	}
 }
+
+func TestLegacySearchRestKeepsThreadCapacity(t *testing.T) {
+	p := poolFixture(t, "x_read")
+	healthKind(t, p, "x_read")
+	p.accounts["x_read:legacy"].identity.ID = "123"
+	until := time.Now().Add(time.Hour)
+	p.xEligibility = func(id, operation string, now time.Time) time.Time {
+		if operation == "search" {
+			return until
+		}
+		return now
+	}
+	h := healthKind(t, p, "x_read")
+	if _, ok := p.acquireAccount("x_read", "search"); ok {
+		t.Fatal("accepted resting search")
+	}
+	s := eligibilityOperation(t, h, "search")
+	if s.RunnableCapacity != 0 || s.NextReadyAt == nil || !s.NextReadyAt.Equal(until) || eligibilityOperation(t, h, "thread").RunnableCapacity != 1 {
+		t.Fatalf("wrong availability %+v", h)
+	}
+	l, ok := p.acquireAccount("x_read", "thread")
+	if !ok {
+		t.Fatal("blocked eligible thread")
+	}
+	if eligibilityOperation(t, healthKind(t, p, "x_read"), "thread").RunnableCapacity != 0 {
+		t.Fatal("offered occupied slot")
+	}
+	p.finishAccount(l, "")
+	until = time.Now().Add(-time.Minute)
+	if eligibilityOperation(t, healthKind(t, p, "x_read"), "search").RunnableCapacity != 1 {
+		t.Fatal("did not recover")
+	}
+}
+
+func TestXStatusReflectsTemporaryReadAvailability(t *testing.T) {
+	p := xLeasePool(t, true)
+	until := time.Now().Add(6 * time.Hour)
+	all := true
+	p.xEligibility = func(id, op string, now time.Time) time.Time {
+		if all || op == "search" {
+			return until
+		}
+		return now
+	}
+	status := p.accountStatus()
+	if len(status) != 1 || status[0].State != "exhausted" || status[0].Capacity != 0 || !status[0].RestUntil.Equal(until) || !validAccountStatuses(status) {
+		t.Fatalf("all reads unavailable: %+v", status)
+	}
+	all = false
+	if s := p.accountStatus()[0]; s.State == "exhausted" || s.Capacity == 0 || !s.RestUntil.IsZero() {
+		t.Fatalf("search pause hid eligible reads: %+v", s)
+	}
+	if _, ok := p.acquireAccount("x_read", "search"); ok {
+		t.Fatal("status inspection cleared search rest")
+	}
+	until = time.Now().Add(-time.Second)
+	lease, ok := p.acquireAccount("x_read", "search")
+	if !ok {
+		t.Fatal("expired pause prevented search")
+	}
+	p.finishAccount(lease, "")
+}

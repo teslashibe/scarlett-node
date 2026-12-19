@@ -57,7 +57,7 @@ const xRelayPolicy = "x-relay-v1"
 // xTransport is the proving transport a validated plan asks for.
 func xTransport(c config.Config, plan xPlan, token string) XTransport {
 	relay, ok := plan.relay(c)
-	return XTransport{Prover: c.Prover, Verifier: c.Verifier, VerifierCA: c.VerifierCA, PlaintextFixture: c.VerifierPlaintextFixture, Token: token, Relay: relay && ok}
+	return XTransport{Prover: c.Prover, Verifier: c.Verifier, VerifierCA: c.VerifierCA, PlaintextFixture: c.VerifierPlaintextFixture, Token: token, Relay: relay && ok, Proxy: xProxyFor(c.XEgressProxy, c.LocalAccountID)}
 }
 
 // XOfferServable reports whether this node could serve an x_read offer's
@@ -423,8 +423,11 @@ func readXSession(path string) (x.Session, string, error) {
 	if e := decodePrivateJSON(raw, &session); e != nil {
 		return session, "", e
 	}
-	// A local proxy option would replace the proof-aware transport in x-go.
-	if session.Proxy != "" || session.Validate() != nil || !safeSecret(session.AuthToken, 64, true) || !safeSecret(session.CT0, 160, true) || !safeSecret(session.KDT, 64, false) || len(session.Twid) > 64 || strings.ContainsAny(session.Twid, "\r\n;") || len(session.UserAgent) > 512 || strings.ContainsAny(session.UserAgent, "\r\n") {
+	// A stored session proxy is login affinity only; the node's prove-aware
+	// switchboard ignores it (xclient.go construct) and routes via the
+	// configured X egress proxy. Any valid http(s) URL is accepted so a
+	// proxied login can be saved; anything else stays invalid.
+	if session.Validate() != nil || session.Proxy != "" && !validStoredProxy(session.Proxy) || !safeSecret(session.AuthToken, 64, true) || !safeSecret(session.CT0, 160, true) || !safeSecret(session.KDT, 64, false) || len(session.Twid) > 64 || strings.ContainsAny(session.Twid, "\r\n;") || len(session.UserAgent) > 512 || strings.ContainsAny(session.UserAgent, "\r\n") {
 		return x.Session{}, "", errors.New("invalid or unsupported X session")
 	}
 	return session, SHA(string(raw)), nil

@@ -4,6 +4,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"github.com/teslashibe/scarlett-node/internal/attempts"
+	"github.com/teslashibe/scarlett-node/internal/localfs"
+	"hash/fnv"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -91,6 +94,13 @@ type Config struct {
 	// target is dialled through (SCARLETT_WEB_EGRESS_PROXY), such as a
 	// residential proxy in front of a cloud server. It never leaves this node.
 	WebEgressProxy *WebProxy
+	// XEgressProxy, when set, is the HTTP CONNECT or SOCKS5 proxy every X read uses:
+	// the node's own X API calls (validation, bootstrap, refresh) and the
+	// prover's connection to x.com both tunnel through it
+	// (SCARLETT_X_EGRESS_PROXY), such as a rotating residential proxy so X
+	// sees the proxy's addresses instead of this machine's. Credentials stay
+	// on this node and never enter a lease or report.
+	XEgressProxy *WebProxy
 	// WebBrowser turns on the browser tier for web jobs in browser mode
 	// (SCARLETT_WEB_BROWSER on|off). It is on by default with web on macOS
 	// and Linux and off by default on Windows in this release.
@@ -240,6 +250,25 @@ func Load() (Config, error) {
 				return c, err
 			}
 			c.WebEgressProxy = proxy
+		} else if raw := privateProxyFile(c.StateDir, "web-egress-proxy"); raw != "" {
+			proxy, err := ParseWebProxy(raw)
+			if err != nil {
+				return c, errors.New("invalid state-dir web egress proxy file; use http://[user:pass@]host:port")
+			}
+			c.WebEgressProxy = proxy
+		}
+		if raw := os.Getenv("SCARLETT_X_EGRESS_PROXY"); raw != "" {
+			proxy, err := parseXProxy(raw)
+			if err != nil {
+				return c, err
+			}
+			c.XEgressProxy = proxy
+		} else if raw := privateProxyFile(c.StateDir, "x-egress-proxy"); raw != "" {
+			proxy, err := parseXProxy(raw)
+			if err != nil {
+				return c, errors.New("invalid state-dir X egress proxy file; use http://[user:pass@]host:port")
+			}
+			c.XEgressProxy = proxy
 		}
 		concurrency := map[string]*int{"SCARLETT_CODEX_CONCURRENCY": &c.CodexConcurrency, "SCARLETT_X_CONCURRENCY": &c.XConcurrency, "SCARLETT_X_ACCOUNT_CONCURRENCY": &c.XAccountConcurrency, "SCARLETT_WEB_CONCURRENCY": &c.WebConcurrency}
 		// auto hands web to the adaptive limit; its ceiling is the slot count.
@@ -266,6 +295,8 @@ func Load() (Config, error) {
 		return c, errors.New("SCARLETT_SERVICES requires services executor")
 	} else if os.Getenv("SCARLETT_WEB_EGRESS_PROXY") != "" {
 		return c, errors.New("SCARLETT_WEB_EGRESS_PROXY requires services executor")
+	} else if os.Getenv("SCARLETT_X_EGRESS_PROXY") != "" {
+		return c, errors.New("SCARLETT_X_EGRESS_PROXY requires services executor")
 	} else if os.Getenv("SCARLETT_WEB_BROWSER") != "" || os.Getenv("SCARLETT_WEB_BROWSER_CONCURRENCY") != "" || os.Getenv("SCARLETT_WEB_BROWSER_IDLE_SECONDS") != "" {
 		return c, errors.New("SCARLETT_WEB_BROWSER settings require services executor")
 	} else if anySolverSetting() {
@@ -392,6 +423,12 @@ func (c Config) Validate() error {
 		if c.WebEgressProxy != nil && !c.WebEgressProxy.valid() {
 			return errors.New("invalid SCARLETT_WEB_EGRESS_PROXY")
 		}
+		if c.XEgressProxy != nil && !c.XEgressProxy.valid() {
+			return errors.New("invalid SCARLETT_X_EGRESS_PROXY")
+		}
+		if c.XEgressProxy != nil && !seen["x_read"] {
+			return errors.New("SCARLETT_X_EGRESS_PROXY requires x_read in SCARLETT_SERVICES")
+		}
 		if c.WebBrowserConcurrency < 0 || c.WebBrowserConcurrency > 4 || c.WebBrowser && c.WebBrowserConcurrency > c.WebConcurrency || c.WebBrowserIdle != 0 && (c.WebBrowserIdle < 30*time.Second || c.WebBrowserIdle > time.Hour) {
 			return errors.New("invalid web browser configuration")
 		}
@@ -491,8 +528,11 @@ func (c *Config) loadWebBrowser(goos string) error {
 // non-intercepting CONNECT tunnels work: TLS runs end to end between the
 // target and the verifier, so the proxy sees only ciphertext.
 type WebProxy struct {
-	Host string
-	Port int
+	// Scheme is "http" for web and X HTTP CONNECT proxies, or "socks5" for
+	// sticky X sessions. Web egress continues to accept only HTTP.
+	Scheme string
+	Host   string
+	Port   int
 	// Authorization is the exact Proxy-Authorization value, or empty.
 	Authorization string
 }
@@ -506,16 +546,23 @@ func (WebProxy) GoString() string { return "config.WebProxy{}" }
 // with the port required and no path, query or fragment. Errors never repeat
 // the value, which may hold credentials.
 func ParseWebProxy(raw string) (*WebProxy, error) {
-	invalid := errors.New("invalid SCARLETT_WEB_EGRESS_PROXY; use http://[user:pass@]host:port")
+	return parseProxy(raw, "SCARLETT_WEB_EGRESS_PROXY", false)
+}
+
+func parseProxy(raw, setting string, allowSOCKS5 bool) (*WebProxy, error) {
+	invalid := errors.New("invalid " + setting + "; use http://[user:pass@]host:port")
+	if allowSOCKS5 {
+		invalid = errors.New("invalid " + setting + "; use (http|socks5)://[user:pass@]host:port")
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.Opaque != "" || u.Host == "" || u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
+	if err != nil || u.Scheme != "http" && (!allowSOCKS5 || u.Scheme != "socks5") || u.Opaque != "" || u.Host == "" || u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
 		return nil, invalid
 	}
 	port, err := strconv.Atoi(u.Port())
 	if err != nil || strconv.Itoa(port) != u.Port() {
 		return nil, invalid
 	}
-	p := &WebProxy{Host: u.Hostname(), Port: port}
+	p := &WebProxy{Scheme: u.Scheme, Host: u.Hostname(), Port: port}
 	if u.User != nil {
 		password, _ := u.User.Password()
 		if u.User.Username() == "" {
@@ -530,7 +577,7 @@ func ParseWebProxy(raw string) (*WebProxy, error) {
 }
 
 func (p WebProxy) valid() bool {
-	if p.Port < 1 || p.Port > 65535 || p.Host == "" || len(p.Host) > 253 || len(p.Authorization) > 4096 || strings.ContainsAny(p.Authorization, "\r\n\x00") {
+	if p.Scheme != "" && p.Scheme != "http" && p.Scheme != "socks5" || p.Port < 1 || p.Port > 65535 || p.Host == "" || len(p.Host) > 253 || len(p.Authorization) > 4096 || strings.ContainsAny(p.Authorization, "\r\n\x00") {
 		return false
 	}
 	if ip := net.ParseIP(p.Host); ip != nil {
@@ -542,6 +589,117 @@ func (p WebProxy) valid() bool {
 		}
 	}
 	return true
+}
+
+// parseXProxy applies the reviewed proxy URL and credential parsing to
+// SCARLETT_X_EGRESS_PROXY, additionally allowing SOCKS5 sticky sessions.
+func parseXProxy(raw string) (*WebProxy, error) {
+	return parseProxy(raw, "SCARLETT_X_EGRESS_PROXY", true)
+}
+
+// XEgressProxyURL resolves the proxy for the separate browser-login command,
+// which has the state directory but does not load the node's full run config.
+// Invalid or absent settings produce no proxy here; `run` still rejects an
+// invalid setting through Load before accepting work.
+func XEgressProxyURL(stateDir string, accountID ...string) string {
+	raw := os.Getenv("SCARLETT_X_EGRESS_PROXY")
+	if raw == "" {
+		raw = privateProxyFile(stateDir, "x-egress-proxy")
+	}
+	proxy, err := parseXProxy(raw)
+	if err != nil {
+		return ""
+	}
+	if len(accountID) == 1 {
+		proxy = proxy.ForAccount(accountID[0])
+	}
+	return proxy.URL()
+}
+
+// privateProxyFile reads an optional proxy URL from a private 0600 file in the
+// node's state directory, so a node started by a launcher that passes no proxy
+// settings (the desktop app) still sends egress through the operator's proxy.
+// One trailing newline is allowed; any other line break, an oversized file,
+// a symlink or a shared file is refused. Missing or empty means no proxy.
+func privateProxyFile(stateDir, name string) string {
+	if stateDir == "" || name == "" {
+		return ""
+	}
+	path := filepath.Join(stateDir, name)
+	file, err := localfs.OpenPrivate(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 4097))
+	if err != nil || len(raw) > 4096 {
+		return ""
+	}
+	text := strings.TrimSuffix(string(raw), "\n")
+	if text == "" || strings.ContainsAny(text, "\r\n") {
+		return ""
+	}
+	return text
+}
+
+// URL returns the proxy as the http://[user:pass@]host:port URL the prover and
+// the session libraries expect, or "" when none is set. Credentials are
+// percent-encoded, so a password with @, :, / or # stays inside the userinfo.
+func (p *WebProxy) URL() string {
+	if p == nil {
+		return ""
+	}
+	scheme := p.Scheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	u := &url.URL{Scheme: scheme, Host: net.JoinHostPort(p.Host, strconv.Itoa(p.Port))}
+	if p.Authorization != "" {
+		if encoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(p.Authorization, "Basic ")); err == nil {
+			user, pw, _ := strings.Cut(string(encoded), ":")
+			u.User = url.UserPassword(user, pw)
+		}
+	}
+	return u.String()
+}
+
+// ForAccount assigns one sticky Webshare SOCKS5 endpoint per local X account.
+// The operator supplies the first endpoint from a block of 100; x01 through
+// x100 select them in order and other IDs use a stable hash. This preserves
+// each account's exit across login, warm-up and proofs while spreading accounts
+// over distinct residential addresses. Other proxies pass through unchanged.
+func (p *WebProxy) ForAccount(accountID string) *WebProxy {
+	if p == nil || p.Scheme != "socks5" || p.Host != "p.webshare.io" || p.Port != 1080 || p.Authorization == "" {
+		return p
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(p.Authorization, "Basic "))
+	if err != nil {
+		return p
+	}
+	username, password, _ := strings.Cut(string(raw), ":")
+	hyphen := strings.LastIndex(username, "-")
+	if hyphen < 0 {
+		return p
+	}
+	base, err := strconv.Atoi(username[hyphen+1:])
+	if err != nil || base < 1 {
+		return p
+	}
+	index := -1
+	if len(accountID) >= 2 && len(accountID) <= 4 && accountID[0] == 'x' {
+		if n, err := strconv.Atoi(accountID[1:]); err == nil && n >= 1 && n <= 100 {
+			index = n - 1
+		}
+	}
+	if index < 0 {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(accountID))
+		index = int(h.Sum32() % 100)
+	}
+	username = username[:hyphen+1] + strconv.Itoa(base+index)
+	copy := *p
+	copy.Authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
+	return &copy
 }
 
 // WebEgress is how this node reaches web targets: "proxy" through

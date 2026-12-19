@@ -32,6 +32,10 @@ type XTransport struct {
 	Token            string
 	Relay            bool
 	Base             http.RoundTripper
+	// Proxy, when set, makes the prover dial x.com:443 through the operator's
+	// HTTP CONNECT or SOCKS5 proxy, so X sees the proxy's address rather than
+	// this machine's. It carries credentials and is sent on stdin only.
+	Proxy *xProxyInput
 }
 
 var errUnprovenXCall = errors.New("only X GraphQL reads can be proven")
@@ -61,12 +65,13 @@ func (t XTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	input, err := json.Marshal(struct {
-		Verifier         string `json:"verifier"`
-		VerifierCA       string `json:"verifier_ca_file,omitempty"`
-		PlaintextFixture bool   `json:"plaintext_fixture,omitempty"`
-		Token            string `json:"token"`
-		Request          string `json:"request"`
-	}{t.Verifier, t.VerifierCA, t.PlaintextFixture, t.Token, base64.StdEncoding.EncodeToString(raw.Bytes())})
+		Verifier         string       `json:"verifier"`
+		VerifierCA       string       `json:"verifier_ca_file,omitempty"`
+		PlaintextFixture bool         `json:"plaintext_fixture,omitempty"`
+		Token            string       `json:"token"`
+		Request          string       `json:"request"`
+		Proxy            *xProxyInput `json:"proxy,omitempty"`
+	}{t.Verifier, t.VerifierCA, t.PlaintextFixture, t.Token, base64.StdEncoding.EncodeToString(raw.Bytes()), t.Proxy})
 	endEncode(diagnosticOutcome(req.Context(), err))
 	if err != nil {
 		return nil, err

@@ -176,6 +176,25 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 		if capacity == 0 && (h.State == "ready" || h.State == "configured") {
 			h.State = "exhausted"
 		}
+		// Legacy nodes also admit offers by operation. A search-only rest
+		// leaves generic reads ready, so the scheduler needs explicit lanes.
+		if kind == "x_read" && s.enabled && !p.accountMode {
+			if a := p.accounts["x_read:legacy"]; a != nil && a.identity.ID != "" {
+				configured := max(capacity, s.capacity)
+				h.ConfiguredCapacity = &configured
+				for _, op := range []string{"search", "profile", "post", "thread"} {
+					hint := coordinator.OperationAvailability{Operation: op, RunnableCapacity: max(0, capacity-s.inFlight)}
+					if at := p.xReadyAt(a, now, op); at.After(now) {
+						hint.RunnableCapacity = 0
+						if !at.After(now.Add(30 * 24 * time.Hour)) {
+							utc := at.UTC()
+							hint.NextReadyAt = &utc
+						}
+					}
+					h.OperationAvailability = append(h.OperationAvailability, hint)
+				}
+			}
+		}
 		if kind == "x_read" && s.enabled && p.accountMode {
 			a := p.xAvailability(now)
 			h.ConfiguredCapacity, h.ActiveAccounts, h.ReadyAccounts, h.CoolingAccounts = &a.configured, &a.active, &a.ready, &a.cooling

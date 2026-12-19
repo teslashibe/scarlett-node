@@ -33,6 +33,7 @@ use tokio::{
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 use crate::{
+    dial,
     diagnostics::{Phase, Run, Snapshot, Trace},
     policy::find,
     prove::Driver,
@@ -53,6 +54,8 @@ pub struct Request {
     /// Base64 of the complete HTTP/1.1 request, which must ask X to close the connection.
     pub request: String,
     pub max_recv: Option<usize>,
+    /// Optional local HTTP CONNECT proxy for x.com:443. TLS still ends at X.
+    pub proxy: Option<dial::Proxy>,
 }
 
 #[derive(Serialize)]
@@ -100,7 +103,9 @@ async fn run_observed(request: Request, trace: &Trace) -> Result<Summary> {
                 .commit(MpcTlsConfig::builder().max_sent_data(raw.len()).max_recv_data(max_recv).build()?)
                 .await?)
         }).await?;
-        let tcp = trace.measure(Phase::XTcpConnect, async { TcpStream::connect((HOST, 443)).await.context("x.com unreachable") }).await?;
+        let tcp = trace.measure(Phase::XTcpConnect, async {
+            dial::hostname(HOST, 443, request.proxy.as_ref()).await.map_err(dial::Error::into_inner).context("x.com unreachable")
+        }).await?;
         tcp.set_nodelay(true)?;
         let end = Arc::new(End::default());
         let (mut tls, prover) = prover.connect(

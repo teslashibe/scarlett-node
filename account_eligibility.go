@@ -88,6 +88,21 @@ func (p *servicePool) quotaReset(lease *accountLease) func(time.Time) {
 	}
 }
 
+// xFirstReadAt uses the earliest eligible read for both account status and
+// heartbeat counts. A pause limited to search must leave other reads visible.
+func (p *servicePool) xFirstReadAt(a *pooledAccount, now, at time.Time) time.Time {
+	if !at.After(now) {
+		return at
+	}
+	for _, op := range []string{"search", "profile", "post", "thread"} {
+		candidate := p.xReadyAt(a, now, op)
+		if candidate.Before(at) {
+			at = candidate
+		}
+	}
+	return at
+}
+
 type xAvailability struct {
 	configured, active, ready, cooling int
 	available                          int
@@ -118,12 +133,7 @@ func (p *servicePool) xAvailability(now time.Time, operation ...string) xAvailab
 		if len(operation) == 0 {
 			// Account telemetry describes whether any supported operation can
 			// run. Generic capacity remains conservative across all operations.
-			for _, op := range []string{"search", "profile", "post", "thread"} {
-				candidate := p.xReadyAt(a, now, op)
-				if candidate.Before(at) {
-					at = candidate
-				}
-			}
+			at = p.xFirstReadAt(a, now, at)
 		}
 		if at.After(now) {
 			result.cooling++

@@ -21,7 +21,7 @@ import (
 	"golang.org/x/term"
 )
 
-const maxProviderAccounts = 8
+const maxProviderAccounts = 16
 const maxAccountsBytes = 16384
 
 type providerAccount struct {

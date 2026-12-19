@@ -25,12 +25,19 @@ import (
 type fakeXLogin struct {
 	starts, continues, cancels int
 	start                      func(context.Context, x.BrowserLoginRequest) (*x.BrowserLoginResult, error)
+	harvest                    func(context.Context, x.BrowserLoginOperation) (*x.BrowserLoginResult, error)
 	continuation               func(context.Context, x.BrowserLoginOperation, string, string) (*x.BrowserLoginResult, error)
 }
 
 func (f *fakeXLogin) Start(c context.Context, r x.BrowserLoginRequest) (*x.BrowserLoginResult, error) {
 	f.starts++
 	return f.start(c, r)
+}
+func (f *fakeXLogin) Harvest(c context.Context, o x.BrowserLoginOperation) (*x.BrowserLoginResult, error) {
+	if f.harvest == nil {
+		return nil, &x.BrowserLoginError{Kind: "unauthorized"}
+	}
+	return f.harvest(c, o)
 }
 func (f *fakeXLogin) Continue(c context.Context, o x.BrowserLoginOperation, id, code string) (*x.BrowserLoginResult, error) {
 	f.continues++
@@ -53,6 +60,40 @@ func pendingResult(deadline time.Time) *x.BrowserLoginResult {
 func candidateResult() *x.BrowserLoginResult {
 	return &x.BrowserLoginResult{Session: &x.Session{AuthToken: "synthetic-token", CT0: "synthetic-csrf", UserAgent: "fixture Chrome"}}
 }
+func TestInteractiveXLoginUsesConfiguredProxy(t *testing.T) {
+	dir := privateTestDir(t)
+	t.Setenv("SCARLETT_ACCOUNTS_FILE", filepath.Join(dir, "accounts.json"))
+	t.Setenv("SCARLETT_X_EGRESS_PROXY", "http://user:password@proxy.example:8080")
+	backend := &fakeXLogin{}
+	o := newXLoginOperation(dir, backend)
+	defer o.close()
+	o.verify = func(context.Context, x.Session, string, string) (string, error) { return "123", nil }
+	backend.start = func(_ context.Context, request x.BrowserLoginRequest) (*x.BrowserLoginResult, error) {
+		if request.Operation.ProxyURL != "http://user:password@proxy.example:8080" || request.Operation.ProxyLease == "" {
+			t.Fatal("configured X proxy was not bound to browser login")
+		}
+		return candidateResult(), nil
+	}
+	result := o.handle(context.Background(), xLoginMessage{Action: "start", ID: "local-x", Concurrency: 1, Username: "fixture_user", Password: "synthetic-private-password"})
+	if result.Status != "updated" {
+		t.Fatal(result)
+	}
+}
+
+func TestInteractiveXLoginHarvestsWarmSessionBeforePassword(t *testing.T) {
+	o, backend, message := loginFixture(t)
+	backend.harvest = func(context.Context, x.BrowserLoginOperation) (*x.BrowserLoginResult, error) {
+		return candidateResult(), nil
+	}
+	backend.start = func(context.Context, x.BrowserLoginRequest) (*x.BrowserLoginResult, error) {
+		t.Fatal("password submitted despite warm session")
+		return nil, errors.New("unexpected password attempt")
+	}
+	if result := o.handle(context.Background(), message); result.Status != "updated" || backend.starts != 0 {
+		t.Fatal("warm session was not harvested", result, backend.starts)
+	}
+}
+
 func TestInteractiveXLoginChallengeAndCommit(t *testing.T) {
 	o, b, m := loginFixture(t)
 	var original x.BrowserLoginOperation

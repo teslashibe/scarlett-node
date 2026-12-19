@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/teslashibe/scarlett-node/internal/attempts"
+	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
 func TestOrigins(t *testing.T) {
@@ -296,6 +298,67 @@ func TestManagedCodexRootIsExplicitServicesOptIn(t *testing.T) {
 	c.Executor = ExecutorCodex
 	if c.Validate() == nil {
 		t.Fatal("managed renewal allowed outside services pool")
+	}
+}
+
+func TestXAndWebProxyStateFiles(t *testing.T) {
+	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
+	t.Setenv("SCARLETT_PROFILE", "synthetic")
+	t.Setenv("SCARLETT_EXECUTOR", ExecutorServices)
+	t.Setenv("SCARLETT_SERVICES", "x_read,web")
+	t.Setenv("SCARLETT_VERIFIER", "127.0.0.1:7047")
+	t.Setenv("SCARLETT_PROVER", "scarlett-prover")
+	t.Setenv("SCARLETT_X_SESSION", filepath.Join(t.TempDir(), "synthetic-x.json"))
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := localfs.EnsureDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SCARLETT_STATE_DIR", dir)
+	raw := "http://user:password@proxy.example:8080"
+	for _, name := range []string{"x-egress-proxy", "web-egress-proxy"} {
+		if err := localfs.WriteAtomic(filepath.Join(dir, name), []byte(raw), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := Load()
+	if err != nil || c.XEgressProxy == nil || c.WebEgressProxy == nil || c.XEgressProxy.Host != "proxy.example" || c.WebEgressProxy.Host != "proxy.example" {
+		t.Fatal("state-file proxies were not loaded", err)
+	}
+	if got := XEgressProxyURL(dir); got != raw {
+		t.Fatal("login proxy URL changed", got)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(filepath.Join(dir, "x-egress-proxy"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := XEgressProxyURL(dir); got != "" {
+			t.Fatal("shared proxy file was accepted")
+		}
+	}
+	t.Setenv("SCARLETT_X_EGRESS_PROXY", "http://user:secret@proxy.example:8080/path")
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatal("invalid X proxy was accepted or leaked", err)
+	}
+}
+
+func TestXProxySOCKS5AssignsStickyAccounts(t *testing.T) {
+	proxy, err := parseXProxy("socks5://qvxmslta-us-994516:password@p.webshare.io:1080")
+	if err != nil || proxy.Scheme != "socks5" {
+		t.Fatal("SOCKS5 proxy rejected", err)
+	}
+	for account, want := range map[string]string{"x01": "qvxmslta-us-994516", "x02": "qvxmslta-us-994517", "x03": "qvxmslta-us-994518", "x100": "qvxmslta-us-994615"} {
+		u, err := url.Parse(proxy.ForAccount(account).URL())
+		if err != nil || u.Scheme != "socks5" || u.User.Username() != want {
+			t.Fatalf("%s received the wrong sticky endpoint: %v %v", account, u, err)
+		}
+	}
+	first := proxy.ForAccount("research").URL()
+	if first != proxy.ForAccount("research").URL() || first == proxy.ForAccount("other").URL() {
+		t.Fatal("custom account endpoint assignment is not stable and distinct")
+	}
+	httpProxy, _ := ParseWebProxy("http://proxy.example:8080")
+	if httpProxy.ForAccount("x02") != httpProxy {
+		t.Fatal("HTTP proxy changed by account")
 	}
 }
 
