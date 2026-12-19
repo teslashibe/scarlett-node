@@ -606,8 +606,8 @@ func (w Reddit) Run(ctx context.Context, l coordinator.Lease) string {
 		Token: session.Token, Cookies: session.Cookies,
 		Transport:     &redditSwitchboard{binding: binding},
 		MinRequestGap: w.MinRequestGap,
-		// reddit-go#29: set PublicHTMLFallback true when the option lands;
-		// this worker's proof plan explicitly authorizes derived HTML reads.
+		// The proof plan explicitly authorizes reddit-go's derived HTML reads.
+		PublicHTMLFallback: true,
 	})
 	ctx = reddit.WithRateLimitWaitCallback(ctx, func(wait reddit.RateLimitWait) {
 		w.limited(time.Until(wait.WaitUntil))
@@ -667,8 +667,9 @@ func (w Reddit) read(ctx context.Context, client *reddit.Client, request coordin
 		end := diagnostics.Start(pageCtx, "page_wall", binding.totalSent+1)
 		_, _, err := client.PostCommentsContext(pageCtx, request.PostID, &reddit.PostCommentsOptions{
 			Sort: request.Sort, Limit: request.Limit, Depth: request.Depth,
-			// reddit-go#28: set MaxMoreRequests to len(plan.Exchanges)-1
-			// when that option lands. The binding already enforces the same cap.
+			// Bound library expansion work; the plan binding applies its stricter
+			// per-lease expansion count before any additional request can escape.
+			MaxMoreRequests: maxRedditExchanges,
 		})
 		end(diagnosticOutcome(pageCtx, err))
 		return "", err
