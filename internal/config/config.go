@@ -578,45 +578,14 @@ func (p WebProxy) valid() bool {
 	return true
 }
 
-// parseXProxy reads SCARLETT_X_EGRESS_PROXY: http://[user:pass@]host:port.
-// The password may hold any character a rotating residential endpoint uses
-// (periods, dashes, a port suffix in the username), so the userinfo is taken
-// as written: anything before the first ':' is the username, anything after
-// it the password. Errors never repeat the value, which may hold credentials.
+// parseXProxy applies the web proxy's reviewed URL and credential parsing to
+// SCARLETT_X_EGRESS_PROXY, changing only the error's setting name.
 func parseXProxy(raw string) (*WebProxy, error) {
-	invalid := errors.New("invalid SCARLETT_X_EGRESS_PROXY; use http://[user:pass@]host:port")
-	rest := strings.TrimSpace(raw)
-	if !strings.HasPrefix(rest, "http://") {
-		return nil, invalid
+	proxy, err := ParseWebProxy(raw)
+	if err != nil {
+		return nil, errors.New("invalid SCARLETT_X_EGRESS_PROXY; use http://[user:pass@]host:port")
 	}
-	authority := strings.TrimPrefix(rest, "http://")
-	if authority == "" || strings.ContainsAny(authority, "/?#") {
-		return nil, invalid
-	}
-	userinfo, hostport := "", authority
-	if at := strings.LastIndex(authority, "@"); at >= 0 {
-		userinfo, hostport = authority[:at], authority[at+1:]
-	}
-	host, portText, ok := strings.Cut(hostport, ":")
-	if !ok || host == "" || portText == "" {
-		return nil, invalid
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || port < 1 || port > 65535 {
-		return nil, invalid
-	}
-	p := &WebProxy{Host: host, Port: port}
-	if userinfo != "" {
-		user, password, _ := strings.Cut(userinfo, ":")
-		if user == "" {
-			return nil, invalid
-		}
-		p.Authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+password))
-	}
-	if !p.valid() {
-		return nil, invalid
-	}
-	return p, nil
+	return proxy, nil
 }
 
 // XEgressProxyURL resolves the proxy for the separate browser-login command,
