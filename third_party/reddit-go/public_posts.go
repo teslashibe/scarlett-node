@@ -76,7 +76,7 @@ func (c *Client) subredditPostsContext(ctx context.Context, subreddit, sort stri
 	path := "/r/" + url.PathEscape(subreddit) + "/" + sort + ".json?" + q.Encode()
 	body, err := c.publicGetContext(ctx, path)
 	if err != nil {
-		if isForbiddenReadError(err) {
+		if c.publicFallback(err) {
 			return c.listingPublicHTMLContext(ctx, subreddit, sort, after)
 		}
 		return nil, fmt.Errorf("fetching subreddit %s posts: %w", sort, err)
