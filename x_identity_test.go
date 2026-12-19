@@ -325,7 +325,7 @@ func TestInteractiveXLoginReusesNicknameWithoutOverwritingRetainedSession(t *tes
 	}
 }
 
-func TestInteractiveProxyIdentityDoesNotEnableProofExecution(t *testing.T) {
+func TestInteractiveProxyIdentityEnablesProofExecution(t *testing.T) {
 	o, backend, message := loginFixture(t)
 	backend.start = func(_ context.Context, request x.BrowserLoginRequest) (*x.BrowserLoginResult, error) {
 		o.operation.ProxyURL = "http://127.0.0.1:8888"
@@ -336,8 +336,8 @@ func TestInteractiveProxyIdentityDoesNotEnableProofExecution(t *testing.T) {
 	}
 	registry, _ := loadAccounts(accountFilePath(o.dir))
 	identity, err := verifiedXIdentity(o.dir, registry.Accounts[0].Path)
-	if err != nil || identity.ID != "123" || worker.XSessionStamp(registry.Accounts[0].Path) != "" || worker.XConfigured(registry.Accounts[0].Path) {
-		t.Fatal("browser identity loosened proof transport restrictions", err)
+	if err != nil || identity.ID != "123" || worker.XSessionStamp(registry.Accounts[0].Path) == "" || !worker.XConfigured(registry.Accounts[0].Path) {
+		t.Fatal("verified proxy browser session is not proof-ready", err)
 	}
 }
 
@@ -386,11 +386,10 @@ func TestXIdentityPreflightIncludesProxyRegistrations(t *testing.T) {
 		t.Fatal(err)
 	}
 	verify := func(context.Context, x.Session) (worker.VerifiedXIdentity, error) {
-		t.Fatal("preflight attempted to verify an unsupported proof session")
-		return worker.VerifiedXIdentity{}, nil
+		return worker.VerifiedXIdentity{ID: "123", Username: "fixture"}, nil
 	}
-	if err := verifyRegisteredXIdentities(context.Background(), dir, registry, "", verify); !errors.Is(err, errXIdentityUnverified) {
-		t.Fatal("unknown proxy identity silently passed admission", err)
+	if err := verifyRegisteredXIdentities(context.Background(), dir, registry, "", verify); err != nil {
+		t.Fatal("proxy identity failed admission verification", err)
 	}
 	identity := worker.VerifiedXIdentity{ID: "123", Username: "fixture", Stamp: xCredentialStamp(path)}
 	if err := saveXIdentity(dir, path, identity); err != nil {

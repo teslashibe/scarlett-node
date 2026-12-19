@@ -173,7 +173,9 @@ async fn run_observed(request: Request, trace: &Trace) -> Result<Summary> {
     }
     let started = Instant::now();
     // Reach X first: presenting the token spends one of the job's attempts.
-    let server = trace.measure(Phase::XTcpConnect, async { TcpStream::connect((HOST, 443)).await.context("x.com unreachable") }).await?;
+    let server = trace.measure(Phase::XTcpConnect, async {
+        dial::hostname(HOST, 443, request.proxy.as_ref()).await.map_err(dial::Error::into_inner).context("x.com unreachable")
+    }).await?;
     server.set_nodelay(true)?;
     let (socket, traffic) = crate::control::connect_observed(&request.verifier, request.verifier_ca_file.as_deref(), request.plaintext_fixture, Some(trace)).await?;
     // One X session per connection: it closes when this returns.

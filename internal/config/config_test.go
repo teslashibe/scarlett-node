@@ -299,6 +299,41 @@ func TestManagedCodexRootIsExplicitServicesOptIn(t *testing.T) {
 	}
 }
 
+func TestXAndWebProxyStateFiles(t *testing.T) {
+	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
+	t.Setenv("SCARLETT_PROFILE", "synthetic")
+	t.Setenv("SCARLETT_EXECUTOR", ExecutorServices)
+	t.Setenv("SCARLETT_SERVICES", "x_read,web")
+	t.Setenv("SCARLETT_VERIFIER", "127.0.0.1:7047")
+	t.Setenv("SCARLETT_PROVER", "scarlett-prover")
+	t.Setenv("SCARLETT_X_SESSION", filepath.Join(t.TempDir(), "synthetic-x.json"))
+	dir := t.TempDir()
+	t.Setenv("SCARLETT_STATE_DIR", dir)
+	raw := "http://user:password@proxy.example:8080"
+	for _, name := range []string{"x-egress-proxy", "web-egress-proxy"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := Load()
+	if err != nil || c.XEgressProxy == nil || c.WebEgressProxy == nil || c.XEgressProxy.Host != "proxy.example" || c.WebEgressProxy.Host != "proxy.example" {
+		t.Fatal("state-file proxies were not loaded", err)
+	}
+	if got := XEgressProxyURL(dir); got != raw {
+		t.Fatal("login proxy URL changed", got)
+	}
+	if err := os.Chmod(filepath.Join(dir, "x-egress-proxy"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := XEgressProxyURL(dir); got != "" {
+		t.Fatal("shared proxy file was accepted")
+	}
+	t.Setenv("SCARLETT_X_EGRESS_PROXY", "http://user:secret@proxy.example:8080/path")
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatal("invalid X proxy was accepted or leaked", err)
+	}
+}
+
 func TestWebServiceConfiguration(t *testing.T) {
 	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
 	t.Setenv("SCARLETT_PROFILE", "synthetic")

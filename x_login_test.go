@@ -53,6 +53,26 @@ func pendingResult(deadline time.Time) *x.BrowserLoginResult {
 func candidateResult() *x.BrowserLoginResult {
 	return &x.BrowserLoginResult{Session: &x.Session{AuthToken: "synthetic-token", CT0: "synthetic-csrf", UserAgent: "fixture Chrome"}}
 }
+func TestInteractiveXLoginUsesConfiguredProxy(t *testing.T) {
+	dir := privateTestDir(t)
+	t.Setenv("SCARLETT_ACCOUNTS_FILE", filepath.Join(dir, "accounts.json"))
+	t.Setenv("SCARLETT_X_EGRESS_PROXY", "http://user:password@proxy.example:8080")
+	backend := &fakeXLogin{}
+	o := newXLoginOperation(dir, backend)
+	defer o.close()
+	o.verify = func(context.Context, x.Session, string, string) (string, error) { return "123", nil }
+	backend.start = func(_ context.Context, request x.BrowserLoginRequest) (*x.BrowserLoginResult, error) {
+		if request.Operation.ProxyURL != "http://user:password@proxy.example:8080" || request.Operation.ProxyLease == "" {
+			t.Fatal("configured X proxy was not bound to browser login")
+		}
+		return candidateResult(), nil
+	}
+	result := o.handle(context.Background(), xLoginMessage{Action: "start", ID: "local-x", Concurrency: 1, Username: "fixture_user", Password: "synthetic-private-password"})
+	if result.Status != "updated" {
+		t.Fatal(result)
+	}
+}
+
 func TestInteractiveXLoginChallengeAndCommit(t *testing.T) {
 	o, b, m := loginFixture(t)
 	var original x.BrowserLoginOperation

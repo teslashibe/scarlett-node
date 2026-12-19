@@ -233,6 +233,11 @@ func (c *XClients) account(cfg config.Config, id, path string, base http.RoundTr
 		base = c.Base
 	}
 	if base == nil {
+		if t := xEgressTransport(cfg.XEgressProxy); t != nil {
+			base = t
+		}
+	}
+	if base == nil {
 		base = http.DefaultTransport
 	}
 	if id == "" {
@@ -665,6 +670,11 @@ func (a *xAccount) construct(ctx context.Context, prior *xWarm, ids map[string]s
 	if err != nil {
 		return nil, "", false, errXSession
 	}
+	// x-go's session proxy option replaces the proof-aware switchboard
+	// transport, so the node keeps the proxy itself: unproven requests go
+	// through the configured X egress proxy (xegress.go) and proven reads
+	// tunnel through it in the prover.
+	session.Proxy = ""
 	// Only the timer's refresh repeats the Viewer read: once per interval is
 	// the light check that notices a session X revoked while the node was idle.
 	con := &xConstruction{revalidate: kind == "refresh"}
