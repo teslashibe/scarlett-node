@@ -35,7 +35,7 @@ func (p *servicePool) notifyAvailability() {
 
 func (p *servicePool) accountReady(lease *accountLease) func(string) bool {
 	return func(operation string) bool {
-		if lease.kind != "x_read" {
+		if lease.kind != "x_read" && lease.kind != "reddit_read" {
 			return true
 		}
 		p.mu.Lock()
@@ -43,6 +43,11 @@ func (p *servicePool) accountReady(lease *accountLease) func(string) bool {
 		now := time.Now()
 		p.refresh(now)
 		a := lease.account
+		if lease.kind == "reddit_read" {
+			return !p.healthError && !p.accountsError && !p.redditIdentityError &&
+				!a.removed && a.entry.inFlight > 0 && (a.entry.state == "configured" || a.entry.state == "ready") &&
+				worker.RedditSessionStamp(lease.config.RedditSession) == lease.redditStamp && a.redditIdentity.ID == lease.redditIdentity
+		}
 		return !p.healthError && !p.accountsError && !p.xIdentityError && !p.xRecoveryHolds(a) &&
 			!a.removed && a.entry.inFlight > 0 && (a.entry.state == "configured" || a.entry.state == "ready") &&
 			worker.XSessionStamp(lease.config.XSession) == lease.xStamp && (lease.xIdentity == "" || a.identity.ID == lease.xIdentity) &&

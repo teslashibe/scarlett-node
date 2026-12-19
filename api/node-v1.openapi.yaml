@@ -559,7 +559,7 @@ components:
     Heartbeat:
       type: object
       required: [version, node_id, profile, state, wait_seconds, offers_seen]
-      description: Legacy nodes share catalog capacity. Services-mode nodes report independently enabled Codex, X and web capacities and states; all health is node-reported, not verifier acceptance or payment evidence.
+      description: Legacy nodes share catalog capacity. Services-mode nodes report independently enabled Codex, X, Reddit and web capacities and states; all health is node-reported, not verifier acceptance or payment evidence.
       properties:
         version: {type: string, enum: [node-v2]}
         node_id: {type: string}
@@ -567,11 +567,11 @@ components:
         state: {type: string, enum: [available, exhausted], description: exhausted means the node's gateway recently had no capacity; the coordinator offers it no lease until it reports available again.}
         wait_seconds: {type: integer, minimum: 0, maximum: 20, description: "How long the coordinator may hold this heartbeat open while it has nothing to offer. The node sends 20; the coordinator clamps the value to [0, 20] and answers early the moment an offer exists. Zero asks for an immediate answer."}
         bid: {type: integer, minimum: 0, maximum: 1000000000, description: Standing assignment bid. Lower wins, then least assigned work, then node_id. Missing is treated as 100. Not an on-chain quote.}
-        capacity: {type: integer, minimum: 0, maximum: 96, description: "Legacy typed reports use the exact sum of service capacities. Enriched readiness reports use the shared physical ceiling: the sum of configured_capacity where present and ordinary capacity otherwise. Generic runnable capacity may be zero while an exact operation is runnable. Legacy untyped reports require positive capacity; omitted legacy capacity defaults to 1. Physical capacity alone never grants operation readiness."}
+        capacity: {type: integer, minimum: 0, maximum: 128, description: "Legacy typed reports use the exact sum of service capacities. Enriched readiness reports use the shared physical ceiling: the sum of configured_capacity where present and ordinary capacity otherwise. Generic runnable capacity may be zero while an exact operation is runnable. Legacy untyped reports require positive capacity; omitted legacy capacity defaults to 1. Physical capacity alone never grants operation readiness."}
         services:
           type: array
-          maxItems: 3
-          description: Each kind (codex, x_read, web) is unique; disabled kinds report not_added with zero capacity and in-flight count
+          maxItems: 4
+          description: Each kind (codex, x_read, reddit_read, web) is unique; disabled kinds report not_added with zero capacity and in-flight count
           items: {$ref: '#/components/schemas/ServiceHealth'}
         offers_seen:
           type: array
@@ -627,10 +627,10 @@ components:
         profile: {type: string}
         state: {type: string, enum: [available, exhausted]}
         bid: {type: integer, minimum: 0, maximum: 1000000000}
-        capacity: {type: integer, minimum: 0, maximum: 96}
+        capacity: {type: integer, minimum: 0, maximum: 128}
         services:
           type: array
-          maxItems: 3
+          maxItems: 4
           items: {$ref: '#/components/schemas/ServiceHealth'}
     Goodbye:
       type: object
@@ -654,7 +654,7 @@ components:
       additionalProperties: false
       required: [kind, state, capacity, in_flight]
       properties:
-        kind: {type: string, enum: [codex, x_read, web]}
+        kind: {type: string, enum: [codex, x_read, reddit_read, web]}
         state: {type: string, enum: [not_added, configured, ready, exhausted, auth_required, unreachable], description: "configured means a local credential file is usable (for x_read: the account's warm client is still being built, or a rest just ended and the next 15-second check has not yet confirmed the installed client); ready means local execution reported proof sent, not verifier acceptance, or for x_read that a client build validated the session against X; an x_read build that X refuses, rate-limits or cannot reach reports auth_required, exhausted or unreachable without waiting for a job. web has no accounts: configured means enabled with the proof helper present, ready means the last web job ended proven, and unreachable carries last_error_code relay_misuse (keyed relay halted), execution_uncertain (a keyed-relay rest after sessions the verifier ended before opening the node's request: one minute at first, doubling while it recurs within an hour, up to 10 minutes), prover_error (helper missing) or web_proxy_failed (a 60-second rest after the egress proxy failed). Target-side web failures, and the browser codes web_browser_unavailable and web_browser_failed, never change the web state; browser readiness is reported in browser."}
         capacity: {type: integer, minimum: 0, maximum: 32}
         in_flight: {type: integer, minimum: 0, maximum: 32}

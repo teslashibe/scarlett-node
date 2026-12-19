@@ -16,22 +16,25 @@ import (
 )
 
 type pooledAccount struct {
-	spec       providerAccount
-	entry      *serviceEntry
-	removed    bool
-	renewing   *renewalAttempt
-	renewAfter time.Time
-	identity   worker.VerifiedXIdentity
-	duplicate  bool
-	xLeases    map[*accountLease]struct{}
+	spec           providerAccount
+	entry          *serviceEntry
+	removed        bool
+	renewing       *renewalAttempt
+	renewAfter     time.Time
+	identity       worker.VerifiedXIdentity
+	redditIdentity worker.VerifiedRedditIdentity
+	duplicate      bool
+	xLeases        map[*accountLease]struct{}
 }
 type accountLease struct {
-	id, kind   string
-	config     config.Config
-	account    *pooledAccount
-	xStamp     string
-	xIdentity  string
-	quotaUntil time.Time
+	id, kind       string
+	config         config.Config
+	account        *pooledAccount
+	xStamp         string
+	xIdentity      string
+	redditStamp    string
+	redditIdentity string
+	quotaUntil     time.Time
 	// browser marks a web lease that holds a browser slot too.
 	browser bool
 }
@@ -60,8 +63,8 @@ func validAccountStatuses(status []accountStatus) bool {
 		return false
 	}
 	for _, s := range status {
-		localXState := s.Service == "x_read" && (s.State == "identity_unverified" || s.State == "duplicate_account") && s.LastError == "" && s.Capacity == 0
-		if (!validAccountID(s.ID) && s.ID != "legacy") || s.Service != "codex" && s.Service != "x_read" || s.Capacity < 0 || s.Capacity > 32 || s.InFlight < 0 || s.InFlight > 32 || !validHealth(s.State, s.LastError) && !localXState || !validStatusUsername(s.Username) {
+		localIdentityState := sessionAccountService(s.Service) && (s.State == "identity_unverified" || s.State == "duplicate_account") && s.LastError == "" && s.Capacity == 0
+		if (!validAccountID(s.ID) && s.ID != "legacy") || !validProviderService(s.Service) || s.Capacity < 0 || s.Capacity > 32 || s.InFlight < 0 || s.InFlight > 32 || !validHealth(s.State, s.LastError) && !localIdentityState || !validAccountStatusUsername(s.Service, s.Username) {
 			return false
 		}
 	}
@@ -84,10 +87,12 @@ func (p *servicePool) initAccounts() {
 		return
 	}
 	p.accounts = map[string]*pooledAccount{}
-	for _, kind := range []string{"codex", "x_read"} {
+	for _, kind := range []string{"codex", "x_read", "reddit_read"} {
 		path := p.config.CodexHome
 		if kind == "x_read" {
 			path = p.config.XSession
+		} else if kind == "reddit_read" {
+			path = p.config.RedditSession
 		}
 		p.accounts[kind+":legacy"] = &pooledAccount{spec: providerAccount{"legacy", kind, path, p.entries[kind].capacity}, entry: p.entries[kind]}
 	}
@@ -137,7 +142,7 @@ func (p *servicePool) initAccounts() {
 	}
 }
 func validSavedKey(key string) bool {
-	for _, kind := range []string{"codex", "x_read"} {
+	for _, kind := range []string{"codex", "x_read", "reddit_read"} {
 		prefix := kind + ":"
 		if len(key) > len(prefix) && key[:len(prefix)] == prefix {
 			return validAccountID(key[len(prefix):]) || key[len(prefix):] == "legacy"
@@ -206,7 +211,7 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 		key := spec.Service + ":" + spec.ID
 		a := p.accounts[key]
 		if a == nil {
-			if len(p.accounts) >= 32 {
+			if len(p.accounts) >= maxProviderAccounts*3 {
 				p.blockAccounts()
 				return true
 			}
@@ -249,6 +254,7 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 		}
 	}
 	p.refreshXIdentities(now)
+	p.refreshRedditIdentities()
 	p.refreshXRecovery()
 	for kind, s := range p.entries {
 		if kind == "web" {
@@ -265,13 +271,13 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 			}
 			s.inFlight += a.entry.inFlight
 			held := p.renewalHolds(a) || kind == "x_read" && p.xRecoveryHolds(a)
-			identityUnavailable := kind == "x_read" && (p.xIdentityError || a.identity.ID == "" || a.duplicate)
+			identityUnavailable := kind == "x_read" && (p.xIdentityError || a.identity.ID == "" || a.duplicate) || kind == "reddit_read" && (p.redditIdentityError || a.redditIdentity.ID == "" || a.duplicate)
 			if !a.removed && !held && (a.entry.state == "ready" || a.entry.state == "configured") {
 				if kind == "x_read" {
 					if !p.xReadyAt(a, now).After(now) {
 						available += p.xGroupAvailable(a)
 					}
-				} else {
+				} else if !identityUnavailable {
 					available += max(0, a.entry.capacity-a.entry.inFlight)
 				}
 			}
@@ -295,6 +301,8 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 		ceiling := p.config.CodexConcurrency
 		if kind == "x_read" {
 			ceiling = p.config.XConcurrency
+		} else if kind == "reddit_read" {
+			ceiling = p.config.RedditConcurrency
 		}
 		s.capacity = min(ceiling, s.inFlight+available)
 		switch {
@@ -338,7 +346,7 @@ func refreshAccount(a *pooledAccount, now time.Time, helperMissing bool) {
 		stamp = fmt.Sprintf("%d:%d:%d", info.ModTime().UnixNano(), info.Size(), info.Mode().Perm())
 		configured = true
 	}
-	configured = configured && (a.spec.Service != "x_read" || worker.XConfigured(path))
+	configured = configured && (a.spec.Service != "x_read" || worker.XConfigured(path)) && (a.spec.Service != "reddit_read" || worker.RedditConfigured(path))
 	if a.spec.Service == "codex" {
 		configured = configured && codexAdmissionValid(a.spec.Path, codexAdmissionWindow(now))
 	}
@@ -418,6 +426,7 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 		}
 		a := p.accounts[kind+":legacy"]
 		stamp, identity := "", ""
+		redditStamp, redditIdentity := "", ""
 		if kind == "x_read" {
 			stamp = worker.XSessionStamp(a.spec.Path)
 			if stamp == "" {
@@ -432,6 +441,12 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 			if a.identity.Stamp == stamp {
 				identity = a.identity.ID
 			}
+		} else if kind == "reddit_read" {
+			redditStamp = worker.RedditSessionStamp(a.spec.Path)
+			if redditStamp == "" || a.redditIdentity.Stamp != redditStamp || a.redditIdentity.ID == "" || a.duplicate || p.redditIdentityError {
+				return nil, false
+			}
+			redditIdentity = a.redditIdentity.ID
 		}
 		s.inFlight++
 		c := p.config
@@ -439,8 +454,11 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 		if kind == "x_read" {
 			c.ExpectedXStamp = stamp
 			c.ExpectedXIdentity = identity
+		} else if kind == "reddit_read" {
+			c.ExpectedRedditStamp = redditStamp
+			c.ExpectedRedditIdentity = redditIdentity
 		}
-		lease := &accountLease{id: "legacy", kind: kind, config: c, account: a, xStamp: stamp, xIdentity: identity}
+		lease := &accountLease{id: "legacy", kind: kind, config: c, account: a, xStamp: stamp, xIdentity: identity, redditStamp: redditStamp, redditIdentity: redditIdentity}
 		p.trackXLease(lease)
 		lease.config.AccountCooldown = p.cooldown(lease)
 		lease.config.AccountQuotaReset = p.quotaReset(lease)
@@ -465,12 +483,18 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 			continue
 		}
 		stamp := ""
+		redditStamp := ""
 		if kind == "x_read" {
 			if p.xReadyAt(a, now, operation...).After(now) {
 				continue
 			}
 			stamp = worker.XSessionStamp(a.spec.Path)
 			if stamp == "" || stamp != a.identity.Stamp || p.xGroupAvailable(a) == 0 {
+				continue
+			}
+		} else if kind == "reddit_read" {
+			redditStamp = worker.RedditSessionStamp(a.spec.Path)
+			if redditStamp == "" || redditStamp != a.redditIdentity.Stamp || a.redditIdentity.ID == "" || a.duplicate || p.redditIdentityError {
 				continue
 			}
 		}
@@ -481,11 +505,14 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 		c.LocalAccountID = a.spec.ID
 		if kind == "codex" {
 			c.CodexHome = a.spec.Path
-		} else {
+		} else if kind == "x_read" {
 			c.XSession = a.spec.Path
 			c.ExpectedXStamp, c.ExpectedXIdentity = stamp, a.identity.ID
+		} else if kind == "reddit_read" {
+			c.RedditSession = a.spec.Path
+			c.ExpectedRedditStamp, c.ExpectedRedditIdentity = redditStamp, a.redditIdentity.ID
 		}
-		lease := &accountLease{id: a.spec.ID, kind: kind, config: c, account: a, xStamp: stamp, xIdentity: a.identity.ID}
+		lease := &accountLease{id: a.spec.ID, kind: kind, config: c, account: a, xStamp: stamp, xIdentity: a.identity.ID, redditStamp: redditStamp, redditIdentity: a.redditIdentity.ID}
 		p.trackXLease(lease)
 		lease.config.AccountCooldown = p.cooldown(lease)
 		lease.config.AccountQuotaReset = p.quotaReset(lease)
@@ -567,6 +594,12 @@ func (p *servicePool) finishAccount(l *accountLease, code string) {
 		// describes this account's current path and exact valid contents.
 		p.refresh(time.Now())
 		if l.xStamp == "" || l.account.spec.Path != l.config.XSession || worker.XSessionStamp(l.account.spec.Path) != l.xStamp {
+			return
+		}
+	}
+	if l.kind == "reddit_read" && code == "auth_required" {
+		p.refresh(time.Now())
+		if l.redditStamp == "" || l.account.spec.Path != l.config.RedditSession || worker.RedditSessionStamp(l.account.spec.Path) != l.redditStamp {
 			return
 		}
 	}
@@ -720,6 +753,18 @@ func (p *servicePool) accountStatus() []accountStatus {
 			case a.duplicate:
 				state, capacity, lastError = "duplicate_account", 0, ""
 			}
+		} else if a.spec.Service == "reddit_read" && p.accountMode {
+			if a.redditIdentity.ID == "" {
+				capacity = 0
+			}
+			switch {
+			case p.redditIdentityError:
+				state, capacity, lastError = "unreachable", 0, "prover_error"
+			case a.redditIdentity.ID == "" && (state == "configured" || state == "ready"):
+				state, capacity, lastError = "identity_unverified", 0, ""
+			case a.duplicate:
+				state, capacity, lastError = "duplicate_account", 0, ""
+			}
 		}
 		if p.accountsError {
 			state, capacity, lastError = "unreachable", 0, "prover_error"
@@ -739,7 +784,11 @@ func (p *servicePool) accountStatus() []accountStatus {
 				state, capacity, restUntil = "exhausted", a.entry.inFlight, next.UTC()
 			}
 		}
-		out = append(out, accountStatus{ID: a.spec.ID, Service: a.spec.Service, State: state, Capacity: capacity, InFlight: a.entry.inFlight, LastError: lastError, RestUntil: restUntil, Username: a.identity.Username})
+		username := a.identity.Username
+		if a.spec.Service == "reddit_read" {
+			username = a.redditIdentity.Username
+		}
+		out = append(out, accountStatus{ID: a.spec.ID, Service: a.spec.Service, State: state, Capacity: capacity, InFlight: a.entry.inFlight, LastError: lastError, RestUntil: restUntil, Username: username})
 	}
 	return out
 }

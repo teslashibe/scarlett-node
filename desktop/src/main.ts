@@ -6,7 +6,7 @@ import { scheduleXLoginExpiry } from "./x-login-expiry.ts";
 import { accountRemovalConfirmation } from "./account-removal.ts";
 import { relayResumeConfirmation } from "./relay-resume.ts";
 import { failureNotice, updatedBanner, updateSummary, updateToast, validVersion, type UpdateAction, type UpdateStatus } from "./update.ts";
-import { availableXSlots, diagnosticsNote, localCapacity, renderDiagnostics, webPagesServed, xDiagnostics, type Diagnostics } from "./diagnostics.ts";
+import { availableNetworkSlots, diagnosticsNote, localCapacity, renderDiagnostics, webPagesServed, xDiagnostics, type Diagnostics } from "./diagnostics.ts";
 import {
   accountHealth,
   accountTitle,
@@ -22,6 +22,7 @@ import {
   drainingAccounts,
   journalNote,
   needsXReimport,
+  needsRedditReconnect,
   relayState,
   statusPredates,
   xProofModes,
@@ -96,6 +97,9 @@ let reimport: { id: string; id_before: string; capacity_before: string } | undef
 const reimported = new Map<string, number>();
 const REIMPORTED =
   "X account re-imported. The node checks the new login before it serves work";
+let redditReconnect: { id: string; id_before: string } | undefined;
+const REDDIT_RECONNECTED =
+  "Reddit account reconnected. The node checks the new login before it serves work";
 const setText = (el: HTMLElement, text: string) => {
   // Live regions re-announce on every write; only write changes.
   if (el.textContent !== text) el.textContent = text;
@@ -125,11 +129,11 @@ document.addEventListener("keydown", (event) => {
 }, true);
 function render(s: Snapshot) {
   snapshot = s;
-  const accounts = s.accounts.filter((a) => a.service === "x_read");
-  const draining = drainingAccounts(s).filter((a) => a.service === "x_read");
+  const accounts = s.accounts.filter((a) => a.service === "x_read" || a.service === "reddit_read");
+  const draining = drainingAccounts(s).filter((a) => a.service === "x_read" || a.service === "reddit_read");
   setText($("diagnostics-capacity"), localCapacity(s));
   setText($("metric-accounts"), s.accounts_available ? String(accounts.length) : "Unknown");
-  setText($("metric-capacity"), String(availableXSlots(s) ?? "Unknown"));
+  setText($("metric-capacity"), String(availableNetworkSlots(s) ?? "Unknown"));
   setText($("metric-jobs"), String(s.observation?.in_flight ?? "Unknown"));
   setText($("metric-pending"), String(s.observation?.unresolved_attempts ?? "Unknown"));
   setMetric("metric-web", webServing(s));
@@ -220,6 +224,8 @@ function render(s: Snapshot) {
     : "";
   if (reimport && !s.accounts.some((a) => a.service === "x_read" && a.id === reimport?.id))
     endReimport();
+  if (redditReconnect && !s.accounts.some((a) => a.service === "reddit_read" && a.id === redditReconnect?.id))
+    endRedditReconnect();
   for (const [id, at] of reimported)
     if (!statusPredates(s, at)) reimported.delete(id);
   // Rows are rebuilt off-screen and swapped in only when they changed, so the
@@ -234,29 +240,31 @@ function render(s: Snapshot) {
     const mark = document.createElement("span");
     mark.className = "provider-mark";
     mark.setAttribute("aria-hidden", "true");
-    mark.textContent = a.service === "x_read" ? "X" : "C";
+    mark.textContent = a.service === "x_read" ? "X" : a.service === "reddit_read" ? "R" : "C";
     const title = document.createElement("strong");
     title.id = `account-${a.service}-${a.id}`;
     title.textContent = accountTitle(s, a);
     const state = document.createElement("p");
     const waiting = a.service === "x_read" && reimported.has(a.id);
-    const expired = !waiting && needsXReimport(s, a);
+    const expiredX = !waiting && needsXReimport(s, a);
+    const expiredReddit = needsRedditReconnect(s, a);
+    const jobLimit = a.service === "x_read" ? "one X job at a time" : a.service === "reddit_read" ? "one Reddit job at a time" : `limit ${a.concurrency}`;
     state.textContent = waiting
       ? `Re-imported · waiting for the node to check the new login · one X job at a time`
-      : expired
+      : expiredX || expiredReddit
         ? accountHealth(s, a)
-        : `${accountHealth(s, a)} · ${a.service === "x_read" ? "one X job at a time" : `limit ${a.concurrency}`}`;
+        : `${accountHealth(s, a)} · ${jobLimit}`;
     text.append(title, state);
     const actions = document.createElement("div");
     actions.className = "actions";
-    if (expired) {
+    if (expiredX || expiredReddit) {
       const again = document.createElement("button");
       again.type = "button";
-      again.textContent = "Import X account again";
+      again.textContent = expiredReddit ? "Reconnect Reddit account" : "Import X account again";
       // Several rows can offer this; the row title tells them apart.
       again.setAttribute("aria-describedby", title.id);
       again.disabled = busy;
-      again.addEventListener("click", () => startReimport(a));
+      again.addEventListener("click", () => expiredReddit ? startRedditReconnect(a) : startReimport(a));
       actions.append(again);
     }
     const remove = document.createElement("button");
@@ -284,19 +292,24 @@ function render(s: Snapshot) {
     const row = document.createElement("div");
     row.className = "account-row";
     const text = document.createElement("p");
-    text.textContent = `${health.service === "codex" ? "Codex" : "X"} · ${health.id} · removed from new work · ${health.in_flight ?? 0} jobs finishing`;
+    text.textContent = `${health.service === "codex" ? "Codex" : health.service === "reddit_read" ? "Reddit" : "X"} · ${health.id} · removed from new work · ${health.in_flight ?? 0} jobs finishing`;
     row.append(text);
     rows.append(row);
   }
   if (rows.innerHTML !== $("accounts").innerHTML)
     $("accounts").replaceChildren(...rows.childNodes);
+  const xCount = accounts.filter((a) => a.service === "x_read").length;
+  const redditCount = accounts.filter((a) => a.service === "reddit_read").length;
   $("account-note").textContent = s.accounts_available
-    ? `${accounts.length} local X ${accounts.length === 1 ? "account" : "accounts"}`
+    ? `${xCount} X · ${redditCount} Reddit accounts`
     : "Unavailable in this node build";
   $("codex-form")
     .querySelector("button[type=submit]")!
     .toggleAttribute("disabled", busy || !canConnectCodex(s));
   $("x-form")
+    .querySelector("button[type=submit]")!
+    .toggleAttribute("disabled", busy || !s.accounts_available);
+  $("reddit-form")
     .querySelector("button[type=submit]")!
     .toggleAttribute("disabled", busy || !s.accounts_available);
   $("cancel-login").hidden = !s.login_pending;
@@ -585,6 +598,25 @@ $("x-form").addEventListener("submit", (event) => {
     "X account connected locally",
   );
 });
+$("reddit-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const id = $<HTMLInputElement>("reddit-id").value.trim();
+  const input = $<HTMLTextAreaElement>("reddit-session");
+  const session = input.value;
+  input.value = "";
+  if (redditReconnect) {
+    const target = redditReconnect.id;
+    void act(async () => {
+      await api.reconnectReddit(target, session);
+      endRedditReconnect();
+    }, REDDIT_RECONNECTED);
+    return;
+  }
+  void act(
+    () => api.connectReddit(id, Number($<HTMLInputElement>("reddit-capacity").value), session),
+    "Reddit account verified and saved on this device",
+  );
+});
 for (const action of ["connect", "cancel", "disconnect"] as const) {
   $("claude-" + action).addEventListener("click", () => {
     void act(() => api.claude(action), action === "connect" ? "Finish Claude login in your browser" : action === "cancel" ? "Claude login cancelled" : "Claude disconnected locally");
@@ -623,7 +655,7 @@ $("api-hide-key").addEventListener("click", hideLocalKey);
 window.addEventListener("blur", hideLocalKey);
 window.addEventListener("pagehide", () => {
   hideLocalKey();
-  for (const id of ["pair-code", "x-token", "x-ct0", "claude-key"])
+  for (const id of ["pair-code", "x-token", "x-ct0", "reddit-session", "claude-key"])
     $<HTMLInputElement>(id).value = "";
 });
 async function loadPreferences() {
@@ -805,6 +837,36 @@ function finishReimport(id: string) {
   reimported.set(id, Date.now());
   endReimport();
 }
+function startRedditReconnect(a: Account) {
+  const id = $<HTMLInputElement>("reddit-id");
+  if (!redditReconnect) redditReconnect = { id: a.id, id_before: id.value };
+  else redditReconnect.id = a.id;
+  id.value = a.id;
+  id.readOnly = true;
+  id.classList.add("locked");
+  $("reddit-reconnect-title").textContent = `Reconnect Reddit · ${a.id}`;
+  $("reddit-reconnect").hidden = false;
+  revealControl($("reddit-form"));
+  $("reddit-form").scrollIntoView({ block: "start" });
+  $<HTMLTextAreaElement>("reddit-session").focus();
+  if (snapshot) render(snapshot);
+}
+function endRedditReconnect() {
+  if (!redditReconnect) return;
+  const id = $<HTMLInputElement>("reddit-id");
+  id.readOnly = false;
+  id.value = redditReconnect.id_before;
+  id.classList.remove("locked");
+  redditReconnect = undefined;
+  $("reddit-reconnect").hidden = true;
+}
+$("reddit-reconnect-cancel").addEventListener("click", () => {
+  const id = redditReconnect?.id;
+  endRedditReconnect();
+  if (snapshot) render(snapshot);
+  const origin = $("accounts").querySelector<HTMLButtonElement>(`button[aria-describedby="account-reddit_read-${id}"]`);
+  (origin ?? $("reddit-id")).focus();
+});
 $("x-reimport-cancel").addEventListener("click", () => {
   const id = reimport?.id;
   endReimport();

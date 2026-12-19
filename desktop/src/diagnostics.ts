@@ -128,6 +128,19 @@ export function availableXSlots(s: Snapshot): number | undefined {
       ? 0
       : Math.max(0, x.capacity - x.in_flight);
 }
+export function availableRedditSlots(s: Snapshot): number | undefined {
+  const reddit = s.observation?.services?.find((v) => v.kind === "reddit_read");
+  return reddit?.capacity === undefined || reddit.in_flight === undefined || reddit.state === undefined || s.observation?.state === undefined
+    ? undefined
+    : s.observation.state !== "running" || s.observation.drain_requested || (reddit.state !== "configured" && reddit.state !== "ready")
+      ? 0
+      : Math.max(0, reddit.capacity - reddit.in_flight);
+}
+export function availableNetworkSlots(s: Snapshot): number | undefined {
+  const x = availableXSlots(s);
+  const reddit = availableRedditSlots(s);
+  return x === undefined && reddit === undefined ? undefined : (x ?? 0) + (reddit ?? 0);
+}
 export function localCapacity(s: Snapshot): string {
   const verified = s.observation?.accounts?.filter((a) => a.service === "x_read" && a.state !== "duplicate_account" && a.state !== "identity_unverified" && a.state !== "draining");
   const verifiedCount = verified?.every((a) => a.username) ? new Set(verified.map((a) => a.username!.toLowerCase())).size : undefined;
@@ -135,7 +148,11 @@ export function localCapacity(s: Snapshot): string {
   const capacity = availableXSlots(s) ?? "Unknown";
   const count = (n: number | "Unknown", singular: string) => `${n} ${singular}${n === 1 ? "" : "s"}`;
   const journal = journalNote(s);
-  return `${count(s.accounts.filter((a) => a.service === "x_read").length, "saved account")} · ${count(verifiedCount ?? "Unknown", "verified X account")} · ${count(capacity, "available X slot")} · ${count(s.observation?.in_flight ?? "Unknown", "job")} in flight${journal ? ` · ${journal}` : ""}${next?.length ? ` · earliest cooldown end ${clockTime(new Date(Math.min(...next)).toISOString())}` : ""}${s.observation?.updated_at ? ` · status ${clockTime(s.observation.updated_at)}` : ""}`;
+  const savedReddit = s.accounts.filter((a) => a.service === "reddit_read").length;
+  const redditVerified = s.observation?.accounts?.filter((a) => a.service === "reddit_read" && a.state !== "duplicate_account" && a.state !== "identity_unverified" && a.state !== "draining");
+  const redditVerifiedCount = redditVerified?.every((a) => a.username) ? new Set(redditVerified.map((a) => a.username!.toLowerCase())).size : undefined;
+  const redditText = savedReddit > 0 ? ` · ${count(savedReddit, "saved Reddit account")} · ${count(redditVerifiedCount ?? "Unknown", "verified Reddit account")} · ${count(availableRedditSlots(s) ?? "Unknown", "available Reddit slot")}` : "";
+  return `${count(s.accounts.filter((a) => a.service === "x_read").length, "saved account")} · ${count(verifiedCount ?? "Unknown", "verified X account")} · ${count(capacity, "available X slot")}${redditText} · ${count(s.observation?.in_flight ?? "Unknown", "job")} in flight${journal ? ` · ${journal}` : ""}${next?.length ? ` · earliest cooldown end ${clockTime(new Date(Math.min(...next)).toISOString())}` : ""}${s.observation?.updated_at ? ` · status ${clockTime(s.observation.updated_at)}` : ""}`;
 }
 
 // Helper times start inside each helper process. They are never placed on the

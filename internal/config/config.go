@@ -60,10 +60,13 @@ type Config struct {
 	AccountReady      func(string) bool   // final selected-account check before funded acceptance
 	LocalAccountID    string              // private attempt identity; never sent to the coordinator
 	XSession          string
-	// Accepted X leases pin private credentials and verified provider identity.
+	RedditSession     string
+	// Accepted X and Reddit leases pin private credentials and verified provider identity.
 	// These values never enter coordinator reports or local public status.
-	ExpectedXStamp    string
-	ExpectedXIdentity string
+	ExpectedXStamp         string
+	ExpectedXIdentity      string
+	ExpectedRedditStamp    string
+	ExpectedRedditIdentity string
 	// XRelay lets this node take X jobs proven by keyed relay, where the
 	// verifier holds the TLS session keys. On by default: relay cuts a node's
 	// upload per read from tens of megabytes to tens of kilobytes, and the
@@ -72,10 +75,11 @@ type Config struct {
 	XRelay bool
 	// XRefresh is how often a warm X client's transaction-ID material is
 	// rebuilt in the background (SCARLETT_X_REFRESH_SECONDS; default 30 min).
-	XRefresh         time.Duration
-	XPacingMode      string // conservative (default) or opt-in quota_budget
-	CodexConcurrency int
-	XConcurrency     int
+	XRefresh          time.Duration
+	XPacingMode       string // conservative (default) or opt-in quota_budget
+	CodexConcurrency  int
+	XConcurrency      int
+	RedditConcurrency int
 	// Optional per-authenticated-X-account ceiling; zero uses the account
 	// registry limit. Desktop pins this to one while allowing distinct accounts.
 	XAccountConcurrency int
@@ -101,6 +105,9 @@ type Config struct {
 	// sees the proxy's addresses instead of this machine's. Credentials stay
 	// on this node and never enter a lease or report.
 	XEgressProxy *WebProxy
+	// RedditEgressProxy is the sticky proxy used for Reddit sessions that do
+	// not already carry their saved proxy affinity.
+	RedditEgressProxy *WebProxy
 	// WebBrowser turns on the browser tier for web jobs in browser mode
 	// (SCARLETT_WEB_BROWSER on|off). It is on by default with web on macOS
 	// and Linux and off by default on Windows in this release.
@@ -216,6 +223,7 @@ func Load() (Config, error) {
 	}
 	if c.Executor == ExecutorServices {
 		c.XSession = os.Getenv("SCARLETT_X_SESSION")
+		c.RedditSession = os.Getenv("SCARLETT_REDDIT_SESSION")
 		c.XPacingMode = strings.TrimSpace(os.Getenv("SCARLETT_X_PACING_MODE"))
 		if c.XPacingMode == "" {
 			c.XPacingMode = "conservative"
@@ -243,7 +251,7 @@ func Load() (Config, error) {
 			c.AccountsFile = filepath.Join(c.StateDir, "accounts.json")
 		}
 		c.Services = strings.Split(os.Getenv("SCARLETT_SERVICES"), ",")
-		c.CodexConcurrency, c.XConcurrency, c.XAccountConcurrency, c.WebConcurrency = 1, 1, 32, 4
+		c.CodexConcurrency, c.XConcurrency, c.RedditConcurrency, c.XAccountConcurrency, c.WebConcurrency = 1, 1, 1, 32, 4
 		if raw := os.Getenv("SCARLETT_WEB_EGRESS_PROXY"); raw != "" {
 			proxy, err := ParseWebProxy(raw)
 			if err != nil {
@@ -270,7 +278,20 @@ func Load() (Config, error) {
 			}
 			c.XEgressProxy = proxy
 		}
-		concurrency := map[string]*int{"SCARLETT_CODEX_CONCURRENCY": &c.CodexConcurrency, "SCARLETT_X_CONCURRENCY": &c.XConcurrency, "SCARLETT_X_ACCOUNT_CONCURRENCY": &c.XAccountConcurrency, "SCARLETT_WEB_CONCURRENCY": &c.WebConcurrency}
+		if raw := os.Getenv("SCARLETT_REDDIT_EGRESS_PROXY"); raw != "" {
+			proxy, err := parseRedditProxy(raw)
+			if err != nil {
+				return c, err
+			}
+			c.RedditEgressProxy = proxy
+		} else if raw := privateProxyFile(c.StateDir, "reddit-egress-proxy"); raw != "" {
+			proxy, err := parseRedditProxy(raw)
+			if err != nil {
+				return c, errors.New("invalid state-dir Reddit egress proxy file; use (http|socks5)://[user:pass@]host:port")
+			}
+			c.RedditEgressProxy = proxy
+		}
+		concurrency := map[string]*int{"SCARLETT_CODEX_CONCURRENCY": &c.CodexConcurrency, "SCARLETT_X_CONCURRENCY": &c.XConcurrency, "SCARLETT_REDDIT_CONCURRENCY": &c.RedditConcurrency, "SCARLETT_X_ACCOUNT_CONCURRENCY": &c.XAccountConcurrency, "SCARLETT_WEB_CONCURRENCY": &c.WebConcurrency}
 		// auto hands web to the adaptive limit; its ceiling is the slot count.
 		if strings.ToLower(strings.TrimSpace(os.Getenv("SCARLETT_WEB_CONCURRENCY"))) == "auto" {
 			c.WebConcurrencyAuto, c.WebConcurrency = true, WebAutoMax
@@ -297,6 +318,8 @@ func Load() (Config, error) {
 		return c, errors.New("SCARLETT_WEB_EGRESS_PROXY requires services executor")
 	} else if os.Getenv("SCARLETT_X_EGRESS_PROXY") != "" {
 		return c, errors.New("SCARLETT_X_EGRESS_PROXY requires services executor")
+	} else if os.Getenv("SCARLETT_REDDIT_EGRESS_PROXY") != "" {
+		return c, errors.New("SCARLETT_REDDIT_EGRESS_PROXY requires services executor")
 	} else if os.Getenv("SCARLETT_WEB_BROWSER") != "" || os.Getenv("SCARLETT_WEB_BROWSER_CONCURRENCY") != "" || os.Getenv("SCARLETT_WEB_BROWSER_IDLE_SECONDS") != "" {
 		return c, errors.New("SCARLETT_WEB_BROWSER settings require services executor")
 	} else if anySolverSetting() {
@@ -407,15 +430,18 @@ func (c Config) Validate() error {
 		if c.XPacingMode != "" && c.XPacingMode != "conservative" && c.XPacingMode != "quota_budget" {
 			return errors.New("invalid SCARLETT_X_PACING_MODE")
 		}
-		if c.LocalFixture || len(c.Services) < 1 || len(c.Services) > 3 || c.CodexConcurrency < 1 || c.CodexConcurrency > 32 || c.XConcurrency < 1 || c.XConcurrency > 32 || c.XAccountConcurrency < 0 || c.XAccountConcurrency > 32 || c.WebConcurrency < 0 || c.WebConcurrency > 32 {
+		if c.LocalFixture || len(c.Services) < 1 || len(c.Services) > 4 || c.CodexConcurrency < 1 || c.CodexConcurrency > 32 || c.XConcurrency < 1 || c.XConcurrency > 32 || c.XAccountConcurrency < 0 || c.XAccountConcurrency > 32 || c.WebConcurrency < 0 || c.WebConcurrency > 32 {
 			return errors.New("invalid independent service configuration")
 		}
 		seen := map[string]bool{}
 		for _, kind := range c.Services {
-			if (kind != "codex" && kind != "x_read" && kind != "web") || seen[kind] {
-				return errors.New("SCARLETT_SERVICES must select one or more of codex, x_read and web")
+			if (kind != "codex" && kind != "x_read" && kind != "reddit_read" && kind != "web") || seen[kind] {
+				return errors.New("SCARLETT_SERVICES must select one or more of codex, x_read, reddit_read and web")
 			}
 			seen[kind] = true
+		}
+		if seen["reddit_read"] && (c.RedditConcurrency < 1 || c.RedditConcurrency > 32) {
+			return errors.New("invalid independent service configuration")
 		}
 		if seen["web"] && c.WebConcurrency < 1 || c.WebConcurrencyAuto && c.WebConcurrency != WebAutoMax {
 			return errors.New("invalid independent service configuration")
@@ -429,6 +455,12 @@ func (c Config) Validate() error {
 		if c.XEgressProxy != nil && !seen["x_read"] {
 			return errors.New("SCARLETT_X_EGRESS_PROXY requires x_read in SCARLETT_SERVICES")
 		}
+		if c.RedditEgressProxy != nil && !c.RedditEgressProxy.valid() {
+			return errors.New("invalid SCARLETT_REDDIT_EGRESS_PROXY")
+		}
+		if c.RedditEgressProxy != nil && !seen["reddit_read"] {
+			return errors.New("SCARLETT_REDDIT_EGRESS_PROXY requires reddit_read in SCARLETT_SERVICES")
+		}
 		if c.WebBrowserConcurrency < 0 || c.WebBrowserConcurrency > 4 || c.WebBrowser && c.WebBrowserConcurrency > c.WebConcurrency || c.WebBrowserIdle != 0 && (c.WebBrowserIdle < 30*time.Second || c.WebBrowserIdle > time.Hour) {
 			return errors.New("invalid web browser configuration")
 		}
@@ -438,7 +470,7 @@ func (c Config) Validate() error {
 		if c.AccountsRequired && c.AccountsFile == "" || !filepath.IsAbs(c.AccountsFile) && c.AccountsFile != "" {
 			return errors.New("accounts file must be absolute")
 		}
-		if c.AccountsFile == "" && (seen["codex"] && !filepath.IsAbs(c.CodexHome) || seen["x_read"] && !filepath.IsAbs(c.XSession)) {
+		if c.AccountsFile == "" && (seen["codex"] && !filepath.IsAbs(c.CodexHome) || seen["x_read"] && !filepath.IsAbs(c.XSession) || seen["reddit_read"] && !filepath.IsAbs(c.RedditSession)) {
 			return errors.New("services need absolute local credential paths")
 		}
 	}
@@ -597,6 +629,24 @@ func parseXProxy(raw string) (*WebProxy, error) {
 	return parseProxy(raw, "SCARLETT_X_EGRESS_PROXY", true)
 }
 
+func parseRedditProxy(raw string) (*WebProxy, error) {
+	return parseProxy(raw, "SCARLETT_REDDIT_EGRESS_PROXY", true)
+}
+
+// RedditEgressProxyURL resolves a Reddit account's sticky proxy for account
+// verification, which runs separately from the node's full run configuration.
+func RedditEgressProxyURL(stateDir, accountID string) string {
+	raw := os.Getenv("SCARLETT_REDDIT_EGRESS_PROXY")
+	if raw == "" {
+		raw = privateProxyFile(stateDir, "reddit-egress-proxy")
+	}
+	proxy, err := parseRedditProxy(raw)
+	if err != nil {
+		return ""
+	}
+	return proxy.ForRedditAccount(accountID).URL()
+}
+
 // XEgressProxyURL resolves the proxy for the separate browser-login command,
 // which has the state directory but does not load the node's full run config.
 // Invalid or absent settings produce no proxy here; `run` still rejects an
@@ -669,6 +719,17 @@ func (p *WebProxy) URL() string {
 // each account's exit across login, warm-up and proofs while spreading accounts
 // over distinct residential addresses. Other proxies pass through unchanged.
 func (p *WebProxy) ForAccount(accountID string) *WebProxy {
+	return p.forNumberedAccount(accountID, 'x')
+}
+
+// ForRedditAccount is the Reddit equivalent of ForAccount. r01 through r100
+// select consecutive endpoints from the Reddit block, which starts at Webshare
+// ID 994526 immediately after the ten X endpoints; other IDs use a stable hash.
+func (p *WebProxy) ForRedditAccount(accountID string) *WebProxy {
+	return p.forNumberedAccount(accountID, 'r')
+}
+
+func (p *WebProxy) forNumberedAccount(accountID string, prefix byte) *WebProxy {
 	if p == nil || p.Scheme != "socks5" || p.Host != "p.webshare.io" || p.Port != 1080 || p.Authorization == "" {
 		return p
 	}
@@ -686,7 +747,7 @@ func (p *WebProxy) ForAccount(accountID string) *WebProxy {
 		return p
 	}
 	index := -1
-	if len(accountID) >= 2 && len(accountID) <= 4 && accountID[0] == 'x' {
+	if len(accountID) >= 2 && len(accountID) <= 4 && accountID[0] == prefix {
 		if n, err := strconv.Atoi(accountID[1:]); err == nil && n >= 1 && n <= 100 {
 			index = n - 1
 		}

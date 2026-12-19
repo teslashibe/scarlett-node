@@ -29,6 +29,10 @@ export const api = {
     invoke<void>("control_node", { action }),
   connectX: (id: string, concurrency: number, authToken: string, ct0: string) =>
     invoke<void>("connect_x", { id, concurrency, authToken, ct0 }),
+  connectReddit: (id: string, concurrency: number, session: string) =>
+    invoke<void>("connect_reddit", { id, concurrency, session }),
+  reconnectReddit: (id: string, session: string) =>
+    invoke<void>("reconnect_reddit", { id, session }),
   startXLogin: (id: string, concurrency: number, reconnect: boolean, username: string, password: string) =>
     invoke<XLoginStatus>("start_x_login", { id, concurrency, reconnect, username, password }),
   continueXLogin: (id: string, challengeId: string, code: string) =>

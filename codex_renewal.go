@@ -154,7 +154,7 @@ func (p *servicePool) renewCodexStep(ctx context.Context, now time.Time) <-chan 
 			// A rejection never runs provider work on any profile.
 		case record.ProviderService == "codex" && validAccountID(record.ProviderAccountID):
 			blocked[record.ProviderAccountID] = true
-		case record.ProviderService == "x_read" && validAccountID(record.ProviderAccountID):
+		case (record.ProviderService == "x_read" || record.ProviderService == "reddit_read") && validAccountID(record.ProviderAccountID):
 		case record.ProviderService == "web" && record.ProviderAccountID == "web":
 			// Web runs no provider credential.
 		default:

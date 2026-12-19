@@ -111,10 +111,10 @@ func TestOpenAPIDescribesWeb(t *testing.T) {
 		return out
 	}
 	schemas := get(spec["components"], "schemas")
-	if get(schemas, "Heartbeat", "properties", "capacity", "maximum") != 96 || get(schemas, "Heartbeat", "properties", "services", "maxItems") != 3 {
+	if get(schemas, "Heartbeat", "properties", "capacity", "maximum") != 128 || get(schemas, "Heartbeat", "properties", "services", "maxItems") != 4 {
 		t.Fatal("heartbeat limits")
 	}
-	if !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "kind", "enum")), []string{"codex", "x_read", "web"}) || !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "egress", "enum")), []string{"direct", "proxy"}) {
+	if !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "kind", "enum")), []string{"codex", "x_read", "reddit_read", "web"}) || !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "egress", "enum")), []string{"direct", "proxy"}) {
 		t.Fatal("service kinds or egress")
 	}
 	if !slices.Contains(strs(get(schemas, "Lease", "properties", "service_type", "enum")), "web") || get(schemas, "Lease", "properties", "web_request", "$ref") != "#/components/schemas/WebRequest" || get(schemas, "Lease", "properties", "web_payload", "$ref") != "#/components/schemas/WebPayload" {

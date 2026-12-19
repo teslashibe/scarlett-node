@@ -19,7 +19,7 @@ func (p *servicePool) refreshXRecovery() {
 		if record.NoProvider {
 			continue
 		}
-		if record.ProviderService == "codex" || record.ProviderService == "web" {
+		if record.ProviderService == "codex" || record.ProviderService == "reddit_read" || record.ProviderService == "web" {
 			continue
 		}
 		if record.ProviderService != "x_read" || record.ProviderAccountID == "" {

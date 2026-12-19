@@ -7,7 +7,7 @@ export const WEB_BROWSER_CONCURRENCY_CHOICES = [0, 1, 2, 3, 4] as const;
 export function validWebBrowserConcurrency(n: number): boolean { return (WEB_BROWSER_CONCURRENCY_CHOICES as readonly number[]).includes(n); }
 export type Account = {
   id: string;
-  service: "codex" | "x_read";
+  service: "codex" | "x_read" | "reddit_read";
   concurrency: number;
   username?: string;
 };
@@ -104,8 +104,8 @@ export const errorMessage = (code: unknown): string =>
     runtime_unavailable: "The node or proof helper is missing from this build",
     accounts_unavailable:
       "This node build does not support account management yet",
-    identity_mismatch: "This login belongs to a different X account. Add it as a new account",
-    duplicate_account: "This X account is already connected under another local name. Use the existing entry, or remove it before adding a new name",
+    identity_mismatch: "This login belongs to a different account. Add it as a new account",
+    duplicate_account: "This account is already connected under another local name. Use the existing entry, or remove it before adding a new name",
     account_limit: `Remove a Codex account first. Up to ${MAX_CODEX_ACCOUNTS} Codex accounts are supported on this device`,
     cli_unavailable:
       "The bundled Codex runtime is missing or incompatible",
@@ -164,13 +164,13 @@ export function webServingSaved(enabled: boolean, running: boolean): string {
 // so the copy must not say an X account is needed to earn.
 export function accountsEmptyText(s: Snapshot): string {
   return s.web_enabled === true
-    ? "Web pages need no account. Connect an X account to serve X jobs too"
-    : "Connect an X account to start serving work";
+    ? "Web pages need no account. Connect an X or Reddit account to serve network jobs too"
+    : "Connect an X or Reddit account to start serving work";
 }
 export function servingNote(s: Snapshot): string {
   return s.web_enabled === true
-    ? "Serve web pages, and X network jobs with the accounts connected to this device"
-    : "Serve X network jobs with the accounts connected to this device";
+    ? "Serve web pages, and X and Reddit jobs with the accounts connected to this device"
+    : "Serve X and Reddit jobs with the accounts connected to this device";
 }
 // One tile in the activity rows: a short value and the note under it.
 export type Metric = { value: string; note: string };
@@ -368,18 +368,29 @@ const X_STATES: Record<string, string> = {
   identity_unverified: "X identity not verified · waiting for a login check",
   duplicate_account: "Duplicate X account · shares quota with another entry · remove this local entry",
 };
+export const REDDIT_SESSION_EXPIRED =
+  "Reddit session expired or revoked. Reconnect the account";
+const REDDIT_STATES: Record<string, string> = {
+  configured: "Warming up · checking login",
+  auth_required: REDDIT_SESSION_EXPIRED,
+  identity_unverified: "Reddit identity not verified · waiting for a login check",
+  duplicate_account: "Duplicate Reddit account · shares quota with another entry · remove this local entry",
+};
 export function accountTitle(s: Snapshot, a: Account): string {
-  if (a.service !== "x_read") return `Codex · ${a.id}`;
+  if (a.service === "codex") return `Codex · ${a.id}`;
+  const provider = a.service === "reddit_read" ? "Reddit" : "X";
   const username = a.username ?? observedHealth(s, a)?.username;
-  return username ? `X · @${username} · ${a.id}` : `X · ${a.id}`;
+  return username ? `${provider} · @${username} · ${a.id}` : `${provider} · ${a.id}`;
 }
 export function accountHealth(s: Snapshot, a: Account): string {
   const state = observedHealth(s, a)?.state;
   if (!state) return "Configured · access not verified";
   // A stopped node or stale status is not checking anything.
-  if (a.service === "x_read" && state === "configured" && !nodeLive(s))
+  if ((a.service === "x_read" || a.service === "reddit_read") && state === "configured" && !nodeLive(s))
     return "Configured · access not verified";
-  return (a.service === "x_read" && X_STATES[state]) || state.replaceAll("_", " ");
+  if (a.service === "x_read") return X_STATES[state] || state.replaceAll("_", " ");
+  if (a.service === "reddit_read") return REDDIT_STATES[state] || state.replaceAll("_", " ");
+  return state.replaceAll("_", " ");
 }
 // The node wrote this status recently and is still running.
 function nodeLive(s: Snapshot): boolean {
@@ -408,6 +419,9 @@ export function updateNotice(s: Snapshot): UpdateNotice | null {
 }
 export function needsXReimport(s: Snapshot, a: Account): boolean {
   return a.service === "x_read" && observedHealth(s, a)?.state === "auth_required";
+}
+export function needsRedditReconnect(s: Snapshot, a: Account): boolean {
+  return a.service === "reddit_read" && observedHealth(s, a)?.state === "auth_required";
 }
 // The node has not written a status since `since` (ms), so its account states
 // predate whatever changed then, such as a re-imported X session.
@@ -448,5 +462,5 @@ export function xLoginMessage(result: XLoginStatus): string {
  if (result.status === "updated") return "X account verified and saved on this device";
  if (result.status === "cancelled") return "X login cancelled";
  if (result.status === "pending") return `Enter the verification code${result.destination ? ` sent to ${result.destination}` : ""}. This login expires at ${new Date(result.expires_at || "").toLocaleTimeString()}`;
- return ({restart_login:"This login expired or was restarted. Start a new login",cooldown:`X requested a cooldown${result.retry_after ? ` of ${result.retry_after} seconds` : ""}. Wait before starting another login`,verification_failed:"X could not verify the requested account. Your saved session was kept",account_changed:"The account changed during login. Your saved session was kept",duplicate_account:errorMessage("duplicate_account"),identity_mismatch:errorMessage("identity_mismatch"),runtime_unavailable:"Browser login is unavailable in this build. Use browser import or cookie paste",login_busy:"Another X login is already running",invalid_input:"Check the local account ID, username and verification code"} as Record<string,string>)[result.code || ""] || "X login could not finish. Your saved session was kept";
+ return ({restart_login:"This login expired or was restarted. Start a new login",cooldown:`X requested a cooldown${result.retry_after ? ` of ${result.retry_after} seconds` : ""}. Wait before starting another login`,verification_failed:"X could not verify the requested account. Your saved session was kept",account_changed:"The account changed during login. Your saved session was kept",duplicate_account:errorMessage("duplicate_account"),identity_mismatch:"This login belongs to a different X account. Add it as a new account",runtime_unavailable:"Browser login is unavailable in this build. Use browser import or cookie paste",login_busy:"Another X login is already running",invalid_input:"Check the local account ID, username and verification code"} as Record<string,string>)[result.code || ""] || "X login could not finish. Your saved session was kept";
 }
