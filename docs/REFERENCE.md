@@ -474,9 +474,11 @@ For desktop launches, where the app supplies no proxy environment, save each
 URL as one line in `web-egress-proxy` or `x-egress-proxy` in the node state
 directory. Each file must be a regular 0600 file owned by the operator. A
 missing or empty file means direct egress; an invalid or shared file is ignored
-by the login command and rejected by `run`. To request US-region web results
-and X exits, use the proxy provider's US endpoint or US rotating username, for
-example `http://user-us-rotate:password@proxy.example:8080`.
+by the login command and rejected by `run`. The two settings are independent.
+For example, use `http://user-rotate:password@proxy.example:8080` for global X
+rotation and `http://user-us-rotate:password@proxy.example:8080` for US-region
+web results. Each service can use a different provider, endpoint, region or
+rotation behavior by changing only its own URL.
 
 ## Browser tier
 

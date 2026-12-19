@@ -208,7 +208,7 @@ The node serves four public reads, the ones published in [`api/x-request-catalog
 
 The coordinator constructs the request; buyers cannot supply URLs, query IDs, feature flags, extra variables or an initial cursor. Only the values of the `auth_token`, `ct0` and `kdt` cookies and of `X-Csrf-Token` are hidden. Writes, other `x.com/i/api/` requests, other hosts and hidden response bytes are refused. Results are what X showed the node's account at that moment; the proof does not show that X returned everything that exists.
 
-Set `SCARLETT_X_EGRESS_PROXY=http://[user:pass@]host:port` to route X browser logins, session validation, bootstrap requests and both proof modes through a non-intercepting HTTP `CONNECT` proxy. Use a rotating residential endpoint when X should not see this machine's address. For a desktop-launched node, save the same URL alone in the private 0600 file `x-egress-proxy` inside the node state directory. The proxy sees only the tunnel to `x.com:443`; its address and credentials never enter jobs, proofs, logs or heartbeats.
+Set `SCARLETT_X_EGRESS_PROXY=http://[user:pass@]host:port` to route X browser logins, session validation, bootstrap requests and both proof modes through a non-intercepting HTTP `CONNECT` proxy. Use a rotating residential endpoint when X should not see this machine's address. X and web proxies are independent: a typical split is the provider's global rotating username for X and its US rotating username for web results. For a desktop-launched node, save the X URL alone in the private 0600 file `x-egress-proxy` inside the node state directory. The proxy sees only the tunnel to `x.com:443`; its address and credentials never enter jobs, proofs, logs or heartbeats.
 
 ### X proof modes
 
