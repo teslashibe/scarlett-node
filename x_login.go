@@ -124,6 +124,7 @@ type xLoginOperation struct {
 	request        xLoginMessage // Password/Code are never retained here.
 	operation      x.BrowserLoginOperation
 	pending        *x.BrowserLoginChallenge
+	proxyCloser    io.Closer
 	original       *providerAccount
 	prior          []byte
 	lock           *os.File
@@ -179,6 +180,10 @@ func (o *xLoginOperation) close() {
 	}
 	clear(o.prior)
 	o.prior = nil
+	if o.proxyCloser != nil {
+		_ = o.proxyCloser.Close()
+		o.proxyCloser = nil
+	}
 	o.original = nil
 	o.operation = x.BrowserLoginOperation{}
 	o.pending = nil
@@ -332,14 +337,26 @@ func (o *xLoginOperation) handle(ctx context.Context, m xLoginMessage) xLoginSta
 	// Fresh browser logins use the same X egress proxy as later reads. The
 	// verified session keeps this URL as affinity metadata; the warm client
 	// replaces it with the node's proof-aware proxy transport.
-	if proxyURL := config.XEgressProxyURL(o.dir, m.ID); proxyURL != "" {
+	proxyURL, proxyCloser, err := startXLoginForwardProxy(config.XEgressProxyURL(o.dir, m.ID))
+	if err != nil {
+		o.close()
+		return fail("login_failed")
+	}
+	o.proxyCloser = proxyCloser
+	if proxyURL != "" {
 		o.operation.ProxyURL = proxyURL
 		o.operation.ProxyLease = owner
 	}
 	if m.Reconnect {
 		var prior x.Session
 		if json.Unmarshal(o.prior, &prior) == nil && prior.Proxy != "" && o.operation.ProxyURL == "" {
-			o.operation.ProxyURL = prior.Proxy
+			proxyURL, proxyCloser, err := startXLoginForwardProxy(prior.Proxy)
+			if err != nil {
+				o.close()
+				return fail("login_failed")
+			}
+			o.proxyCloser = proxyCloser
+			o.operation.ProxyURL = proxyURL
 			o.operation.ProxyLease = owner
 		}
 	}
