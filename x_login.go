@@ -57,6 +57,7 @@ type xLoginStatus struct {
 }
 type xLoginBackend interface {
 	Start(context.Context, x.BrowserLoginRequest) (*x.BrowserLoginResult, error)
+	Harvest(context.Context, x.BrowserLoginOperation) (*x.BrowserLoginResult, error)
 	Continue(context.Context, x.BrowserLoginOperation, string, string) (*x.BrowserLoginResult, error)
 	Cancel(context.Context, x.BrowserLoginOperation) error
 }
@@ -100,6 +101,13 @@ func (b *lazyXLoginBackend) Start(ctx context.Context, r x.BrowserLoginRequest) 
 		return nil, err
 	}
 	return client.Start(ctx, r)
+}
+func (b *lazyXLoginBackend) Harvest(ctx context.Context, o x.BrowserLoginOperation) (*x.BrowserLoginResult, error) {
+	client, err := b.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return client.Harvest(ctx, o)
 }
 func (b *lazyXLoginBackend) Continue(ctx context.Context, o x.BrowserLoginOperation, id, code string) (*x.BrowserLoginResult, error) {
 	client, err := b.get(ctx)
@@ -362,6 +370,11 @@ func (o *xLoginOperation) handle(ctx context.Context, m xLoginMessage) xLoginSta
 	}
 	bounded, cancel := context.WithDeadline(ctx, o.deadline())
 	defer cancel()
+	// A previous browser login may already hold a valid session. Harvest it
+	// before spending another password attempt on X's anti-automation throttle.
+	if result, harvestErr := o.backend.Harvest(bounded, o.operation); harvestErr == nil && result != nil && result.Session != nil {
+		return o.finish(bounded, result, nil)
+	}
 	result, err := o.backend.Start(bounded, x.BrowserLoginRequest{Username: m.Username, Password: m.Password, Operation: o.operation})
 	return o.finish(bounded, result, err)
 }
