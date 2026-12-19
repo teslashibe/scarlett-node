@@ -596,10 +596,14 @@ fn parse_head(received: &[u8]) -> Result<Head> {
 /// Whether `received` already holds a whole response by its own framing. A
 /// response without chunking or a length is never complete.
 pub fn response_complete(received: &[u8]) -> bool {
+    response_complete_limit(received, MAX_BODY)
+}
+
+pub fn response_complete_limit(received: &[u8], max_body: usize) -> bool {
     let Ok(h) = parse_head(received) else { return false };
     let rest = &received[h.body_start..];
     if h.chunked {
-        dechunk(rest).is_ok()
+        dechunk(rest, max_body).is_ok()
     } else {
         h.length.is_some_and(|n| rest.len() >= n)
     }
@@ -607,10 +611,14 @@ pub fn response_complete(received: &[u8]) -> bool {
 
 /// Status and decoded body of a complete HTTP/1.1 response.
 pub fn response_body(received: &[u8]) -> Result<(u16, String)> {
+    response_body_limit(received, MAX_BODY)
+}
+
+pub fn response_body_limit(received: &[u8], max_body: usize) -> Result<(u16, String)> {
     let h = parse_head(received)?;
     let rest = &received[h.body_start..];
     let mut body = if h.chunked {
-        dechunk(rest)?
+        dechunk(rest, max_body)?
     } else if let Some(n) = h.length {
         rest.get(..n).context("response body is truncated")?.to_vec()
     } else {
@@ -619,16 +627,16 @@ pub fn response_body(received: &[u8]) -> Result<(u16, String)> {
     };
     if h.gzip {
         let mut plain = Vec::new();
-        flate2::read::GzDecoder::new(body.as_slice()).take(MAX_BODY as u64 + 1).read_to_end(&mut plain).context("bad gzip body")?;
+        flate2::read::GzDecoder::new(body.as_slice()).take(max_body as u64 + 1).read_to_end(&mut plain).context("bad gzip body")?;
         body = plain;
     }
-    if body.len() > MAX_BODY {
+    if body.len() > max_body {
         bail!("response body is too large");
     }
     Ok((h.status, String::from_utf8(body).context("response body is not UTF-8")?))
 }
 
-fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
+fn dechunk(mut data: &[u8], max_body: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let line_end = find(data, b"\r\n").context("truncated chunk size")?;
@@ -643,7 +651,7 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
         }
         out.extend_from_slice(data.get(..size).context("truncated chunk")?);
         data = data.get(size + 2..).context("truncated chunk")?;
-        if out.len() > MAX_BODY {
+        if out.len() > max_body {
             bail!("response body is too large");
         }
     }

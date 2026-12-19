@@ -45,7 +45,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use axum::{
     Json, Router,
     body::Body,
@@ -54,6 +53,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tlsn::{
@@ -72,6 +72,7 @@ use tokio_util::{compat::TokioAsyncReadCompatExt, io::ReaderStream};
 
 use crate::{
     policy::{self, Verified},
+    redditpolicy,
     relay::verifier::{Conn, Failure, HopClock, TimedOut, Timing, TokenWait, WebReader, web_session},
     verifier_store::{self, Record, Store},
     webpolicy::{self, Framer},
@@ -123,23 +124,7 @@ struct Config {
 
 impl Config {
     fn new(key: String, upstream: String, session_limit: Duration, limits: verifier_store::Limits, concurrency: usize, web_concurrency: usize, relay_tls: Arc<rustls::ClientConfig>) -> Self {
-        Self {
-            key,
-            upstream,
-            session_limit,
-            limits,
-            concurrency,
-            slots: Arc::new(tokio::sync::Semaphore::new(concurrency)),
-            relay_tls,
-            web_concurrency,
-            web_slots: Arc::new(tokio::sync::Semaphore::new(web_concurrency)),
-            web_timing: Timing::WEB,
-            busy_refusals: AtomicU64::new(0),
-            events: crate::verifier_events::Feed::new(),
-            pre_token: Arc::new(PreToken::new(PRE_TOKEN_LIMIT, PRE_TOKEN_PER_ADDRESS)),
-            token_wait: Duration::from_secs(10),
-            idle_wait: Duration::from_secs(60),
-        }
+        Self { key, upstream, session_limit, limits, concurrency, slots: Arc::new(tokio::sync::Semaphore::new(concurrency)), relay_tls, web_concurrency, web_slots: Arc::new(tokio::sync::Semaphore::new(web_concurrency)), web_timing: Timing::WEB, busy_refusals: AtomicU64::new(0), events: crate::verifier_events::Feed::new(), pre_token: Arc::new(PreToken::new(PRE_TOKEN_LIMIT, PRE_TOKEN_PER_ADDRESS)), token_wait: Duration::from_secs(10), idle_wait: Duration::from_secs(60) }
     }
 }
 
@@ -268,9 +253,51 @@ struct XRecord {
     duration_ms: u64,
 }
 
+#[derive(Clone)]
+enum ReadSpecs {
+    X(Arc<Vec<Spec>>, usize),
+    Reddit(Arc<Vec<redditpolicy::Spec>>, usize),
+}
+
+impl ReadSpecs {
+    fn len(&self) -> usize {
+        match self {
+            Self::X(specs, _) => specs.len(),
+            Self::Reddit(specs, _) => specs.len(),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        match self {
+            Self::X(_, attempts) | Self::Reddit(_, attempts) => *attempts,
+        }
+    }
+
+    fn outcome(&self, exchange: &Exchange) -> (bool, Vec<String>) {
+        match self {
+            Self::X(..) => xpolicy::outcome(exchange),
+            Self::Reddit(..) => redditpolicy::outcome(exchange),
+        }
+    }
+
+    fn assign(&self, done: &[(usize, &Exchange, &[String])], exchange: &Exchange) -> Result<usize> {
+        match self {
+            Self::X(specs, _) => xpolicy::assign(specs, done, exchange),
+            Self::Reddit(specs, _) => redditpolicy::assign(specs, done, exchange),
+        }
+    }
+
+    fn provider(&self) -> &'static str {
+        match self {
+            Self::X(..) => "X",
+            Self::Reddit(..) => "Reddit",
+        }
+    }
+}
+
 enum Kind {
     Codex,
-    X(Arc<Vec<Spec>>, ProofMode),
+    X(ReadSpecs, ProofMode),
     Web(Arc<webpolicy::Job>),
 }
 
@@ -359,17 +386,19 @@ fn kind(payload: &Value, durable: bool) -> Result<(Kind, Status)> {
             bail!("durable X jobs require 1-{MAX_DURABLE_X_EXCHANGES} exchanges with one attempt each");
         }
         let pending = (0..specs.len()).collect();
-        Ok((
-            Kind::X(Arc::new(specs), mode),
-            Status::XRead { remaining_attempts: max, complete: false, pending, exchanges: Vec::new(), rejections: Vec::new() },
-        ))
+        Ok((Kind::X(ReadSpecs::X(Arc::new(specs), max), mode), Status::XRead { remaining_attempts: max, complete: false, pending, exchanges: Vec::new(), rejections: Vec::new() }))
+    } else if payload["type"] == "reddit.read" {
+        let (specs, max) = redditpolicy::validate_job(payload)?;
+        let mode = redditpolicy::proof_mode(payload)?;
+        if durable && (specs.len() > MAX_DURABLE_X_EXCHANGES || max != 2 * specs.len()) {
+            bail!("durable Reddit jobs require 1-{MAX_DURABLE_X_EXCHANGES} exchanges with JSON and HTML attempts each");
+        }
+        let pending = (0..specs.len()).collect();
+        Ok((Kind::X(ReadSpecs::Reddit(Arc::new(specs), max), mode), Status::XRead { remaining_attempts: max, complete: false, pending, exchanges: Vec::new(), rejections: Vec::new() }))
     } else if payload["type"] == webpolicy::PAYLOAD_TYPE {
         let job = webpolicy::validate_job(payload)?;
         let sessions = job.max_redirects + 1;
-        Ok((
-            Kind::Web(Arc::new(job)),
-            Status::WebRead { remaining_sessions: sessions, complete: false, next_url: None, hops: Vec::new(), rejections: Vec::new(), rejection: None, body_released_at_ms: None },
-        ))
+        Ok((Kind::Web(Arc::new(job)), Status::WebRead { remaining_sessions: sessions, complete: false, next_url: None, hops: Vec::new(), rejections: Vec::new(), rejection: None, body_released_at_ms: None }))
     } else {
         policy::validate_job(payload)?;
         Ok((Kind::Codex, Status::Pending))
@@ -384,22 +413,17 @@ fn validate_receipt(kind: &Kind, status: &Status, in_flight: usize) -> Result<()
         (Kind::Codex, Status::Running) if in_flight == 1 => Ok(()),
         (_, Status::Rejected { .. } | Status::Expired) if in_flight == 0 => Ok(()),
         (Kind::X(specs, _), Status::XRead { remaining_attempts, complete, pending, exchanges, rejections }) => {
-            if remaining_attempts
-                .checked_add(exchanges.len())
-                .and_then(|n| n.checked_add(rejections.len()))
-                .and_then(|n| n.checked_add(in_flight))
-                != Some(specs.len())
-            {
-                bail!("invalid X receipt attempt count");
+            if remaining_attempts.checked_add(exchanges.len()).and_then(|n| n.checked_add(rejections.len())).and_then(|n| n.checked_add(in_flight)) != Some(specs.attempts()) {
+                bail!("invalid read receipt attempt count");
             }
             let mut done: Vec<(usize, &Exchange, &[String])> = Vec::new();
-            let cursors: Vec<Vec<String>> = exchanges.iter().map(|r| xpolicy::outcome(&r.exchange).1).collect();
+            let max_recv = match specs {
+                ReadSpecs::X(..) => MAX_RECV,
+                ReadSpecs::Reddit(..) => redditpolicy::MAX_RECV,
+            };
+            let cursors: Vec<Vec<String>> = exchanges.iter().map(|r| specs.outcome(&r.exchange).1).collect();
             for (record, cursors) in exchanges.iter().zip(&cursors) {
-                if record.index != xpolicy::assign(specs, &done, &record.exchange)?
-                    || record.fulfilled != xpolicy::outcome(&record.exchange).0
-                    || record.sent_bytes > MAX_SENT
-                    || record.received_bytes > MAX_RECV
-                {
+                if record.index != specs.assign(&done, &record.exchange)? || record.fulfilled != specs.outcome(&record.exchange).0 || record.sent_bytes > MAX_SENT || record.received_bytes > max_recv {
                     bail!("invalid X receipt exchange");
                 }
                 if record.fulfilled {
@@ -413,13 +437,7 @@ fn validate_receipt(kind: &Kind, status: &Status, in_flight: usize) -> Result<()
             Ok(())
         }
         (Kind::Web(job), Status::WebRead { remaining_sessions, complete, next_url, hops, rejections, rejection, body_released_at_ms }) => {
-            if in_flight > 1
-                || remaining_sessions.checked_add(hops.len()).and_then(|n| n.checked_add(rejections.len())).and_then(|n| n.checked_add(in_flight)) != Some(job.max_redirects + 1)
-                || rejections.len() > 1
-                || rejections.iter().any(|r| !WEB_REJECTIONS.contains(&r.as_str()))
-                || ((in_flight > 0 || *complete) && !rejections.is_empty())
-                || (in_flight > 0 && *complete)
-            {
+            if in_flight > 1 || remaining_sessions.checked_add(hops.len()).and_then(|n| n.checked_add(rejections.len())).and_then(|n| n.checked_add(in_flight)) != Some(job.max_redirects + 1) || rejections.len() > 1 || rejections.iter().any(|r| !WEB_REJECTIONS.contains(&r.as_str())) || ((in_flight > 0 || *complete) && !rejections.is_empty()) || (in_flight > 0 && *complete) {
                 bail!("invalid web receipt session count");
             }
             if rejection.as_ref().map(|r| r.reason.as_str()) != rejections.first().map(String::as_str) || rejection.as_ref().is_some_and(|r| r.entity_bytes > r.received_bytes) {
@@ -457,11 +475,7 @@ fn valid_web_hop(job: &webpolicy::Job, hop: &WebHop) -> Result<()> {
     // A browser job's hops say what the node sent, and only those; never a cookie value.
     let node_ok = match job.policy {
         webpolicy::Policy::Relay => hop.node_user_agent.is_none() && hop.node_cookie_names.is_none() && hop.node_cookie_sha256.is_none(),
-        webpolicy::Policy::Browser => {
-            hop.node_user_agent.as_deref().is_some_and(webpolicy::browser_user_agent)
-                && hop.node_cookie_names.as_deref().is_some_and(|names| webpolicy::allowed_cookie_names(names) && names.is_empty() == hop.node_cookie_sha256.is_none())
-                && hop.node_cookie_sha256.as_deref().is_none_or(hex)
-        }
+        webpolicy::Policy::Browser => hop.node_user_agent.as_deref().is_some_and(webpolicy::browser_user_agent) && hop.node_cookie_names.as_deref().is_some_and(|names| webpolicy::allowed_cookie_names(names) && names.is_empty() == hop.node_cookie_sha256.is_none()) && hop.node_cookie_sha256.as_deref().is_none_or(hex),
     };
     if !node_ok {
         bail!("invalid web receipt node headers");
@@ -517,9 +531,9 @@ impl Sessions {
                 }
                 token = None;
             }
-            if let Status::XRead { exchanges, .. } = &mut status {
+            if let (Kind::X(specs, _), Status::XRead { exchanges, .. }) = (&kind, &mut status) {
                 for record in exchanges.iter_mut().filter(|r| r.fulfilled) {
-                    record.cursors = xpolicy::outcome(&record.exchange).1;
+                    record.cursors = specs.outcome(&record.exchange).1;
                 }
             }
             let reusable = match &status {
@@ -536,18 +550,7 @@ impl Sessions {
             {
                 bail!("duplicate persisted verifier token");
             }
-            s.by_job.insert(
-                key.clone(),
-                Entry {
-                    payload: r.payload,
-                    kind,
-                    status,
-                    expires: Instant::now() + Duration::from_millis(r.expires_ms.saturating_sub(now)),
-                    expires_ms: r.expires_ms,
-                    fence: r.fence,
-                    in_flight: 0,
-                },
-            );
+            s.by_job.insert(key.clone(), Entry { payload: r.payload, kind, status, expires: Instant::now() + Duration::from_millis(r.expires_ms.saturating_sub(now)), expires_ms: r.expires_ms, fence: r.fence, in_flight: 0 });
             s.commit(&key)?;
         }
         Ok(s)
@@ -558,17 +561,7 @@ impl Sessions {
         };
         let entry = self.by_job.get(key).context("unknown receipt")?;
         let (job_id, attempt) = key.split_once('\n').context("invalid receipt key")?;
-        let record = Record {
-            schema: 1,
-            job_id: job_id.into(),
-            attempt: attempt.into(),
-            fence: entry.fence.clone(),
-            payload: entry.payload.clone(),
-            status: serde_json::to_value(&entry.status)?,
-            expires_ms: entry.expires_ms,
-            in_flight: entry.in_flight,
-            token: self.by_token.iter().find(|(_, k)| k.as_str() == key).map(|(t, _)| t.clone()),
-        };
+        let record = Record { schema: 1, job_id: job_id.into(), attempt: attempt.into(), fence: entry.fence.clone(), payload: entry.payload.clone(), status: serde_json::to_value(&entry.status)?, expires_ms: entry.expires_ms, in_flight: entry.in_flight, token: self.by_token.iter().find(|(_, k)| k.as_str() == key).map(|(t, _)| t.clone()) };
         let result = store.save(&record);
         if result.is_err() {
             self.failed = true;
@@ -615,13 +608,10 @@ impl Sessions {
             self.commit(&key)?;
         }
         let durable = self.store.is_some();
-        let retention = |e: &Entry| if durable { verifier_store::retention_ms(&e.payload) } else { MAX_TTL.as_millis() as u64 };
-        let stale: Vec<_> = self
-            .by_job
-            .iter()
-            .filter(|(_, e)| e.in_flight == 0 && !matches!(&e.status, Status::Rejected { reason } if reason == "execution_uncertain") && now > e.expires_ms.saturating_add(retention(e)))
-            .map(|(k, _)| k.clone())
-            .collect();
+        let retention = |e: &Entry| {
+            if durable { verifier_store::retention_ms(&e.payload) } else { MAX_TTL.as_millis() as u64 }
+        };
+        let stale: Vec<_> = self.by_job.iter().filter(|(_, e)| e.in_flight == 0 && !matches!(&e.status, Status::Rejected { reason } if reason == "execution_uncertain") && now > e.expires_ms.saturating_add(retention(e))).map(|(k, _)| k.clone()).collect();
         let mut bodies = Vec::new();
         for key in stale {
             if let Some(store) = self.store.as_mut() {
@@ -675,10 +665,7 @@ mod durable_tests {
     }
     fn shared(dir: &std::path::Path) -> Shared {
         let (store, records) = Store::open(dir).unwrap();
-        Arc::new((
-            Config::new("synthetic-fixture-key-never-used-remotely".into(), "127.0.0.1:1".into(), Duration::from_secs(30), verifier_store::Limits::default(), 64, 48, crate::relay::verifier::tls_config(rustls::RootCertStore::empty()).unwrap()),
-            Mutex::new(Sessions::restore(store, records).unwrap()),
-        ))
+        Arc::new((Config::new("synthetic-fixture-key-never-used-remotely".into(), "127.0.0.1:1".into(), Duration::from_secs(30), verifier_store::Limits::default(), 64, 48, crate::relay::verifier::tls_config(rustls::RootCertStore::empty()).unwrap()), Mutex::new(Sessions::restore(store, records).unwrap())))
     }
     fn headers() -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -686,14 +673,7 @@ mod durable_tests {
         h
     }
     fn request(expires: u64) -> CreateRequest {
-        CreateRequest {
-            job_id: "synthetic".into(),
-            attempt: "1".into(),
-            fence: Some("f1".into()),
-            expires_at_ms: Some(expires),
-            ttl_seconds: None,
-            payload: json!({"type":"response.create","model":"synthetic-model"}),
-        }
+        CreateRequest { job_id: "synthetic".into(), attempt: "1".into(), fence: Some("f1".into()), expires_at_ms: Some(expires), ttl_seconds: None, payload: json!({"type":"response.create","model":"synthetic-model"}) }
     }
     #[tokio::test]
     async fn registration_acknowledgement_is_idempotent_and_binds_fence_payload_expiry() {
@@ -736,20 +716,7 @@ mod durable_tests {
                 let key = job_key("synthetic", "1");
                 sessions.by_token.clear();
                 let e = sessions.by_job.get_mut(&key).unwrap();
-                e.status = if complete {
-                    Status::Accepted {
-                        verified: Verified {
-                            model: "synthetic-model".into(),
-                            output: "synthetic accepted result".into(),
-                            input_tokens: 8,
-                            cached_input_tokens: cached,
-                            output_tokens: 4,
-                        },
-                        duration_ms: 1,
-                    }
-                } else {
-                    Status::Running
-                };
+                e.status = if complete { Status::Accepted { verified: Verified { model: "synthetic-model".into(), output: "synthetic accepted result".into(), input_tokens: 8, cached_input_tokens: cached, output_tokens: 4 }, duration_ms: 1 } } else { Status::Running };
                 e.in_flight = usize::from(!complete);
                 sessions.commit(&key).unwrap();
             }
@@ -778,13 +745,7 @@ mod durable_tests {
             let mut sessions = s.1.lock().unwrap();
             let key = job_key("synthetic", "1");
             let e = sessions.by_job.get_mut(&key).unwrap();
-            e.status = Status::Accepted {
-                verified: Verified {
-                    model: "synthetic-model".into(), output: "synthetic result".into(),
-                    input_tokens: 8, cached_input_tokens: Some(9), output_tokens: 4,
-                },
-                duration_ms: 1,
-            };
+            e.status = Status::Accepted { verified: Verified { model: "synthetic-model".into(), output: "synthetic result".into(), input_tokens: 8, cached_input_tokens: Some(9), output_tokens: 4 }, duration_ms: 1 };
             sessions.commit(&key).unwrap();
         }
         drop(s);
@@ -939,25 +900,23 @@ mod durable_tests {
         assert_eq!(create(State(s.clone()), headers(), Json(r)).await.0, StatusCode::CREATED);
         let spec = &payload["exchanges"][0];
         let first = Exchange {
-            operation: spec["operation"].as_str().unwrap().into(), query_id: spec["query_id"].as_str().unwrap().into(),
-            variables: spec["variables"].clone(), features: Some(spec["features"].clone()), field_toggles: None,
+            operation: spec["operation"].as_str().unwrap().into(),
+            query_id: spec["query_id"].as_str().unwrap().into(),
+            variables: spec["variables"].clone(),
+            features: Some(spec["features"].clone()),
+            field_toggles: None,
             http_status: 200,
             body: json!({"data":{"timeline":{"instructions":[{"entries":[{"content":{
                 "entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"synthetic-loop"
-            }}]}]}}}).to_string(),
+            }}]}]}}})
+            .to_string(),
         };
         let mut second = first.clone();
         second.variables["cursor"] = json!("synthetic-loop");
         {
             let mut sessions = s.1.lock().unwrap();
             let key = job_key("synthetic", "1");
-            sessions.by_job.get_mut(&key).unwrap().status = Status::XRead {
-                complete: true, remaining_attempts: 0, pending: vec![], rejections: vec![],
-                exchanges: [first, second.clone(), second].into_iter().enumerate().map(|(index, exchange)| XRecord {
-                    index, fulfilled: true, cursors: vec!["synthetic-loop".into()], exchange,
-                    sent_bytes: 100, received_bytes: 100, duration_ms: 1,
-                }).collect(),
-            };
+            sessions.by_job.get_mut(&key).unwrap().status = Status::XRead { complete: true, remaining_attempts: 0, pending: vec![], rejections: vec![], exchanges: [first, second.clone(), second].into_iter().enumerate().map(|(index, exchange)| XRecord { index, fulfilled: true, cursors: vec!["synthetic-loop".into()], exchange, sent_bytes: 100, received_bytes: 100, duration_ms: 1 }).collect() };
             sessions.commit(&key).unwrap();
         }
         drop(s);
@@ -1010,6 +969,44 @@ mod durable_tests {
         }
     }
     #[tokio::test]
+    async fn persisted_reddit_response_restores_its_cursor_and_partial_receipt() {
+        let dir = Temp::new();
+        let s = shared(&dir.0);
+        let target = "/search.json?limit=2&q=rust&raw_json=1";
+        let payload = json!({"type":"reddit.read","exchanges":[
+            {"operation":"search","host":"www.reddit.com","target":target},
+            {"operation":"search","host":"www.reddit.com","target":target,"cursor_from":0}
+        ],"max_attempts":4,"proof_mode":"relay","proof_policy":"reddit-relay-v1"});
+        let mut r = request(now_ms() + 30_000);
+        r.payload = payload;
+        assert_eq!(create(State(s.clone()), headers(), Json(r)).await.0, StatusCode::CREATED);
+        let exchange = Exchange { operation: "search".into(), query_id: String::new(), variables: json!({"target":target}), features: Some(json!({"host":"www.reddit.com"})), field_toggles: None, http_status: 200, body: json!({"kind":"Listing","data":{"after":"t3_next","children":[]}}).to_string() };
+        let (fulfilled, cursors) = redditpolicy::outcome(&exchange);
+        assert!(fulfilled && cursors == vec!["t3_next"]);
+        {
+            let mut sessions = s.1.lock().unwrap();
+            let key = job_key("synthetic", "1");
+            let e = sessions.by_job.get_mut(&key).unwrap();
+            if let Status::XRead { remaining_attempts, pending, exchanges, .. } = &mut e.status {
+                *remaining_attempts -= 1;
+                pending.retain(|&i| i != 0);
+                exchanges.push(XRecord { index: 0, fulfilled, exchange, cursors, sent_bytes: 100, received_bytes: 100, duration_ms: 1 });
+            }
+            sessions.commit(&key).unwrap();
+        }
+        drop(s);
+        let s = shared(&dir.0);
+        let sessions = s.1.lock().unwrap();
+        let entry = &sessions.by_job[&job_key("synthetic", "1")];
+        assert!(matches!(entry.kind, Kind::X(_, ProofMode::Relay)));
+        if let Status::XRead { complete, remaining_attempts, exchanges, pending, .. } = &entry.status {
+            assert!(!complete && *remaining_attempts == 3 && pending == &[1]);
+            assert_eq!(exchanges[0].cursors, vec!["t3_next"]);
+        } else {
+            panic!("lost partial Reddit receipt");
+        }
+    }
+    #[tokio::test]
     async fn a_relay_job_keeps_its_proof_mode_across_restart_and_cannot_change_it() {
         let dir = Temp::new();
         let s = shared(&dir.0);
@@ -1035,16 +1032,20 @@ mod durable_tests {
 
     #[tokio::test]
     async fn capacity_requires_authority_and_reports_storage_health() {
-        let dir = Temp::new(); let s = shared(&dir.0);
+        let dir = Temp::new();
+        let s = shared(&dir.0);
         assert_eq!(capacity(State(s.clone()), HeaderMap::new()).await.0, StatusCode::UNAUTHORIZED);
         let (code, Json(body)) = capacity(State(s.clone()), headers()).await;
-        assert_eq!(code, StatusCode::OK); assert_eq!(body["healthy"], true); assert_eq!(body["durable"], true);
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["healthy"], true);
+        assert_eq!(body["durable"], true);
         s.1.lock().unwrap().failed = true;
         assert_eq!(capacity(State(s), headers()).await.0, StatusCode::SERVICE_UNAVAILABLE);
     }
     #[tokio::test]
     async fn expiry_releases_reservation_without_losing_receipt() {
-        let dir = Temp::new(); let s = shared(&dir.0);
+        let dir = Temp::new();
+        let s = shared(&dir.0);
         assert_eq!(create(State(s.clone()), headers(), Json(request(now_ms() + 10_000))).await.0, StatusCode::CREATED);
         let key = job_key("synthetic", "1");
         let mut sessions = s.1.lock().unwrap();
@@ -1058,24 +1059,26 @@ mod durable_tests {
     }
     #[tokio::test]
     async fn old_interrupted_receipt_is_retained_as_uncertain() {
-        let dir = Temp::new(); let s = shared(&dir.0);
+        let dir = Temp::new();
+        let s = shared(&dir.0);
         assert_eq!(create(State(s.clone()), headers(), Json(request(now_ms() + 1000))).await.0, StatusCode::CREATED);
         let key = job_key("synthetic", "1");
         {
             let mut sessions = s.1.lock().unwrap();
             sessions.by_token.clear();
             let e = sessions.by_job.get_mut(&key).unwrap();
-            e.status = Status::Running; e.in_flight = 1;
+            e.status = Status::Running;
+            e.in_flight = 1;
             e.expires_ms = now_ms() - verifier_store::RETENTION_MS - 1000;
             sessions.commit(&key).unwrap();
         }
         drop(s);
         let s = shared(&dir.0);
-        let mut sessions = s.1.lock().unwrap(); sessions.purge().unwrap();
+        let mut sessions = s.1.lock().unwrap();
+        sessions.purge().unwrap();
         assert!(matches!(&sessions.by_job[&key].status, Status::Rejected { reason } if reason == "execution_uncertain"));
         assert!(sessions.by_token.is_empty());
     }
-
 }
 
 #[cfg(test)]
@@ -1088,10 +1091,7 @@ mod relay_tests {
     const KEY: &str = "synthetic-fixture-key-never-used-remotely";
 
     fn shared(roots: rustls::RootCertStore) -> Shared {
-        Arc::new((
-            Config::new(KEY.into(), "127.0.0.1:1".into(), Duration::from_secs(20), verifier_store::Limits::default(), 64, 48, crate::relay::verifier::tls_config(roots).unwrap()),
-            Mutex::new(Sessions::default()),
-        ))
+        Arc::new((Config::new(KEY.into(), "127.0.0.1:1".into(), Duration::from_secs(20), verifier_store::Limits::default(), 64, 48, crate::relay::verifier::tls_config(roots).unwrap()), Mutex::new(Sessions::default())))
     }
     fn headers() -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -1269,10 +1269,7 @@ mod web_tests {
             }
             None => Sessions::default(),
         };
-        Arc::new((
-            Config::new(KEY.into(), "127.0.0.1:1".into(), Duration::from_secs(20), verifier_store::Limits::default(), 64, 48, crate::relay::verifier::tls_config(roots).unwrap()),
-            Mutex::new(sessions),
-        ))
+        Arc::new((Config::new(KEY.into(), "127.0.0.1:1".into(), Duration::from_secs(20), verifier_store::Limits::default(), 64, 48, crate::relay::verifier::tls_config(roots).unwrap()), Mutex::new(sessions)))
     }
     fn headers() -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -1387,14 +1384,7 @@ mod web_tests {
     #[tokio::test]
     async fn a_redirect_chain_runs_one_session_per_hop_under_one_token() {
         const GZIP_CHUNKED: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n\x1f\x8b\x08\x00\r\n2;x=1\r\nzz\r\n0\r\nTrailer: 1\r\n\r\n";
-        let origin = web_origin(
-            routes(&[
-                ("example.com/a/b?x=1", b"HTTP/1.1 301 Moved Permanently\r\nLocation: //www.example.com/next?q=%7e#frag\r\nContent-Length: 5\r\n\r\nmoved", End::Wait),
-                ("www.example.com/next?q=%7e", GZIP_CHUNKED, End::Close),
-            ]),
-            false,
-        )
-        .await;
+        let origin = web_origin(routes(&[("example.com/a/b?x=1", b"HTTP/1.1 301 Moved Permanently\r\nLocation: //www.example.com/next?q=%7e#frag\r\nContent-Length: 5\r\n\r\nmoved", End::Wait), ("www.example.com/next?q=%7e", GZIP_CHUNKED, End::Close)]), false).await;
         let s = shared(origin.roots.clone(), None);
         let token = register(&s, payload("https://example.com/a/b?x=1", 5)).await;
         let (first, verifier) = hop(&s, &origin, &token, 0, "https://example.com/a/b?x=1", None).await;
@@ -1445,14 +1435,7 @@ mod web_tests {
 
     #[tokio::test]
     async fn the_last_allowed_hop_is_final_even_when_it_redirects() {
-        let origin = web_origin(
-            routes(&[
-                ("example.com/a", b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n", End::Wait),
-                ("example.com/b", b"HTTP/1.1 307 Temporary Redirect\r\nLocation: c\r\nContent-Length: 0\r\n\r\n", End::Wait),
-            ]),
-            false,
-        )
-        .await;
+        let origin = web_origin(routes(&[("example.com/a", b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n", End::Wait), ("example.com/b", b"HTTP/1.1 307 Temporary Redirect\r\nLocation: c\r\nContent-Length: 0\r\n\r\n", End::Wait)]), false).await;
         let s = shared(origin.roots.clone(), None);
         let token = register(&s, payload("https://example.com/a", 1)).await;
         assert_eq!(hop(&s, &origin, &token, 0, "https://example.com/a", None).await.0.unwrap().next_url.as_deref(), Some("https://example.com/b"));
@@ -1507,11 +1490,7 @@ mod web_tests {
 
     #[tokio::test]
     async fn a_later_hop_must_fetch_the_authorized_location() {
-        let origin = web_origin(
-            routes(&[("example.com/", b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n", End::Wait), ("example.com/other", PAGE, End::Wait)]),
-            false,
-        )
-        .await;
+        let origin = web_origin(routes(&[("example.com/", b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n", End::Wait), ("example.com/other", PAGE, End::Wait)]), false).await;
         let s = shared(origin.roots.clone(), None);
         let token = register(&s, payload("https://example.com/", 5)).await;
         hop(&s, &origin, &token, 0, "https://example.com/", None).await.0.unwrap();
@@ -1603,10 +1582,7 @@ mod web_tests {
 
     fn durable(dir: &std::path::Path, limits: verifier_store::Limits) -> Shared {
         let (store, records) = Store::open_with_limits(dir, limits).unwrap();
-        Arc::new((
-            Config::new(KEY.into(), "127.0.0.1:1".into(), Duration::from_secs(20), limits, 64, 48, crate::relay::verifier::tls_config(rustls::RootCertStore::empty()).unwrap()),
-            Mutex::new(Sessions::restore(store, records).unwrap()),
-        ))
+        Arc::new((Config::new(KEY.into(), "127.0.0.1:1".into(), Duration::from_secs(20), limits, 64, 48, crate::relay::verifier::tls_config(rustls::RootCertStore::empty()).unwrap()), Mutex::new(Sessions::restore(store, records).unwrap())))
     }
 
     #[tokio::test]
@@ -1774,15 +1750,7 @@ mod web_tests {
     #[tokio::test]
     async fn only_terminal_web_commits_become_events() {
         const TOO_LARGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n";
-        let origin = web_origin(
-            routes(&[
-                ("example.com/", b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://www.example.com/next\r\nContent-Length: 0\r\n\r\n", End::Wait),
-                ("www.example.com/next", PAGE, End::Wait),
-                ("example.com/large", TOO_LARGE, End::Wait),
-            ]),
-            false,
-        )
-        .await;
+        let origin = web_origin(routes(&[("example.com/", b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://www.example.com/next\r\nContent-Length: 0\r\n\r\n", End::Wait), ("www.example.com/next", PAGE, End::Wait), ("example.com/large", TOO_LARGE, End::Wait)]), false).await;
         let s = shared(origin.roots.clone(), None);
         let token = register(&s, payload("https://example.com/", 5)).await;
         // A redirect hop is verified but the chain goes on: no event.
@@ -1979,25 +1947,9 @@ mod web_tests {
     #[test]
     fn malformed_web_receipts_cannot_restore() {
         let (kind, _) = kind(&payload("https://example.com/", 2), true).unwrap();
-        let good = || Status::WebRead {
-            remaining_sessions: 1,
-            complete: true,
-            next_url: None,
-            hops: vec![valid_hop(0, "https://example.com/", 301, Some("https://www.example.com/"), None), valid_hop(1, "https://www.example.com/", 200, None, Some(b"page"))],
-            rejections: vec![],
-            rejection: None,
-            body_released_at_ms: None,
-        };
+        let good = || Status::WebRead { remaining_sessions: 1, complete: true, next_url: None, hops: vec![valid_hop(0, "https://example.com/", 301, Some("https://www.example.com/"), None), valid_hop(1, "https://www.example.com/", 200, None, Some(b"page"))], rejections: vec![], rejection: None, body_released_at_ms: None };
         assert!(validate_receipt(&kind, &good(), 0).is_ok());
-        let pending = Status::WebRead {
-            remaining_sessions: 2,
-            complete: false,
-            next_url: Some("https://www.example.com/".into()),
-            hops: vec![valid_hop(0, "https://example.com/", 301, Some("https://www.example.com/"), None)],
-            rejections: vec![],
-            rejection: None,
-            body_released_at_ms: None,
-        };
+        let pending = Status::WebRead { remaining_sessions: 2, complete: false, next_url: Some("https://www.example.com/".into()), hops: vec![valid_hop(0, "https://example.com/", 301, Some("https://www.example.com/"), None)], rejections: vec![], rejection: None, body_released_at_ms: None };
         assert!(validate_receipt(&kind, &pending, 0).is_ok());
         let Status::WebRead { next_url, hops, .. } = &pending else { unreachable!() };
         let in_flight = Status::WebRead { remaining_sessions: 1, complete: false, next_url: next_url.clone(), hops: hops.clone(), rejections: vec![], rejection: None, body_released_at_ms: None };
@@ -2026,18 +1978,24 @@ mod web_tests {
             ("no final body", Box::new(|s| edit(s).3[1].body_stored = false)),
             ("body hash", Box::new(|s| edit(s).3[1].body_sha256 = "ZZ".repeat(32))),
             ("body over received", Box::new(|s| edit(s).3[1].body_bytes = 101)),
-            ("body over the ceiling", Box::new(|s| {
-                edit(s).3[1].body_bytes = webpolicy::PAGE_MAX + 1;
-                edit(s).3[1].received_bytes = webpolicy::PAGE_MAX + 100;
-            })),
+            (
+                "body over the ceiling",
+                Box::new(|s| {
+                    edit(s).3[1].body_bytes = webpolicy::PAGE_MAX + 1;
+                    edit(s).3[1].received_bytes = webpolicy::PAGE_MAX + 100;
+                }),
+            ),
             ("too large", Box::new(|s| edit(s).3[1].received_bytes = webpolicy::max_wire(webpolicy::PAGE_MAX) + 1)),
-            ("released while incomplete", Box::new(|s| {
-                let (remaining, complete, _, hops, _) = edit(s);
-                (*remaining, *complete) = (2, false);
-                hops.pop();
-                *edit(s).2 = Some("https://www.example.com/".into());
-                *extra(s).1 = Some(1);
-            })),
+            (
+                "released while incomplete",
+                Box::new(|s| {
+                    let (remaining, complete, _, hops, _) = edit(s);
+                    (*remaining, *complete) = (2, false);
+                    hops.pop();
+                    *edit(s).2 = Some("https://www.example.com/".into());
+                    *extra(s).1 = Some(1);
+                }),
+            ),
             ("rejection without reason", Box::new(move |s| *extra(s).0 = Some(reject("tls_failed")))),
             ("not complete", Box::new(|s| *edit(s).1 = false)),
             ("next url", Box::new(|s| *edit(s).2 = Some("https://www.example.com/".into()))),
@@ -2049,45 +2007,63 @@ mod web_tests {
             ("framing", Box::new(|s| edit(s).3[1].framing = "magic".into())),
             ("cipher", Box::new(|s| edit(s).3[1].cipher_suite = "TLS13_CHACHA20_POLY1305_SHA256".into())),
             ("refused on a 200", Box::new(|s| edit(s).3[1].location_refused = Some("insecure".into()))),
-            ("unknown rejection", Box::new(move |s| {
-                let (remaining, complete, _, hops, rejections) = edit(s);
-                (*remaining, *complete) = (1, false);
-                hops.pop();
-                rejections.push("made_up".into());
-                *extra(s).0 = Some(reject("made_up"));
-            })),
-            ("old reason", Box::new(move |s| {
-                let (remaining, complete, _, hops, rejections) = edit(s);
-                (*remaining, *complete) = (1, false);
-                hops.pop();
-                rejections.push("response_too_large".into());
-                *extra(s).0 = Some(reject("response_too_large"));
-            })),
-            ("reason without rejection", Box::new(|s| {
-                let (remaining, complete, _, hops, rejections) = edit(s);
-                (*remaining, *complete) = (1, false);
-                hops.pop();
-                rejections.push("tls_failed".into());
-            })),
-            ("rejection of another reason", Box::new(move |s| {
-                let (remaining, complete, _, hops, rejections) = edit(s);
-                (*remaining, *complete) = (1, false);
-                hops.pop();
-                rejections.push("tls_failed".into());
-                *extra(s).0 = Some(reject("page_too_large"));
-            })),
-            ("entity over received", Box::new(|s| {
-                let (remaining, complete, _, hops, rejections) = edit(s);
-                (*remaining, *complete) = (1, false);
-                hops.pop();
-                rejections.push("page_too_large".into());
-                *extra(s).0 = Some(Rejection { reason: "page_too_large".into(), received_bytes: 1, entity_bytes: 2, declared_bytes: None });
-            })),
-            ("complete and rejected", Box::new(move |s| {
-                *edit(s).0 = 0;
-                edit(s).4.push("tls_failed".into());
-                *extra(s).0 = Some(reject("tls_failed"));
-            })),
+            (
+                "unknown rejection",
+                Box::new(move |s| {
+                    let (remaining, complete, _, hops, rejections) = edit(s);
+                    (*remaining, *complete) = (1, false);
+                    hops.pop();
+                    rejections.push("made_up".into());
+                    *extra(s).0 = Some(reject("made_up"));
+                }),
+            ),
+            (
+                "old reason",
+                Box::new(move |s| {
+                    let (remaining, complete, _, hops, rejections) = edit(s);
+                    (*remaining, *complete) = (1, false);
+                    hops.pop();
+                    rejections.push("response_too_large".into());
+                    *extra(s).0 = Some(reject("response_too_large"));
+                }),
+            ),
+            (
+                "reason without rejection",
+                Box::new(|s| {
+                    let (remaining, complete, _, hops, rejections) = edit(s);
+                    (*remaining, *complete) = (1, false);
+                    hops.pop();
+                    rejections.push("tls_failed".into());
+                }),
+            ),
+            (
+                "rejection of another reason",
+                Box::new(move |s| {
+                    let (remaining, complete, _, hops, rejections) = edit(s);
+                    (*remaining, *complete) = (1, false);
+                    hops.pop();
+                    rejections.push("tls_failed".into());
+                    *extra(s).0 = Some(reject("page_too_large"));
+                }),
+            ),
+            (
+                "entity over received",
+                Box::new(|s| {
+                    let (remaining, complete, _, hops, rejections) = edit(s);
+                    (*remaining, *complete) = (1, false);
+                    hops.pop();
+                    rejections.push("page_too_large".into());
+                    *extra(s).0 = Some(Rejection { reason: "page_too_large".into(), received_bytes: 1, entity_bytes: 2, declared_bytes: None });
+                }),
+            ),
+            (
+                "complete and rejected",
+                Box::new(move |s| {
+                    *edit(s).0 = 0;
+                    edit(s).4.push("tls_failed".into());
+                    *extra(s).0 = Some(reject("tls_failed"));
+                }),
+            ),
         ];
         for (name, mutate) in mutations {
             let mut status = good();
@@ -2209,11 +2185,7 @@ mod web_tests {
     async fn a_browser_hop_outside_the_policy_is_rejected_before_it_reaches_the_origin() {
         let url = "https://example.com/";
         let job = webpolicy::validate_job(&browser_payload(url)).unwrap();
-        let cases = [
-            ("session cookie", webpolicy::request_with_node(url, &job.headers, DARWIN_UA, Some("cf_clearance=a; session=x"))),
-            ("relay request", webpolicy::request(url, &job.headers)),
-            ("unpinned user agent", webpolicy::request_with_node(url, &job.headers, &DARWIN_UA.replace("Chrome/155", "Chrome/156"), None)),
-        ];
+        let cases = [("session cookie", webpolicy::request_with_node(url, &job.headers, DARWIN_UA, Some("cf_clearance=a; session=x"))), ("relay request", webpolicy::request(url, &job.headers)), ("unpinned user agent", webpolicy::request_with_node(url, &job.headers, &DARWIN_UA.replace("Chrome/155", "Chrome/156"), None))];
         for (case, raw) in cases {
             let origin = web_origin(routes(&[("example.com/", PAGE, End::Wait)]), false).await;
             let s = shared(origin.roots.clone(), None);
@@ -2245,11 +2217,7 @@ mod web_tests {
         let log = seen.clone();
         let respond: Respond = Arc::new(move |request: &[u8]| {
             log.lock().unwrap().push(request.to_vec());
-            if request.starts_with(b"GET / ") {
-                (b"HTTP/1.1 302 Found\r\nLocation: https://www.example.com/next\r\nContent-Length: 0\r\n\r\n".to_vec(), End::Wait)
-            } else {
-                (PAGE.to_vec(), End::Wait)
-            }
+            if request.starts_with(b"GET / ") { (b"HTTP/1.1 302 Found\r\nLocation: https://www.example.com/next\r\nContent-Length: 0\r\n\r\n".to_vec(), End::Wait) } else { (PAGE.to_vec(), End::Wait) }
         });
         let origin = web_origin(respond, false).await;
         let first = "https://example.com/";
@@ -2543,14 +2511,7 @@ mod web_tests {
         assert!(conn.check_idle().is_err());
         // Anything but a token or PING ends a fresh connection at once:
         // garbage, a PING with a payload, a target's bytes, too many PINGs.
-        let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("garbage", b"Z".to_vec()),
-            ("upper-case token", format!("{}\n", "A".repeat(64)).into_bytes()),
-            ("unterminated token", "a".repeat(65).into_bytes()),
-            ("ping payload", vec![PING, 0, 0, 0, 1, 0]),
-            ("target bytes", vec![FROM_SERVER, 0, 0, 0, 1, 0]),
-            ("pings", [PING, 0, 0, 0, 0].repeat(17)),
-        ];
+        let cases: Vec<(&str, Vec<u8>)> = vec![("garbage", b"Z".to_vec()), ("upper-case token", format!("{}\n", "A".repeat(64)).into_bytes()), ("unterminated token", "a".repeat(65).into_bytes()), ("ping payload", vec![PING, 0, 0, 0, 1, 0]), ("target bytes", vec![FROM_SERVER, 0, 0, 0, 1, 0]), ("pings", [PING, 0, 0, 0, 0].repeat(17))];
         for (case, bytes) in cases {
             let mut socket = TcpStream::connect(verifier).await.unwrap();
             socket.write_all(&bytes).await.unwrap();
@@ -2605,7 +2566,9 @@ mod web_tests {
                     while !head.ends_with(b"\r\n\r\n") && client.read(&mut byte).await.unwrap_or(0) == 1 {
                         head.push(byte[0]);
                     }
-                    let Ok(mut upstream) = TcpStream::connect(origin).await else { return };
+                    let Ok(mut upstream) = TcpStream::connect(origin).await else {
+                        return;
+                    };
                     let _ = client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 });
@@ -2647,7 +2610,9 @@ mod web_tests {
                         return;
                     }
                     count.fetch_add(1, Ordering::SeqCst);
-                    let Ok(mut upstream) = TcpStream::connect(origin).await else { return };
+                    let Ok(mut upstream) = TcpStream::connect(origin).await else {
+                        return;
+                    };
                     let _ = client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
                     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 });
@@ -2861,11 +2826,7 @@ mod web_tests {
     #[tokio::test]
     async fn redirect_hops_reuse_the_connection_their_previous_hop_left() {
         use crate::serve::tests::Daemon;
-        let origin = web_origin(
-            routes(&[("example.com/", b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://www.example.com/next\r\nContent-Length: 0\r\n\r\n", End::Wait), ("www.example.com/next", PAGE, End::Wait)]),
-            false,
-        )
-        .await;
+        let origin = web_origin(routes(&[("example.com/", b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://www.example.com/next\r\nContent-Length: 0\r\n\r\n", End::Wait), ("www.example.com/next", PAGE, End::Wait)]), false).await;
         let s = shared(origin.roots.clone(), None);
         let verifier = serve_verifier(&s).await;
         let (proxy, _) = counted_tunnel(origin.addr).await;
@@ -3409,10 +3370,7 @@ mod web_tests {
         for _ in 0..2 {
             let asked = Instant::now();
             assert_eq!(capacity_view(&s).await["healthy"], true);
-            let x = CreateRequest {
-                attempt: format!("x{}", rand::random::<u32>()),
-                ..job(json!({"type":"x.read","max_attempts":1,"exchanges":[{"operation":"UserByScreenName","query_id":"qid_1","variables":{"screen_name":"jack"},"features":{}}],"proof_mode":"relay","proof_policy":"x-relay-v1"}), now_ms() + 60_000)
-            };
+            let x = CreateRequest { attempt: format!("x{}", rand::random::<u32>()), ..job(json!({"type":"x.read","max_attempts":1,"exchanges":[{"operation":"UserByScreenName","query_id":"qid_1","variables":{"screen_name":"jack"},"features":{}}],"proof_mode":"relay","proof_policy":"x-relay-v1"}), now_ms() + 60_000) };
             assert_eq!(create(State(s.clone()), headers(), Json(x)).await.0, StatusCode::CREATED);
             assert!(asked.elapsed() < Duration::from_millis(400), "{:?}", asked.elapsed());
         }
@@ -3510,8 +3468,14 @@ mod web_tests {
 type Shared = Arc<(Config, Mutex<Sessions>)>;
 
 fn bounded_env(name: &str, default: u64, min: u64, max: u64) -> Result<u64> {
-    let value = match env::var(name) { Ok(raw) => raw.parse::<u64>().with_context(|| format!("invalid {name}"))?, Err(env::VarError::NotPresent) => default, Err(_) => bail!("invalid {name}") };
-    if !(min..=max).contains(&value) { bail!("invalid {name}"); }
+    let value = match env::var(name) {
+        Ok(raw) => raw.parse::<u64>().with_context(|| format!("invalid {name}"))?,
+        Err(env::VarError::NotPresent) => default,
+        Err(_) => bail!("invalid {name}"),
+    };
+    if !(min..=max).contains(&value) {
+        bail!("invalid {name}");
+    }
     Ok(value)
 }
 pub async fn run() -> Result<()> {
@@ -3523,12 +3487,7 @@ pub async fn run() -> Result<()> {
     let api = env::var("SCARLETT_VERIFIER_API").unwrap_or_else(|_| "127.0.0.1:7070".into());
     let upstream = env::var("UPSTREAM").unwrap_or_else(|_| format!("{}:443", policy::HOST));
     let limit = env::var("SESSION_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
-    let limits = verifier_store::Limits {
-        max_records: bounded_env("SCARLETT_VERIFIER_MAX_RECORDS", 1024, 1, 1_000_000)? as usize,
-        max_record_bytes: bounded_env("SCARLETT_VERIFIER_MAX_RECORD_BYTES", 64 << 20, 1 << 20, 64 << 20)?,
-        max_total_bytes: bounded_env("SCARLETT_VERIFIER_MAX_TOTAL_BYTES", 256 << 20, 1 << 20, 1 << 40)?,
-        max_web_bytes: bounded_env("SCARLETT_VERIFIER_MAX_WEB_BYTES", verifier_store::MAX_WEB_BYTES, verifier_store::WEB_RESERVATION, 1 << 40)?,
-    };
+    let limits = verifier_store::Limits { max_records: bounded_env("SCARLETT_VERIFIER_MAX_RECORDS", 1024, 1, 1_000_000)? as usize, max_record_bytes: bounded_env("SCARLETT_VERIFIER_MAX_RECORD_BYTES", 64 << 20, 1 << 20, 64 << 20)?, max_total_bytes: bounded_env("SCARLETT_VERIFIER_MAX_TOTAL_BYTES", 256 << 20, 1 << 20, 1 << 40)?, max_web_bytes: bounded_env("SCARLETT_VERIFIER_MAX_WEB_BYTES", verifier_store::MAX_WEB_BYTES, verifier_store::WEB_RESERVATION, 1 << 40)? };
     if limits.max_web_bytes + limits.max_record_bytes > limits.max_total_bytes {
         bail!("SCARLETT_VERIFIER_MAX_WEB_BYTES must leave a full receipt (SCARLETT_VERIFIER_MAX_RECORD_BYTES) in SCARLETT_VERIFIER_MAX_TOTAL_BYTES");
     }
@@ -3553,7 +3512,9 @@ pub async fn run() -> Result<()> {
     let acceptor = match (cert, private_key) {
         (Some(cert), Some(key)) if !plaintext => Some(crate::control::acceptor(&cert, &key)?),
         (None, None) if plaintext && listen.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback()) => None,
-        _ => bail!("verifier needs a TLS certificate/key or an explicit loopback plaintext fixture"),
+        _ => {
+            bail!("verifier needs a TLS certificate/key or an explicit loopback plaintext fixture")
+        }
     };
     let pre_token_limit = bounded_env("SCARLETT_VERIFIER_PRE_TOKEN_LIMIT", PRE_TOKEN_LIMIT as u64, 16, 65_536)? as usize;
     let pre_token_per_address = bounded_env("SCARLETT_VERIFIER_PRE_TOKEN_PER_ADDRESS", PRE_TOKEN_PER_ADDRESS as u64, 1, pre_token_limit as u64)? as usize;
@@ -3573,13 +3534,7 @@ pub async fn run() -> Result<()> {
         }
     });
 
-    let router = Router::new()
-        .route("/v1/sessions", post(create))
-        .route("/v1/sessions/{job_id}/{attempt}", get(status).delete(revoke))
-        .route("/v1/sessions/{job_id}/{attempt}/body", get(get_body).delete(delete_body))
-        .route("/v1/capacity", get(capacity))
-        .route("/v1/events", get(events))
-        .with_state(shared.clone());
+    let router = Router::new().route("/v1/sessions", post(create)).route("/v1/sessions/{job_id}/{attempt}", get(status).delete(revoke)).route("/v1/sessions/{job_id}/{attempt}/body", get(get_body).delete(delete_body)).route("/v1/capacity", get(capacity)).route("/v1/events", get(events)).with_state(shared.clone());
     let api_listener = TcpListener::bind(&api).await.with_context(|| format!("binding {api}"))?;
     tokio::spawn(async move {
         if let Err(e) = axum::serve(api_listener, router).await {
@@ -3728,10 +3683,7 @@ async fn create(State(shared): State<Shared>, headers: HeaderMap, Json(request):
     if !authorized(config, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "verifier key required"})));
     }
-    if !verifier_store::field(&request.job_id)
-        || !verifier_store::field(&request.attempt)
-        || request.fence.as_ref().is_some_and(|f| !verifier_store::field(f))
-    {
+    if !verifier_store::field(&request.job_id) || !verifier_store::field(&request.attempt) || request.fence.as_ref().is_some_and(|f| !verifier_store::field(f)) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid job or attempt"})));
     }
     let mut sessions = sessions.lock().unwrap();
@@ -3740,7 +3692,9 @@ async fn create(State(shared): State<Shared>, headers: HeaderMap, Json(request):
     }
     match sessions.purge() {
         Ok(bodies) => unlink_later(bodies),
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"verifier state unavailable"}))),
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"verifier state unavailable"})));
+        }
     }
     let durable = sessions.store.is_some();
     if durable && (request.fence.is_none() || request.expires_at_ms.is_none()) {
@@ -3789,18 +3743,7 @@ async fn create(State(shared): State<Shared>, headers: HeaderMap, Json(request):
         let error = if pool_full { "verifier web capacity reached" } else { "verifier session capacity reached" };
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": error})));
     }
-    sessions.by_job.insert(
-        key.clone(),
-        Entry {
-            payload: request.payload,
-            kind,
-            expires: Instant::now() + ttl,
-            expires_ms,
-            fence: request.fence.unwrap_or_default(),
-            status: initial,
-            in_flight: 0,
-        },
-    );
+    sessions.by_job.insert(key.clone(), Entry { payload: request.payload, kind, expires: Instant::now() + ttl, expires_ms, fence: request.fence.unwrap_or_default(), status: initial, in_flight: 0 });
     sessions.by_token.insert(token.clone(), key.clone());
     if sessions.commit(&key).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"verifier state unavailable"})));
@@ -3820,20 +3763,19 @@ async fn capacity(State(shared): State<Shared>, headers: HeaderMap) -> (StatusCo
     web["concurrency"] = config.web_concurrency.into();
     web["active_sessions"] = (config.web_concurrency - config.web_slots.available_permits()).into();
     web["busy_refusals"] = config.busy_refusals.load(Ordering::Relaxed).into();
-    (if sessions.failed { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, Json(serde_json::json!({
-        "healthy": !sessions.failed, "durable": sessions.store.is_some(), "concurrency":config.concurrency,
-        "records":sessions.by_job.len(), "storage":storage, "limits":config.limits, "web": web,
-        "active_connections":config.concurrency - config.slots.available_permits(), "pre_token": config.pre_token.view(),
-        "in_flight_proofs":sessions.by_job.values().map(|entry| entry.in_flight).sum::<usize>(),
-        "pending_sessions":sessions.by_token.values().filter(|key| sessions.by_job.get(*key).is_some_and(|entry| entry.expires_ms > now_ms())).count()
-    })))
+    (
+        if sessions.failed { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK },
+        Json(serde_json::json!({
+            "healthy": !sessions.failed, "durable": sessions.store.is_some(), "concurrency":config.concurrency,
+            "records":sessions.by_job.len(), "storage":storage, "limits":config.limits, "web": web,
+            "active_connections":config.concurrency - config.slots.available_permits(), "pre_token": config.pre_token.view(),
+            "in_flight_proofs":sessions.by_job.values().map(|entry| entry.in_flight).sum::<usize>(),
+            "pending_sessions":sessions.by_token.values().filter(|key| sessions.by_job.get(*key).is_some_and(|entry| entry.expires_ms > now_ms())).count()
+        })),
+    )
 }
 
-async fn status(
-    State(shared): State<Shared>,
-    headers: HeaderMap,
-    Path((job_id, attempt)): Path<(String, String)>,
-) -> (StatusCode, Json<Value>) {
+async fn status(State(shared): State<Shared>, headers: HeaderMap, Path((job_id, attempt)): Path<(String, String)>) -> (StatusCode, Json<Value>) {
     let (config, sessions) = &*shared;
     if !authorized(config, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "verifier key required"})));
@@ -3972,8 +3914,12 @@ async fn get_body(State(shared): State<Shared>, headers: HeaderMap, Path((job_id
     let mut file = match tokio::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path).await {
         Ok(file) => file,
         // Released between the lookup and the open.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return error_response(StatusCode::GONE, "body released"),
-        Err(_) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "verifier state unavailable"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return error_response(StatusCode::GONE, "body released");
+        }
+        Err(_) => {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, "verifier state unavailable");
+        }
     };
     if !file.metadata().await.is_ok_and(|m| m.is_file() && m.len() == bytes) {
         eprintln!("verifier: job {job_id} page body file does not match its receipt");
@@ -4018,7 +3964,9 @@ async fn delete_body(State(shared): State<Shared>, headers: HeaderMap, Path((job
         let path = match s.body(&key) {
             Ok((path, ..)) => path,
             Err(NoBody::Released) => return StatusCode::NO_CONTENT.into_response(),
-            Err(NoBody::Unknown) => return error_response(StatusCode::NOT_FOUND, "unknown session"),
+            Err(NoBody::Unknown) => {
+                return error_response(StatusCode::NOT_FOUND, "unknown session");
+            }
             Err(NoBody::None) => return error_response(StatusCode::NOT_FOUND, "no body"),
         };
         if let Some(Entry { status: Status::WebRead { body_released_at_ms, .. }, .. }) = s.by_job.get_mut(&key) {
@@ -4058,7 +4006,9 @@ impl Sessions {
     /// rejections stay in the receipt. Returns whether anything changed; the
     /// caller commits before it answers.
     fn revoke(&mut self, key: &str) -> Result<Option<bool>, Unrevocable> {
-        let Some(entry) = self.by_job.get_mut(key) else { return Ok(None) };
+        let Some(entry) = self.by_job.get_mut(key) else {
+            return Ok(None);
+        };
         if entry.in_flight > 0 || matches!(entry.status, Status::Running) {
             return Err(Unrevocable::InFlight);
         }
@@ -4113,7 +4063,7 @@ enum Job {
     Codex(Value),
     /// The pinned reads, how they are proven, and the reads already fulfilled
     /// when the session began.
-    X(Arc<Vec<Spec>>, ProofMode, Vec<(usize, Exchange, Vec<String>)>),
+    X(ReadSpecs, ProofMode, Vec<(usize, Exchange, Vec<String>)>),
     /// The job, the hop number and the URL this hop fetches.
     Web(Arc<webpolicy::Job>, usize, String),
 }
@@ -4178,9 +4128,7 @@ fn admit(shared: &Shared, token: &str, reused: bool) -> Result<Admission> {
             Job::Codex(entry.payload.clone())
         }
         Kind::X(specs, mode) => {
-            let Status::XRead { remaining_attempts, complete, exchanges, .. } = &mut entry.status else {
-                bail!("session is in an unexpected state")
-            };
+            let Status::XRead { remaining_attempts, complete, exchanges, .. } = &mut entry.status else { bail!("session is in an unexpected state") };
             let fulfilled = exchanges.iter().filter(|r| r.fulfilled).map(|r| (r.index, r.exchange.clone(), r.cursors.clone())).collect();
             if *remaining_attempts == 0 || *complete {
                 s.by_token.remove(token);
@@ -4194,9 +4142,7 @@ fn admit(shared: &Shared, token: &str, reused: bool) -> Result<Admission> {
             Job::X(specs.clone(), *mode, fulfilled)
         }
         Kind::Web(web) => {
-            let Status::WebRead { remaining_sessions, complete, next_url, hops, rejections, .. } = &mut entry.status else {
-                bail!("session is in an unexpected state")
-            };
+            let Status::WebRead { remaining_sessions, complete, next_url, hops, rejections, .. } = &mut entry.status else { bail!("session is in an unexpected state") };
             // Hops run one at a time, and none after the job has ended.
             if entry.in_flight > 0 || *complete || !rejections.is_empty() || *remaining_sessions == 0 {
                 bail!("web session cannot start a hop now");
@@ -4290,15 +4236,15 @@ async fn handle(shared: Shared, socket: crate::control::Socket, waiting: Waiting
             Job::X(specs, mode, fulfilled) => {
                 let proof = async {
                     match mode {
-                        ProofMode::Mpc => verify_x(conn.into_inner()?).await,
+                        ProofMode::Mpc => verify_read(conn.into_inner()?, &specs).await,
                         // The cause names only public job fields and protocol steps, never
                         // a hidden value, and is the one place a failed session can be diagnosed.
-                        ProofMode::Relay => relay_x(&mut conn, config.relay_tls.clone(), &specs, &fulfilled).await.inspect_err(|e| println!("verifier: job {job_id} relay session failed: {}", loggable(e))),
+                        ProofMode::Relay => relay_read(&mut conn, config.relay_tls.clone(), &specs, &fulfilled).await.inspect_err(|e| println!("verifier: job {job_id} relay session failed: {}", loggable(e))),
                     }
                 };
                 let outcome = match tokio::time::timeout(limit, proof).await {
                     // Parse the response before taking the lock that every session shares.
-                    Ok(Ok((exchange, sent_bytes, received_bytes))) => Ok((xpolicy::outcome(&exchange), exchange, sent_bytes, received_bytes)),
+                    Ok(Ok((exchange, sent_bytes, received_bytes))) => Ok((specs.outcome(&exchange), exchange, sent_bytes, received_bytes)),
                     Ok(Err(_)) => Err("proof_rejected".into()),
                     Err(_) => Err("session_timeout".into()),
                 };
@@ -4321,27 +4267,15 @@ async fn handle(shared: Shared, socket: crate::control::Socket, waiting: Waiting
                 };
                 // Match under the lock, so concurrent proofs of one exchange cannot both fulfil it.
                 let matched = outcome.and_then(|((fulfilled, cursors), exchange, sent_bytes, received_bytes)| {
-                    let done: Vec<(usize, &Exchange, &[String])> =
-                        exchanges.iter().filter(|r| r.fulfilled).map(|r| (r.index, &r.exchange, r.cursors.as_slice())).collect();
-                    match xpolicy::assign(&specs, &done, &exchange) {
-                        Ok(index) => Ok(XRecord {
-                            index,
-                            fulfilled,
-                            exchange,
-                            cursors,
-                            sent_bytes,
-                            received_bytes,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                        }),
+                    let done: Vec<(usize, &Exchange, &[String])> = exchanges.iter().filter(|r| r.fulfilled).map(|r| (r.index, &r.exchange, r.cursors.as_slice())).collect();
+                    match specs.assign(&done, &exchange) {
+                        Ok(index) => Ok(XRecord { index, fulfilled, exchange, cursors, sent_bytes, received_bytes, duration_ms: started.elapsed().as_millis() as u64 }),
                         Err(_) => Err("exchange_mismatch".into()),
                     }
                 });
                 match matched {
                     Ok(record) => {
-                        println!(
-                            "verifier: job {job_id} proved X {} for exchange {} (HTTP {})",
-                            record.exchange.operation, record.index, record.exchange.http_status
-                        );
+                        println!("verifier: job {job_id} proved {} {} for exchange {} (HTTP {})", specs.provider(), record.exchange.operation, record.index, record.exchange.http_status);
                         if record.fulfilled {
                             pending.retain(|&i| i != record.index);
                         }
@@ -4352,7 +4286,7 @@ async fn handle(shared: Shared, socket: crate::control::Socket, waiting: Waiting
                         }
                     }
                     Err(reason) => {
-                        println!("verifier: job {job_id} rejected an X exchange: {reason}");
+                        println!("verifier: job {job_id} rejected a {} exchange: {reason}", specs.provider());
                         rejections.push(reason);
                     }
                 }
@@ -4483,7 +4417,9 @@ async fn web_hop(shared: &Shared, conn: &mut Conn<crate::control::Socket>, hop: 
         Err(_) => (Failure::SessionTimeout.reason(), Some("stalled")),
     };
     match detail {
-        Some(detail) => println!("verifier: job {job_id} web hop {index} failed: {reason} ({detail})"),
+        Some(detail) => {
+            println!("verifier: job {job_id} web hop {index} failed: {reason} ({detail})")
+        }
         None => println!("verifier: job {job_id} web hop {index} failed: {reason}"),
     }
     let rejection = Rejection::new(reason, reader.counts());
@@ -4526,7 +4462,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 async fn verify(socket: crate::control::Socket, job: &Value, upstream: &str) -> Result<Verified> {
-    let (server_name, transcript) = prove_session(socket, Some(upstream)).await?;
+    let (server_name, transcript) = prove_session(socket, Some(upstream), MAX_RECV).await?;
     let sent_hidden: Vec<_> = transcript.sent_unauthed().iter().collect();
     let received_hidden: Vec<_> = transcript.received_unauthed().iter().collect();
     policy::check(&server_name, transcript.sent_unsafe(), &sent_hidden, transcript.received_unsafe(), &received_hidden, job)
@@ -4541,23 +4477,44 @@ fn loggable(error: &anyhow::Error) -> String {
 /// A relay session: the verifier is X's TLS peer through the supplier's
 /// connection. It authorizes only a request for a read this job still wants,
 /// and what it returns went through the same policy check as an MPC-TLS proof.
-async fn relay_x(conn: &mut Conn<crate::control::Socket>, tls: Arc<rustls::ClientConfig>, specs: &[Spec], fulfilled: &[(usize, Exchange, Vec<String>)]) -> Result<(Exchange, usize, usize)> {
+async fn relay_read(conn: &mut Conn<crate::control::Socket>, tls: Arc<rustls::ClientConfig>, specs: &ReadSpecs, fulfilled: &[(usize, Exchange, Vec<String>)]) -> Result<(Exchange, usize, usize)> {
+    let host = match specs {
+        ReadSpecs::X(..) => xpolicy::HOST,
+        ReadSpecs::Reddit(specs, _) => redditpolicy::specs_host(specs)?,
+    };
     let authorize = |sent: &[u8], hidden: &[std::ops::Range<usize>]| {
         let done: Vec<(usize, &Exchange, &[String])> = fulfilled.iter().map(|(index, exchange, cursors)| (*index, exchange, cursors.as_slice())).collect();
-        xpolicy::assign_request(specs, &done, xpolicy::check_request(sent, hidden)?).map(|_| ())
+        match specs {
+            ReadSpecs::X(specs, _) => xpolicy::assign_request(specs, &done, xpolicy::check_request(sent, hidden)?).map(|_| ()),
+            ReadSpecs::Reddit(specs, _) => redditpolicy::assign_request(specs, &done, redditpolicy::check_request(sent, hidden)?).map(|_| ()),
+        }
     };
-    let outcome = crate::relay::verifier::run(conn, tls, xpolicy::HOST, authorize).await?;
-    let exchange = xpolicy::check(xpolicy::HOST, &outcome.sent, &outcome.hidden, &outcome.received, &[])?;
+    let max_recv = match specs {
+        ReadSpecs::X(..) => MAX_RECV,
+        ReadSpecs::Reddit(..) => redditpolicy::MAX_RECV,
+    };
+    let outcome = crate::relay::verifier::run_with_limit(conn, tls, host, max_recv, authorize).await?;
+    let exchange = match specs {
+        ReadSpecs::X(..) => xpolicy::check(xpolicy::HOST, &outcome.sent, &outcome.hidden, &outcome.received, &[])?,
+        ReadSpecs::Reddit(..) => redditpolicy::check(host, &outcome.sent, &outcome.hidden, &outcome.received, &[])?,
+    };
     Ok((exchange, outcome.sent.len(), outcome.received.len()))
 }
 
 /// Returns the verified exchange and the transcript's sent and received sizes.
-async fn verify_x(socket: crate::control::Socket) -> Result<(Exchange, usize, usize)> {
-    let (server_name, transcript) = prove_session(socket, None).await?;
+async fn verify_read(socket: crate::control::Socket, specs: &ReadSpecs) -> Result<(Exchange, usize, usize)> {
+    let max_recv = match specs {
+        ReadSpecs::X(..) => MAX_RECV,
+        ReadSpecs::Reddit(..) => redditpolicy::MAX_RECV,
+    };
+    let (server_name, transcript) = prove_session(socket, None, max_recv).await?;
     let sent_hidden: Vec<_> = transcript.sent_unauthed().iter().collect();
     let received_hidden: Vec<_> = transcript.received_unauthed().iter().collect();
     let (sent, received) = (transcript.sent_unsafe(), transcript.received_unsafe());
-    let exchange = xpolicy::check(&server_name, sent, &sent_hidden, received, &received_hidden)?;
+    let exchange = match specs {
+        ReadSpecs::X(..) => xpolicy::check(&server_name, sent, &sent_hidden, received, &received_hidden)?,
+        ReadSpecs::Reddit(..) => redditpolicy::check(&server_name, sent, &sent_hidden, received, &received_hidden)?,
+    };
     Ok((exchange, sent.len(), received.len()))
 }
 
@@ -4570,7 +4527,7 @@ impl Drop for CancelDriver {
     }
 }
 
-async fn prove_session(socket: crate::control::Socket, upstream: Option<&str>) -> Result<(String, PartialTranscript)> {
+async fn prove_session(socket: crate::control::Socket, upstream: Option<&str>, max_recv: usize) -> Result<(String, PartialTranscript)> {
     let session = Session::new(socket.compat());
     let (driver, mut handle) = session.split();
     let driver_task = tokio::spawn(driver);
@@ -4587,9 +4544,9 @@ async fn prove_session(socket: crate::control::Socket, upstream: Option<&str>) -
         }
         (VerifierCommitStart::Mpc(verifier), None) => {
             let cfg = verifier.config();
-            if cfg.max_sent_data() > MAX_SENT || cfg.max_recv_data() > MAX_RECV {
+            if cfg.max_sent_data() > MAX_SENT || cfg.max_recv_data() > max_recv {
                 verifier.reject(Some("MPC-TLS limits are too large")).await?;
-                bail!("supplier asked for MPC-TLS limits above {MAX_SENT} sent / {MAX_RECV} received bytes");
+                bail!("supplier asked for MPC-TLS limits above {MAX_SENT} sent / {max_recv} received bytes");
             }
             verifier.accept().await?.run().await?
         }
