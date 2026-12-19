@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"github.com/teslashibe/scarlett-node/internal/attempts"
+	"github.com/teslashibe/scarlett-node/internal/localfs"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -645,12 +647,13 @@ func privateProxyFile(stateDir, name string) string {
 		return ""
 	}
 	path := filepath.Join(stateDir, name)
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() > 4096 {
+	file, err := localfs.OpenPrivate(path)
+	if err != nil {
 		return ""
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 4097))
+	if err != nil || len(raw) > 4096 {
 		return ""
 	}
 	text := strings.TrimSuffix(string(raw), "\n")
