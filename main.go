@@ -583,6 +583,8 @@ func runWithOwner(c config.Config, owner io.Reader) error {
 			endAccountAcquire := diagnostics.Start(attemptCtx, "account_acquire", 0)
 			if l.ServiceType == "x_read" && l.XRequest != nil {
 				account, serviceAvailable = services.acquireAccount(l.ServiceType, l.XRequest.Operation)
+			} else if l.ServiceType == "reddit_read" && l.RedditRequest != nil {
+				account, serviceAvailable = services.acquireAccount(l.ServiceType, l.RedditRequest.Operation)
 			} else if l.ServiceType == "web" && l.WebRequest != nil && l.WebRequest.Mode == "browser" {
 				// A browser job holds a browser slot inside its web slot.
 				account, serviceAvailable = services.acquireAccount(l.ServiceType, "browser")
@@ -951,6 +953,10 @@ func submitLease(ctx context.Context, client *coordinator.Client, c config.Confi
 		declineOffer(ctx, client, l, servableDeclineReason(c, l))
 		return "invalid_lease", errors.New("x_read offer asks for a proof mode this node does not serve")
 	}
+	if l.ServiceType == "reddit_read" && !worker.RedditOfferServable(c, l.RedditPayload) {
+		declineOffer(ctx, client, l, servableDeclineReason(c, l))
+		return "invalid_lease", errors.New("reddit_read offer asks for a proof mode this node does not serve")
+	}
 	// For a browser offer, or a relay offer with the pre-warm hint, this also
 	// starts the browser while the node accepts.
 	if l.ServiceType == "web" && !worker.WebOfferServable(c, l, currentBrowser()) {
@@ -997,6 +1003,13 @@ func submitLease(ctx context.Context, client *coordinator.Client, c config.Confi
 			}
 			declineOffer(ctx, client, l, coordinator.RejectNoAccount)
 			return "service_unavailable", errors.New("X account eligibility changed before acceptance")
+		}
+		if l.ServiceType == "reddit_read" && (l.RedditRequest == nil || c.AccountReady != nil && !c.AccountReady(l.RedditRequest.Operation)) {
+			if err := journal.TerminalContext(ctx, record); err != nil {
+				return "service_unavailable", err
+			}
+			declineOffer(ctx, client, l, coordinator.RejectNoAccount)
+			return "service_unavailable", errors.New("Reddit account eligibility changed before acceptance")
 		}
 		// E1: a relay web offer's hop 0 dials the verifier while the accept is
 		// in flight; it gets the token only at hop 0 (worker.Web.StartPredial).
@@ -1047,6 +1060,8 @@ func submitLease(ctx context.Context, client *coordinator.Client, c config.Confi
 			code = "service_unavailable"
 		} else if c.Executor == config.ExecutorServices && l.ServiceType == "x_read" {
 			code = worker.X{Config: c}.Run(ctx, l)
+		} else if c.Executor == config.ExecutorServices && l.ServiceType == "reddit_read" {
+			code = worker.Reddit{Config: c}.Run(ctx, l)
 		} else if c.Executor == config.ExecutorServices && l.ServiceType == "web" {
 			w := webWorker(c)
 			if w.Browser == nil {

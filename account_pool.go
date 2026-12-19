@@ -78,7 +78,7 @@ func validHealth(state, code string) bool {
 		return false
 	}
 	switch code {
-	case "", "auth_required", "capacity_unavailable", "x_rate_limited", "prover_error", "x_request_failed", "report_pending", "expired", "invalid_lease", "service_unavailable", "x_incomplete", "execution_uncertain", "relay_misuse":
+	case "", "auth_required", "capacity_unavailable", "x_rate_limited", "reddit_rate_limited", "prover_error", "x_request_failed", "reddit_request_failed", "report_pending", "expired", "invalid_lease", "service_unavailable", "x_incomplete", "reddit_incomplete", "execution_uncertain", "relay_misuse":
 		return true
 	}
 	return false
@@ -598,7 +598,7 @@ func (p *servicePool) finishAccount(l *accountLease, code string) {
 			return
 		}
 	}
-	if l.kind == "reddit_read" && code == "auth_required" {
+	if l.kind == "reddit_read" && (code == "auth_required" || code == "reddit_rate_limited") {
 		p.refresh(time.Now())
 		if l.redditStamp == "" || l.account.spec.Path != l.config.RedditSession || worker.RedditSessionStamp(l.account.spec.Path) != l.redditStamp {
 			return
@@ -682,7 +682,7 @@ func (p *servicePool) settle(a *pooledAccount, code string, validation bool, kno
 	}
 	// An older transient result cannot shorten an authoritative quota reset or
 	// replace its exhausted state, including when another attempt finishes later.
-	if (code == "prover_error" || code == "x_request_failed") && s.state == "exhausted" && time.Now().Before(s.restUntil) {
+	if (code == "prover_error" || code == "x_request_failed" || code == "reddit_request_failed") && s.state == "exhausted" && time.Now().Before(s.restUntil) {
 		p.saveHealth()
 		return
 	}
@@ -702,7 +702,7 @@ func (p *servicePool) settle(a *pooledAccount, code string, validation bool, kno
 	case "auth_required":
 		s.state = "auth_required"
 		s.localAuthInvalid = false
-	case "x_rate_limited", "capacity_unavailable":
+	case "x_rate_limited", "reddit_rate_limited", "capacity_unavailable":
 		s.state = "exhausted"
 		until := time.Now().Add(15 * time.Minute)
 		if len(knownReset) == 1 && !knownReset[0].IsZero() {
@@ -714,7 +714,7 @@ func (p *servicePool) settle(a *pooledAccount, code string, validation bool, kno
 		if a.spec.Service == "x_read" {
 			p.recordXCooldown(a.identity.ID, s.restUntil, false)
 		}
-	case "prover_error", "x_request_failed":
+	case "prover_error", "x_request_failed", "reddit_request_failed":
 		s.state = "unreachable"
 		if until := time.Now().Add(capacityRest); until.After(s.restUntil) {
 			s.restUntil = until
@@ -833,7 +833,12 @@ func (p *servicePool) cooldown(lease *accountLease) func(time.Duration) {
 			a.entry.restUntil = until
 		}
 		if a.entry.state != "auth_required" {
-			a.entry.state, a.entry.lastError = "exhausted", "x_rate_limited"
+			a.entry.state = "exhausted"
+			if a.spec.Service == "reddit_read" {
+				a.entry.lastError = "reddit_rate_limited"
+			} else {
+				a.entry.lastError = "x_rate_limited"
+			}
 		}
 		p.saveHealth()
 	}

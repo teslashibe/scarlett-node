@@ -26,6 +26,34 @@ func beginLeaseDiagnostics(store *diagnostics.Store, l coordinator.Lease) *diagn
 			meta.ProofMode = "browser"
 		}
 	}
+	if l.ServiceType == "reddit_read" && l.RedditRequest != nil {
+		switch l.RedditRequest.Operation {
+		case "search", "subreddit_search":
+			meta.Operation = "search"
+		case "post_info":
+			meta.Operation = "post"
+		case "post_comments":
+			meta.Operation = "thread"
+		case "subreddit_listing":
+			meta.Operation = "search"
+		}
+		meta.Pages = 1
+		if len(l.RedditPayload) <= 65536 {
+			var plan struct {
+				Exchanges []json.RawMessage `json:"exchanges"`
+				ProofMode string            `json:"proof_mode"`
+			}
+			if json.Unmarshal(l.RedditPayload, &plan) == nil {
+				meta.Pages = max(1, min(coordinator.MaxXSearchPages, len(plan.Exchanges)))
+				switch plan.ProofMode {
+				case "relay":
+					meta.ProofMode = "relay"
+				case "", "mpc":
+					meta.ProofMode = "mpc"
+				}
+			}
+		}
+	}
 	if l.ServiceType == "x_read" && l.XRequest != nil {
 		switch l.XRequest.Operation {
 		case "search":

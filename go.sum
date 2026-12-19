@@ -60,12 +60,8 @@ github.com/rogpeppe/go-internal v1.10.0 h1:TMyTOH3F/DB16zRVcYyreMH6GnZZrwQVAoYjR
 github.com/rogpeppe/go-internal v1.10.0/go.mod h1:UQnix2H7Ngw/k4C5ijL5+65zddjncjaFoBhdsK/akog=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
-github.com/teslashibe/impersonate-go v0.2.1 h1:UQZ3zUVOMMDNSSKP9aAuqB+DPA5d516iI8/Jf0af8Es=
-github.com/teslashibe/impersonate-go v0.2.1/go.mod h1:fReByavm5+esAJZNDavx6s/S8OLqlXrATwDIsZArYD4=
 github.com/teslashibe/open-agent-api v0.1.32 h1:mlJKms7JWjCv1rc85kJdhlWUVF1tBZ9KYm1LrQKnu1Y=
 github.com/teslashibe/open-agent-api v0.1.32/go.mod h1:fW0n/FkwEGmxmkBztXn/qis3gyY58gJZeP6Zxo5ZClI=
-github.com/teslashibe/reddit-go v1.11.2-0.20261219220519-38d878b14056 h1:28u/XFC4q38ftq9Qp9aqmaI2i/GITgw6V4zE//jCREc=
-github.com/teslashibe/reddit-go v1.11.2-0.20261219220519-38d878b14056/go.mod h1:T+9OCekVCiVQZvlxHWegLpkc3FuDRjRmAImsvcHleYg=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
 github.com/xyproto/randomstring v1.0.5/go.mod h1:rgmS5DeNXLivK7YprL0pY+lTuhNQW3iGxZ18UQApw/E=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

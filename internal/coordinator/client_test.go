@@ -104,6 +104,7 @@ func TestWireFixtures(t *testing.T) {
 		{"lease-acceptance.json", &LeaseAcceptance{}},
 		{"lease-x.json", &Lease{}},
 		{"lease-x-pages10.json", &Lease{}},
+		{"lease-reddit.json", &Lease{}},
 		{"lease-web-offer.json", &Lease{}},
 		{"lease-web.json", &Lease{}},
 		{"heartbeat-web.json", &Heartbeat{}},
