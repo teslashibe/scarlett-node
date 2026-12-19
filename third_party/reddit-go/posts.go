@@ -202,7 +202,7 @@ func (c *Client) PostsInfoContext(ctx context.Context, ids []string) ([]Post, er
 		path := "/api/info?id=" + url.QueryEscape(strings.Join(fullnames, ",")) + "&raw_json=1"
 		body, err := c.publicGetContext(ctx, path)
 		if err != nil {
-			if isForbiddenReadError(err) {
+			if c.publicFallback(err) {
 				for _, fullname := range fullnames {
 					post, htmlErr := c.postPublicHTMLContext(ctx, strings.TrimPrefix(fullname, "t3_"))
 					if htmlErr != nil {
@@ -246,6 +246,10 @@ type PostCommentsOptions struct {
 	// Depth caps the comment-tree depth. Zero defers to Reddit's
 	// default (full tree). Set to 1 if you only want top-level replies.
 	Depth int
+	// MaxMoreRequests bounds expansion requests after the initial comment page.
+	// Zero uses 10, values above 200 use 200, and negative disables expansion.
+	// Reaching the cap returns the comments read so far without an error.
+	MaxMoreRequests int
 }
 
 // PostComments fetches the post and its comment tree by post ID. The
@@ -257,7 +261,8 @@ type PostCommentsOptions struct {
 //
 // Reddit's comment endpoint returns "more" placeholders for very deep or very
 // wide trees. PostComments expands them through /api/morechildren and comment
-// continuations so the returned slice contains the available tree within Depth.
+// continuations, bounded by MaxMoreRequests. Reaching that cap returns the
+// comments read so far without an error.
 func (c *Client) PostComments(id string, opts *PostCommentsOptions) (*Post, []Comment, error) {
 	return c.PostCommentsContext(context.Background(), id, opts)
 }
@@ -285,7 +290,7 @@ func (c *Client) PostCommentsContext(ctx context.Context, id string, opts *PostC
 	path := "/comments/" + bareID + ".json?" + q.Encode()
 	body, err := c.publicGetContext(ctx, path)
 	if err != nil {
-		if isForbiddenReadError(err) {
+		if c.publicFallback(err) {
 			return c.postCommentsPublicHTMLContext(ctx, bareID, opts)
 		}
 		return nil, nil, fmt.Errorf("fetching comments: %w", err)
@@ -361,17 +366,36 @@ func flattenComments(children []redditChild, out *[]Comment) {
 }
 
 const (
-	moreChildrenBatchSize = 100
-	continueCommentPrefix = "continue:"
+	moreChildrenBatchSize   = 100
+	continueCommentPrefix   = "continue:"
+	defaultMoreRequestLimit = 10
+	maxMoreRequestLimit     = 200
 )
+
+func moreRequestLimit(opts *PostCommentsOptions) int {
+	if opts == nil || opts.MaxMoreRequests == 0 {
+		return defaultMoreRequestLimit
+	}
+	if opts.MaxMoreRequests < 0 {
+		return 0
+	}
+	if opts.MaxMoreRequests > maxMoreRequestLimit {
+		return maxMoreRequestLimit
+	}
+	return opts.MaxMoreRequests
+}
 
 // expandComments resolves Reddit's "more" placeholders, including placeholders
 // nested in replies and in subsequent morechildren responses. Requested IDs are
 // deduplicated so a repeated placeholder can't create an expansion loop.
 func (c *Client) expandComments(ctx context.Context, postID string, opts *PostCommentsOptions, children []redditChild, out *[]Comment) error {
+	limit := moreRequestLimit(opts)
+	if limit == 0 {
+		return nil
+	}
 	requested := make(map[string]struct{})
 	pending := collectMoreCommentIDs(children, requested, nil)
-	for len(pending) > 0 {
+	for requests := 0; len(pending) > 0 && requests < limit; requests++ {
 		if strings.HasPrefix(pending[0], continueCommentPrefix) {
 			commentID := strings.TrimPrefix(pending[0], continueCommentPrefix)
 			pending = pending[1:]

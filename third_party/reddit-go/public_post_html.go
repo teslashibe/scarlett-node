@@ -103,7 +103,7 @@ func (c *Client) postCommentsPublicHTMLContext(ctx context.Context, postID strin
 		seen[comment.Fullname] = struct{}{}
 	}
 	visited := make(map[string]struct{})
-	for len(more) > 0 {
+	for requests := 0; len(more) > 0 && requests < moreRequestLimit(opts); {
 		next := more[0]
 		more = more[1:]
 		u, err := url.Parse(next)
@@ -116,6 +116,7 @@ func (c *Client) postCommentsPublicHTMLContext(ctx context.Context, postID strin
 		}
 		visited[key] = struct{}{}
 		publicCommentsOptionsQuery(u, opts)
+		requests++
 		page, err := c.publicHTMLGet(ctx, u.String())
 		if err != nil {
 			return nil, nil, fmt.Errorf("expanding comments: %w", err)
@@ -262,28 +263,40 @@ func publicMoreCommentLinks(src, postID string) []string {
 }
 
 func publicCommentDepths(comments []Comment, post Post) {
-	for range comments {
-		parents := make(map[string]Comment, len(comments))
-		for _, comment := range comments {
-			parents[comment.Fullname] = comment
+	parents := make(map[string]int, len(comments))
+	for i, comment := range comments {
+		parents[comment.Fullname] = i
+	}
+	// Resolve each parent chain once. The previous repeated full-slice passes
+	// were quadratic when Reddit returned a deep chain in reverse order.
+	state := make([]uint8, len(comments))
+	var resolveDepth func(int) (int, bool)
+	resolveDepth = func(i int) (int, bool) {
+		if state[i] == 2 {
+			return comments[i].Depth, true
 		}
-		changed := false
-		for i := range comments {
-			if comments[i].ParentID == post.Fullname {
-				if comments[i].Depth != 0 {
-					comments[i].Depth = 0
-					changed = true
-				}
-				continue
-			}
-			if parent, ok := parents[comments[i].ParentID]; ok && comments[i].Depth != parent.Depth+1 {
-				comments[i].Depth = parent.Depth + 1
-				changed = true
-			}
+		if state[i] == 1 {
+			return 0, false
 		}
-		if !changed {
-			return
+		state[i] = 1
+		defer func() { state[i] = 2 }()
+		if comments[i].ParentID == post.Fullname {
+			comments[i].Depth = 0
+			return 0, true
 		}
+		parent, ok := parents[comments[i].ParentID]
+		if !ok {
+			return comments[i].Depth, true
+		}
+		depth, ok := resolveDepth(parent)
+		if !ok {
+			return comments[i].Depth, false
+		}
+		comments[i].Depth = depth + 1
+		return comments[i].Depth, true
+	}
+	for i := range comments {
+		resolveDepth(i)
 	}
 }
 

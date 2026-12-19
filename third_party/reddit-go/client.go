@@ -66,6 +66,12 @@ type Options struct {
 	// ProxyURL. When HTTPClient is also set, the client is shallow-copied before
 	// Transport is installed.
 	Transport http.RoundTripper
+
+	// PublicHTMLFallback enables server-rendered HTML reads after a public JSON
+	// read returns 403. When no proxy, HTTP client, or transport is set, these
+	// reads use a Chrome TLS fingerprint to pass Reddit's bot challenge. It is
+	// off by default, so a 403 is returned without making an HTML request.
+	PublicHTMLFallback bool
 }
 
 // RateLimitWait contains sanitized timing for an intentional pacing wait.
@@ -85,9 +91,10 @@ func WithRateLimitWaitCallback(ctx context.Context, callback func(RateLimitWait)
 
 // Client is the main Reddit API client.
 type Client struct {
-	httpClient       *http.Client
-	publicHTMLClient *http.Client
-	token            string
+	httpClient         *http.Client
+	publicHTMLClient   *http.Client
+	publicHTMLFallback bool
+	token              string
 	// cookieHeader is the pre-baked Cookie header value for www.reddit.com
 	// requests. Computed once at construction so we don't re-stringify
 	// on every PostInsights call. Empty when Options.Cookies wasn't set.
@@ -184,7 +191,7 @@ func New(opts *Options) *Client {
 		httpClient.Transport = opts.Transport
 	}
 	publicHTMLClient := httpClient
-	if opts.HTTPClient == nil && opts.Transport == nil && proxyURL == "" {
+	if opts.PublicHTMLFallback && opts.HTTPClient == nil && opts.Transport == nil && proxyURL == "" {
 		// Reddit's public HTML edge challenges Go's default TLS fingerprint even
 		// when the same URL renders in a browser. Keep JSON traffic unchanged and
 		// use the existing Chrome transport for these server-rendered reads.
@@ -217,14 +224,19 @@ func New(opts *Options) *Client {
 	}
 
 	return &Client{
-		httpClient:       httpClient,
-		publicHTMLClient: publicHTMLClient,
-		token:            opts.Token,
-		cookieHeader:     cookieHeader,
-		userAgent:        ua,
-		minGap:           gap,
-		authCookies:      opts.Cookies,
+		httpClient:         httpClient,
+		publicHTMLClient:   publicHTMLClient,
+		publicHTMLFallback: opts.PublicHTMLFallback,
+		token:              opts.Token,
+		cookieHeader:       cookieHeader,
+		userAgent:          ua,
+		minGap:             gap,
+		authCookies:        opts.Cookies,
 	}
+}
+
+func (c *Client) publicFallback(err error) bool {
+	return c.publicHTMLFallback && isForbiddenReadError(err)
 }
 
 // newHTTPClient builds the Reddit API http.Client. When proxyURL is set, every

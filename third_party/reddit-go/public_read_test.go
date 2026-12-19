@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -432,4 +434,155 @@ func TestOptionsHTTPClientAndTransportInjection(t *testing.T) {
 			t.Fatalf("request through custom transport: %v", err)
 		}
 	})
+}
+
+const syntheticCommentCount = 10000
+
+func TestMoreRequestLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts *PostCommentsOptions
+		want int
+	}{
+		{name: "nil", opts: nil, want: 10},
+		{name: "default", opts: &PostCommentsOptions{}, want: 10},
+		{name: "three", opts: &PostCommentsOptions{MaxMoreRequests: 3}, want: 3},
+		{name: "negative", opts: &PostCommentsOptions{MaxMoreRequests: -1}, want: 0},
+		{name: "maximum", opts: &PostCommentsOptions{MaxMoreRequests: 200}, want: 200},
+		{name: "clamped", opts: &PostCommentsOptions{MaxMoreRequests: 201}, want: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := moreRequestLimit(tc.opts); got != tc.want {
+				t.Fatalf("moreRequestLimit = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func publicReadServerClient(server *httptest.Server) *Client {
+	return New(&Options{
+		HTTPClient:    server.Client(),
+		MinRequestGap: time.Nanosecond,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			req.URL.Scheme = "http"
+			req.URL.Host = server.Listener.Addr().String()
+			return server.Client().Transport.RoundTrip(req)
+		}),
+	})
+}
+
+func syntheticMoreJSONPage(t *testing.T) string {
+	t.Helper()
+	placeholders := make([]string, 0, syntheticCommentCount/moreChildrenBatchSize)
+	for start := 0; start < syntheticCommentCount; start += moreChildrenBatchSize {
+		ids := make([]string, 0, moreChildrenBatchSize)
+		for i := start; i < start+moreChildrenBatchSize; i++ {
+			ids = append(ids, fmt.Sprintf("comment%d", i))
+		}
+		placeholders = append(placeholders, moreThing(ids...))
+	}
+	return `[` + publicPostListing("post", "") + `,{"kind":"Listing","data":{"children":[` + strings.Join(placeholders, ",") + `]}}]`
+}
+
+func TestPostCommentsMoreRequestCapJSON(t *testing.T) {
+	initial := syntheticMoreJSONPage(t)
+	for _, tc := range []struct {
+		name         string
+		max          int
+		wantRequests int32
+		wantComments int
+	}{
+		{name: "default", max: 0, wantRequests: 11, wantComments: 1000},
+		{name: "three", max: 3, wantRequests: 4, wantComments: 300},
+		{name: "negative", max: -1, wantRequests: 1, wantComments: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				requests.Add(1)
+				switch req.URL.Path {
+				case "/comments/post.json":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, initial)
+				case "/api/morechildren.json":
+					ids := strings.Split(req.URL.Query().Get("children"), ",")
+					things := make([]string, 0, len(ids))
+					for _, id := range ids {
+						things = append(things, commentThing(id, "t3_post", `""`))
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"json":{"errors":[],"data":{"things":[`+strings.Join(things, ",")+`]}}}`)
+				default:
+					http.NotFound(w, req)
+				}
+			}))
+			defer server.Close()
+			client := publicReadServerClient(server)
+			_, comments, err := client.PostCommentsContext(context.Background(), "post", &PostCommentsOptions{MaxMoreRequests: tc.max})
+			if err != nil {
+				t.Fatalf("PostCommentsContext error: %v", err)
+			}
+			if got := requests.Load(); got != tc.wantRequests {
+				t.Fatalf("requests = %d, want %d", got, tc.wantRequests)
+			}
+			if len(comments) != tc.wantComments {
+				t.Fatalf("comments = %d, want partial count %d", len(comments), tc.wantComments)
+			}
+		})
+	}
+}
+
+func TestPostCommentsContinuationRequestCapJSON(t *testing.T) {
+	initial := `[` + publicPostListing("post", "") + `,{"kind":"Listing","data":{"children":[` + continueThing("comment0") + `]}}]`
+	for _, tc := range []struct {
+		name         string
+		max          int
+		wantRequests int32
+		wantComments int
+	}{
+		{name: "default", max: 0, wantRequests: 11, wantComments: 10},
+		{name: "three", max: 3, wantRequests: 4, wantComments: 3},
+		{name: "negative", max: -1, wantRequests: 1, wantComments: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if req.URL.Path == "/comments/post.json" {
+					_, _ = io.WriteString(w, initial)
+					return
+				}
+				const prefix = "/comments/post/_/"
+				if !strings.HasPrefix(req.URL.Path, prefix) || !strings.HasSuffix(req.URL.Path, ".json") {
+					http.NotFound(w, req)
+					return
+				}
+				id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, prefix), ".json")
+				var index int
+				if _, err := fmt.Sscanf(id, "comment%d", &index); err != nil || index < 0 || index >= syntheticCommentCount {
+					http.NotFound(w, req)
+					return
+				}
+				replies := `""`
+				if index+1 < syntheticCommentCount {
+					replies = `{"kind":"Listing","data":{"children":[` + continueThing(fmt.Sprintf("comment%d", index+1)) + `]}}`
+				}
+				page := `[` + publicPostListing("post", "") + `,{"kind":"Listing","data":{"children":[` + commentThing(id, "t1_parent", replies) + `]}}]`
+				_, _ = io.WriteString(w, page)
+			}))
+			defer server.Close()
+			client := publicReadServerClient(server)
+			_, comments, err := client.PostCommentsContext(context.Background(), "post", &PostCommentsOptions{MaxMoreRequests: tc.max})
+			if err != nil {
+				t.Fatalf("PostCommentsContext error: %v", err)
+			}
+			if got := requests.Load(); got != tc.wantRequests {
+				t.Fatalf("requests = %d, want %d", got, tc.wantRequests)
+			}
+			if len(comments) != tc.wantComments {
+				t.Fatalf("comments = %d, want partial count %d", len(comments), tc.wantComments)
+			}
+		})
+	}
 }
