@@ -12,7 +12,15 @@ import (
 )
 
 func TestRedditRuntimeSnapshotMatchesReviewedSource(t *testing.T) {
-	const root = "third_party/reddit-go"
+	verifyCompleteRuntimeSnapshot(t, "third_party/reddit-go", "github.com/teslashibe/reddit-go")
+}
+
+func TestImpersonateRuntimeSnapshotMatchesReviewedSource(t *testing.T) {
+	verifyCompleteRuntimeSnapshot(t, "third_party/impersonate-go", "github.com/teslashibe/impersonate-go")
+}
+
+func verifyCompleteRuntimeSnapshot(t *testing.T, root, module string) {
+	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(root, "UPSTREAM.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -25,8 +33,8 @@ func TestRedditRuntimeSnapshotMatchesReviewedSource(t *testing.T) {
 	if err := json.Unmarshal(raw, &metadata); err != nil {
 		t.Fatal(err)
 	}
-	if metadata.Module != "github.com/teslashibe/reddit-go" || !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(metadata.SourceRevision) || len(metadata.SHA256) == 0 {
-		t.Fatal("Reddit runtime snapshot requires an exact reviewed upstream commit and source inventory")
+	if metadata.Module != module || !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(metadata.SourceRevision) || len(metadata.SHA256) == 0 {
+		t.Fatal("runtime snapshot requires an exact reviewed upstream commit and source inventory")
 	}
 	actual := map[string]string{}
 	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
