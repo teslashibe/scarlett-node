@@ -487,3 +487,36 @@ func TestAccountEligibilityDeadlinePostsAvailabilityBeforePeriodicTick(t *testin
 		t.Fatalf("eligible operation wake granted generic readiness or missed search supply: %+v", after)
 	}
 }
+
+func TestLegacySearchRestKeepsThreadCapacity(t *testing.T) {
+	p := poolFixture(t, "x_read")
+	healthKind(t, p, "x_read")
+	p.accounts["x_read:legacy"].identity.ID = "123"
+	until := time.Now().Add(time.Hour)
+	p.xEligibility = func(id, operation string, now time.Time) time.Time {
+		if operation == "search" {
+			return until
+		}
+		return now
+	}
+	h := healthKind(t, p, "x_read")
+	if _, ok := p.acquireAccount("x_read", "search"); ok {
+		t.Fatal("accepted resting search")
+	}
+	s := eligibilityOperation(t, h, "search")
+	if s.RunnableCapacity != 0 || s.NextReadyAt == nil || !s.NextReadyAt.Equal(until) || eligibilityOperation(t, h, "thread").RunnableCapacity != 1 {
+		t.Fatalf("wrong availability %+v", h)
+	}
+	l, ok := p.acquireAccount("x_read", "thread")
+	if !ok {
+		t.Fatal("blocked eligible thread")
+	}
+	if eligibilityOperation(t, healthKind(t, p, "x_read"), "thread").RunnableCapacity != 0 {
+		t.Fatal("offered occupied slot")
+	}
+	p.finishAccount(l, "")
+	until = time.Now().Add(-time.Minute)
+	if eligibilityOperation(t, healthKind(t, p, "x_read"), "search").RunnableCapacity != 1 {
+		t.Fatal("did not recover")
+	}
+}
