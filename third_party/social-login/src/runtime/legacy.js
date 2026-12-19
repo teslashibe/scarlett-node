@@ -496,6 +496,13 @@ function cdpBrowserExecutable() {
   return fs.existsSync(systemExecutable) ? systemExecutable : chromium.executablePath();
 }
 
+function cdpSessionEnvironmentArgs() {
+  const args = [];
+  if (HEADLESS) args.push("--headless=new");
+  if (process.platform === "linux" && process.env.CAP_NO_SANDBOX !== "false") args.push("--no-sandbox");
+  return args;
+}
+
 async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
   const budget = currentLoginBudget();
   const dir = profileKey && PROFILE_BASE
@@ -511,6 +518,7 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
     `--user-data-dir=${dir}`,
     "--no-first-run",
     "--no-default-browser-check",
+    ...cdpSessionEnvironmentArgs(),
   ];
   if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
   const executable = cdpBrowserExecutable();
@@ -2959,6 +2967,7 @@ export const __test = {
   openLoginSession,
   openPlaywrightLoginSession,
   cdpBrowserExecutable,
+  cdpSessionEnvironmentArgs,
   normalizeRedditUsername,
   setCDPSessionOpener(opener) {
     const previous = cdpSessionOpener;
