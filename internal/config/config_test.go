@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/teslashibe/scarlett-node/internal/attempts"
+	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
 func TestOrigins(t *testing.T) {
@@ -307,11 +308,14 @@ func TestXAndWebProxyStateFiles(t *testing.T) {
 	t.Setenv("SCARLETT_VERIFIER", "127.0.0.1:7047")
 	t.Setenv("SCARLETT_PROVER", "scarlett-prover")
 	t.Setenv("SCARLETT_X_SESSION", filepath.Join(t.TempDir(), "synthetic-x.json"))
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := localfs.EnsureDir(dir); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("SCARLETT_STATE_DIR", dir)
 	raw := "http://user:password@proxy.example:8080"
 	for _, name := range []string{"x-egress-proxy", "web-egress-proxy"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(raw), 0600); err != nil {
+		if err := localfs.WriteAtomic(filepath.Join(dir, name), []byte(raw), false); err != nil {
 			t.Fatal(err)
 		}
 	}
