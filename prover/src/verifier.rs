@@ -390,8 +390,8 @@ fn kind(payload: &Value, durable: bool) -> Result<(Kind, Status)> {
     } else if payload["type"] == "reddit.read" {
         let (specs, max) = redditpolicy::validate_job(payload)?;
         let mode = redditpolicy::proof_mode(payload)?;
-        if durable && (specs.len() > MAX_DURABLE_X_EXCHANGES || max != 2 * specs.len()) {
-            bail!("durable Reddit jobs require 1-{MAX_DURABLE_X_EXCHANGES} exchanges with JSON and HTML attempts each");
+        if durable && (specs.len() > MAX_DURABLE_X_EXCHANGES || !(2 * specs.len()..=3 * specs.len()).contains(&max)) {
+            bail!("durable Reddit jobs require 1-{MAX_DURABLE_X_EXCHANGES} exchanges with 2-3 attempts each");
         }
         let pending = (0..specs.len()).collect();
         Ok((Kind::X(ReadSpecs::Reddit(Arc::new(specs), max), mode), Status::XRead { remaining_attempts: max, complete: false, pending, exchanges: Vec::new(), rejections: Vec::new() }))
@@ -978,6 +978,12 @@ mod durable_tests {
         assert_eq!(create(State(s.clone()), headers(), Json(r)).await.0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(s.1.lock().unwrap().by_job.is_empty());
         assert_eq!(create(State(s.clone()), headers(), Json(request(now_ms() + 30_000))).await.0, StatusCode::CREATED);
+
+        let dir3 = Temp::new();
+        let s3 = shared(&dir3.0);
+        let mut r3 = request(now_ms() + 30_000);
+        r3.payload = json!({"type":"reddit.read","exchanges":[{"operation":"post_comments","host":"www.reddit.com","target":"/comments/abc.json?limit=20&raw_json=1&sort=confidence"}],"max_attempts":3,"proof_mode":"relay","proof_policy":"reddit-relay-v1"});
+        assert_eq!(create(State(s3), headers(), Json(r3)).await.0, StatusCode::CREATED);
     }
 
     #[tokio::test]
