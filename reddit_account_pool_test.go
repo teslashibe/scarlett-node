@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
@@ -191,6 +192,10 @@ func TestRedditReadBoundToLogin(t *testing.T) {
 	}
 	l.account.redditIdentity.Stamp = "replacement"
 	observe("search", 200, true)
+	l.config.AccountCooldown(30 * time.Minute)
+	if !l.account.entry.restUntil.IsZero() {
+		t.Fatal("late cooldown held the replacement login")
+	}
 	if l.account.redditReads.Search.Served {
 		t.Fatal("late result overwrote replacement")
 	}

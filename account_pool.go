@@ -853,6 +853,10 @@ func (p *servicePool) cooldown(lease *accountLease) func(time.Duration) {
 		if lease.kind == "x_read" && identity == "" && (lease.xStamp == "" || a.spec.Path != lease.config.XSession || worker.XSessionStamp(a.spec.Path) != lease.xStamp) {
 			return
 		}
+		if lease.kind == "reddit_read" && (a.removed || lease.redditStamp == "" || lease.redditStamp != a.redditIdentity.Stamp ||
+			lease.redditIdentity != a.redditIdentity.ID || a.spec.Path != lease.config.RedditSession || worker.RedditSessionStamp(a.spec.Path) != lease.redditStamp) {
+			return
+		}
 		if wait < 15*time.Minute {
 			wait = 15 * time.Minute
 		}

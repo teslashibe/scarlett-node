@@ -471,3 +471,54 @@ func TestRedditRequestCatalogMatchesPinnedReads(t *testing.T) {
 		}
 	}
 }
+
+func TestRedditCommentHealthMatchesFocalPost(t *testing.T) {
+	request := coordinator.RedditRequest{Operation: "post_comments", PostID: "abc", Sort: "confidence", Limit: 20, Depth: 4}
+	body := redditComments(`{"kind":"t1","data":{"id":"top","link_id":"t3_abc","replies":{"kind":"Listing","data":{"children":[{"kind":"t1","data":{"id":"reply","link_id":"t3_abc","parent_id":"t1_top"}}]}}}}`)
+	for _, tc := range []struct {
+		name, body, code string
+		status           int
+	}{
+		{"replies", body, "", 200},
+		{"empty", redditComments(""), "", 200},
+		{"wrong post", strings.Replace(body, `"id":"abc"`, `"id":"other"`, 1), "reddit_incomplete", 200},
+		{"unrelated reply", strings.Replace(body, `"id":"reply","link_id":"t3_abc"`, `"id":"reply","link_id":"t3_other"`, 1), "reddit_incomplete", 200},
+		{"denied", "Forbidden", "reddit_request_failed", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, l, _ := redditFixture(t, request)
+			calls, observations := 0, 0
+			var wait time.Duration
+			c.AccountCooldown = func(d time.Duration) { wait = d }
+			c.ObserveRedditRead = func(op string, status int, served bool) {
+				observations++
+				if op != "post_comments" || status != tc.status || served != (tc.code == "") {
+					t.Errorf("unexpected comment health %s %d %v", op, status, served)
+				}
+			}
+			code := redditRun(c, l, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				res := xResponse(req, tc.status, tc.body)
+				if tc.status == 403 {
+					res.Header.Set("Retry-After", "1800")
+				}
+				return res, nil
+			}))
+			if calls != 1 || observations != 1 || code != tc.code {
+				t.Fatalf("calls %d observations %d code %q", calls, observations, code)
+			}
+			if tc.status == 403 && wait != 30*time.Minute || tc.status != 403 && wait != 0 {
+				t.Errorf("unexpected hold %v", wait)
+			}
+		})
+	}
+}
+
+func TestRedditRetryAfter(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	for value, want := range map[string]time.Duration{"": 0, "-1": 0, "n/a": 0, "30": 30 * time.Second, now.Add(time.Hour).Format(http.TimeFormat): time.Hour, now.Add(-time.Minute).Format(http.TimeFormat): 0} {
+		if got := redditRetryAfter(value, now); got != want {
+			t.Errorf("got %v want %v", got, want)
+		}
+	}
+}
