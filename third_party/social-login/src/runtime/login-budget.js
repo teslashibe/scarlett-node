@@ -16,7 +16,7 @@ export class LoginBudget {
   #limits;
   attempts = { browser: 0, credential: 0, solver: 0, complete: true };
 
-  constructor(input = {}, signals = [], expiresAt = Infinity) {
+  constructor(input = {}, signals = [], expiresAt = Infinity, maximums = {}) {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new ServiceError("invalid_budget", "budget must be an object", 400);
     }
@@ -24,8 +24,8 @@ export class LoginBudget {
     this.#limits = {};
     for (const [kind, fallback] of Object.entries(defaults)) {
       const value = input[`max_${kind}_attempts`] ?? fallback;
-      if (!Number.isSafeInteger(value) || value < 0 || value > 10) {
-        throw new ServiceError("invalid_budget", "attempt limits must be integers from 0 to 10", 400);
+      if (!Number.isSafeInteger(value) || value < 0 || value > (maximums[kind] ?? 10)) {
+        throw new ServiceError("invalid_budget", `attempt limits must be integers from 0 to ${maximums[kind] ?? 10}`, 400);
       }
       this.#limits[kind] = value;
     }

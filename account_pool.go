@@ -599,6 +599,7 @@ func (p *servicePool) finishAccount(l *accountLease, code string) {
 		}
 	}
 	if l.kind == "reddit_read" && (code == "auth_required" || code == "reddit_rate_limited") {
+
 		p.refresh(time.Now())
 		if l.redditStamp == "" || l.account.spec.Path != l.config.RedditSession || worker.RedditSessionStamp(l.account.spec.Path) != l.redditStamp {
 			return

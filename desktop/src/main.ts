@@ -259,6 +259,7 @@ function render(s: Snapshot) {
       const status = accountHealth(s, a);
       state.textContent = status === "ready" ? "Ready for jobs" : status === "exhausted" ? "Temporarily unavailable" : status;
     }
+
     text.append(title, state);
     if (!waiting && a.service === "x_read") {
       for (const { label, detail, tone } of xReadHealth(s, a)) {

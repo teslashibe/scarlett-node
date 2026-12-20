@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+
 	"testing"
 
 	"github.com/teslashibe/scarlett-node/internal/worker"

@@ -8,6 +8,7 @@ require (
 	github.com/ncruces/go-sqlite3 v0.34.4
 	github.com/teslashibe/open-agent-api v0.1.32
 	github.com/teslashibe/reddit-go v1.11.2-0.20261219231815-b6cf7f1c693c
+
 	github.com/teslashibe/x-go v1.18.8
 	go.yaml.in/yaml/v2 v2.4.2
 	golang.org/x/crypto v0.56.0

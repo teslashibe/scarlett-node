@@ -94,6 +94,7 @@ test("Network slots combine X and Reddit without confusing their health", () => 
   assert.match(localCapacity(reddit), /1 saved Reddit account · 1 verified Reddit account · 1 available Reddit slot/);
   const twenty = {...reddit, accounts:Array.from({length:20},(_,i)=>({id:`r${i+1}`,service:"reddit_read" as const,concurrency:1}))};
   assert.match(localCapacity(twenty), /20 saved Reddit accounts · 1 verified Reddit account · 1 available Reddit slot/);
+
   base.observation!.services![1].state = "auth_required";
   assert.equal(availableNetworkSlots(base), 1);
   base.observation!.services = [];
