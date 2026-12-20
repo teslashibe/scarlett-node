@@ -1353,21 +1353,23 @@ async function finishXLogin(session, verificationCode, proxyUrl) {
   }
 }
 
+async function prewarmXSession(proxyUrl, profileKey, signal) {
+  if (signal?.aborted) throw signal.reason || new Error("prewarm aborted");
+  const { page, close, persistent } = await openLoginSession({ proxyUrl, profileKey, stealth: true });
+  const abort = () => { void close("prewarm_aborted"); };
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: 60000 });
+    await humanWarm(page);
+    return { persistent, finalUrl: page.url() };
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    await close("prewarm_complete");
+  }
+}
+
 async function prewarmX(proxyUrl, profileKey, signal) {
-  return withProfileLock(profileKey, async () => {
-    if (signal?.aborted) throw signal.reason || new Error("prewarm aborted");
-    const { page, close, persistent } = await openLoginSession({ proxyUrl, profileKey, stealth: true });
-    const abort = () => { void close("prewarm_aborted"); };
-    signal?.addEventListener("abort", abort, { once: true });
-    try {
-      await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: 60000 });
-      await humanWarm(page);
-      return { persistent, finalUrl: page.url() };
-    } finally {
-      signal?.removeEventListener("abort", abort);
-      await close("prewarm_complete");
-    }
-  });
+  return withProfileLock(profileKey, () => prewarmXSession(proxyUrl, profileKey, signal));
 }
 
 const LINKEDIN_CODE_RE = /verification code|security code|enter (?:the |your )?(?:pin|code)|we (?:sent|emailed|texted).{0,80}(?:code|pin)|check your (?:email|phone|messages)/i;
@@ -2928,6 +2930,7 @@ async function runBrowserSignup(platform, input, proxyUrl, profileKey, signal) {
         solveRedditCaptcha: CAPSOLVER_API_KEY ? capsolverSolveRedditEnterprise : undefined,
         clearPreloginCaptcha: CAPSOLVER_API_KEY ? clearRedditPreloginCaptcha : undefined,
         applySolverCookies: applyCapsolverSessionCookies,
+        prewarmX: prewarmXSession,
       });
       return signup.signup(platform, input, proxyUrl, profileKey, signal);
     });

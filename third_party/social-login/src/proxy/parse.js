@@ -1,4 +1,18 @@
+import crypto from "node:crypto";
 import { ServiceError } from "../http/errors.js";
+
+// A Webshare rotating username gives a new exit on every connection, which
+// breaks multi-step signup risk checks. For one profile, replace -rotate with
+// a numeric sticky session ID so prewarm and signup share one global exit.
+export function signupProxyURL(rawProxy, profileKey) {
+  const url = new URL(rawProxy);
+  const username = decodeURIComponent(url.username || "");
+  if (url.hostname !== "p.webshare.io" || !/-rotate$/i.test(username)) return url.href;
+  const digest = crypto.createHash("sha256").update(`x-signup\0${profileKey}`).digest();
+  const sessionID = 100000 + (digest.readUInt32BE(0) % 900000);
+  url.username = username.replace(/-rotate$/i, `-${sessionID}`);
+  return url.href;
+}
 
 export function parseProxyURL(raw) {
   if (!raw) return undefined;

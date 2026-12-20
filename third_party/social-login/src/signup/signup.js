@@ -1,5 +1,6 @@
 import { MailTmMailbox } from "../email/mailtm.js";
 import { createTextVerifiedPhone } from "../phone/textverified.js";
+import { signupProxyURL } from "../proxy/parse.js";
 import { credentialSubmission, currentLoginBudget, loginSleep } from "../runtime/login-budget.js";
 import { advanceSignupState, randomSignupDetails, redditSignupCookies, SIGNUP_SELECTORS, xSignupCookies } from "./state.js";
 
@@ -33,14 +34,19 @@ async function type(locator, value) {
   }
 }
 
-async function button(page, patterns, { required = false, charge = false } = {}) {
-  for (const pattern of patterns) {
-    const locator = page.getByRole("button", { name: pattern }).first();
-    if (await locator.count().catch(() => 0) && !await locator.isDisabled().catch(() => false)) {
-      if (charge) credentialSubmission();
-      await locator.click({ timeout: 10_000 });
-      return true;
+async function button(page, patterns, { required = false, charge = false, waitMs = 0 } = {}) {
+  const deadline = Date.now() + timeout(waitMs);
+  for (;;) {
+    for (const pattern of patterns) {
+      const locator = page.getByRole("button", { name: pattern }).first();
+      if (await locator.count().catch(() => 0) && !await locator.isDisabled().catch(() => false)) {
+        if (charge) credentialSubmission();
+        await locator.click({ timeout: 10_000 });
+        return true;
+      }
     }
+    if (Date.now() >= deadline) break;
+    await loginSleep(200);
   }
   if (required) {
     const submit = page.locator('button[type="submit"], input[type="submit"]').first();
@@ -114,19 +120,20 @@ async function injectCaptcha(page, token) {
 }
 
 export class AccountSignup {
-  constructor({ openSession, mailFactory = MailTmMailbox.create, phoneFactory = createTextVerifiedPhone, solveRedditCaptcha, clearPreloginCaptcha, applySolverCookies }) {
+  constructor({ openSession, mailFactory = MailTmMailbox.create, phoneFactory = createTextVerifiedPhone, solveRedditCaptcha, clearPreloginCaptcha, applySolverCookies, prewarmX }) {
     this.openSession = openSession;
     this.mailFactory = mailFactory;
     this.phoneFactory = phoneFactory;
     this.solveRedditCaptcha = solveRedditCaptcha;
     this.clearPreloginCaptcha = clearPreloginCaptcha;
     this.applySolverCookies = applySolverCookies;
+    this.prewarmX = prewarmX;
   }
 
   async signup(platform, input, proxyUrl, profileKey, signal) {
     if (!proxyUrl) throw new Error("sticky proxy is required for signup");
     const details = randomSignupDetails();
-    if (platform === "x") return this.#x({ details, input, proxyUrl, profileKey });
+    if (platform === "x") return this.#x({ details, input, proxyUrl, profileKey, signal });
     const mailbox = await this.mailFactory({
       proxyUrl,
       signal: currentLoginBudget()?.signal || signal,
@@ -136,9 +143,13 @@ export class AccountSignup {
     throw new Error("unsupported signup platform");
   }
 
-  async #x({ details, input, proxyUrl, profileKey }) {
+  async #x({ details, input, proxyUrl, profileKey, signal }) {
     let state = advanceSignupState("start", "form");
-    const session = await this.openSession({ proxyUrl, profileKey, stealth: true });
+    const signupProxy = signupProxyURL(proxyUrl, profileKey);
+    // Warm the same persistent profile and sticky exit before opening the
+    // signup shell, as S'more does for X login, so X sees a returning device.
+    if (this.prewarmX) await this.prewarmX({ proxyUrl: signupProxy, profileKey, signal });
+    const session = await this.openSession({ proxyUrl: signupProxy, profileKey, stealth: true });
     const { context, page, close } = session;
     try {
       await page.goto("https://api.ipify.org", { waitUntil: "domcontentloaded", timeout: timeout(30_000) });
@@ -146,7 +157,7 @@ export class AccountSignup {
       if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(signupEgressIP)) throw new Error("signup public egress check failed");
       const phone = await this.phoneFactory({ context, input });
       await page.goto("https://x.com/i/flow/signup", { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
-      if (!await button(page, [/^continue with phone$/i], { required: true })) return failure(page, "x", "signup_form_unavailable");
+      if (!await button(page, [/^continue with phone$/i], { required: true, waitMs: 45_000 })) return failure(page, "x", "signup_form_unavailable");
       const phoneField = await field(page, 'input[type="tel"], input[name="phone"], input[name="phone_number"]', 30_000);
       if (!phoneField) return failure(page, "x", "signup_form_unavailable");
       await type(phoneField, phone.phoneNumber);

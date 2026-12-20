@@ -14,9 +14,12 @@ to the development snapshot alone cannot add endpoints to installed helpers.
 
 Local X and Reddit native browser onboarding is available through `POST /v1/signup` and
 `POST /v1/signup/bounded` with the same profile, sticky-proxy and budget binding
-as browser login. The mailbox or phone provider and browser share the caller's
-HTTP/SOCKS5 proxy, and every X signup verifies its actual public egress before
-submitting the phone number. X phone OTP is supplied by
+as browser login. For X, a Webshare rotating username is converted to a numeric
+global sticky session per profile so prewarm and signup keep one exit. X signup
+warms the persistent profile on `x.com` first, then reuses it and waits for the
+asynchronous onboarding shell. The mailbox or phone provider and browser share
+the caller's HTTP/SOCKS5 proxy, and every X signup verifies its actual public
+egress before submitting the phone number. X phone OTP is supplied by
 [TextVerified](https://www.textverified.com/) using a unique per-account number;
 no phone credential or message body is logged. Reddit email is supplied by
 [mail.tm](https://mail.tm/). Signup returns only validated X `auth_token` +
