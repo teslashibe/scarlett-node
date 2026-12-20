@@ -1,0 +1,33 @@
+{
+  "version": "node-v2",
+  "service_type": "reddit_read",
+  "job_id": "synthetic-reddit",
+  "signed_job_id": "synthetic-commitment",
+  "profile": "standard",
+  "model_id": "",
+  "prompt": "",
+  "max_input_tokens": 0,
+  "max_output_tokens": 0,
+  "input_sha256": "2c4ae90f823b023065562196eb1c099c2163114a1f2dea47d88856dd76a1536f",
+  "attempt": "1",
+  "fence": "f1",
+  "lease_deadline": "2100-01-01T00:00:00Z",
+  "settlement_deadline": "2100-01-01T00:01:00Z",
+  "verifier_token": "abababababababababababababababababababababababababababababababab",
+  "reddit_request": {
+    "operation": "search",
+    "query": "bitcoin",
+    "limit": 25
+  },
+  "reddit_payload": {
+    "type": "reddit.read",
+    "exchanges": [
+      {
+        "operation": "search",
+        "host": "www.reddit.com",
+        "target": "/search.json?limit=25&q=bitcoin&raw_json=1"
+      }
+    ],
+    "max_attempts": 2
+  }
+}

@@ -2,8 +2,9 @@ package main
 
 import (
 	"fmt"
-
 	"path/filepath"
+	"slices"
+
 	"testing"
 
 	"github.com/teslashibe/scarlett-node/internal/worker"
@@ -33,6 +34,18 @@ func redditPoolFixture(t *testing.T) (*servicePool, accountFile) {
 		saveVerifiedRedditFixture(t, p, account.Path, "t2_"+account.ID, "User-"+account.ID)
 	}
 	return p, f
+}
+
+func TestRedditRelayAdvertisementRequiresOptIn(t *testing.T) {
+	p, _ := redditPoolFixture(t)
+	p.config.XRelay = false
+	if len(healthKind(t, p, "reddit_read").ProofModes) != 0 {
+		t.Fatal("relay advertised before opt-in")
+	}
+	p.config.XRelay = true
+	if !slices.Equal(healthKind(t, p, "reddit_read").ProofModes, []string{"mpc", "relay"}) {
+		t.Fatal("missing advertised Reddit proof modes")
+	}
 }
 
 func TestRedditPoolSelectsDistinctVerifiedAccounts(t *testing.T) {
@@ -93,6 +106,30 @@ func TestRedditPoolAdmitsTwentyAccounts(t *testing.T) {
 		}
 		seen[lease.id] = true
 		p.finishAccount(lease, "")
+	}
+}
+
+func TestRedditPoolSettlesProviderFailures(t *testing.T) {
+	p, _ := redditPoolFixture(t)
+	limited, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("rate-limit account unavailable")
+	}
+	failed, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("failed-read account unavailable")
+	}
+	p.finishAccount(limited, "reddit_rate_limited")
+	p.finishAccount(failed, "reddit_request_failed")
+	states := map[string]accountStatus{}
+	for _, row := range p.accountStatus() {
+		states[row.ID] = row
+	}
+	if got := states[limited.id]; got.State != "exhausted" || got.LastError != "reddit_rate_limited" || got.RestUntil.IsZero() {
+		t.Fatal("Reddit rate limit did not rest its account", got)
+	}
+	if got := states[failed.id]; got.State != "unreachable" || got.LastError != "reddit_request_failed" {
+		t.Fatal("Reddit read failure did not rest its account", got)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"path/filepath"
 	"reflect"
+
 	"strings"
 	"testing"
 
@@ -144,4 +145,5 @@ func TestReadRedditSessionRejectsMalformedPublicAndIncompleteSessions(t *testing
 	if RedditConfigured(path) {
 		t.Fatal("shared Reddit session accepted")
 	}
+
 }

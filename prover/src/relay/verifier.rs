@@ -42,7 +42,6 @@ use crate::{
     body::{Sink, Stored},
     webpolicy::{Counts, FrameError, Framer, Response},
     xpolicy,
-    xprove::MAX_RECV,
 };
 
 /// Handshake bytes the verifier will accept from, or send to, the server.
@@ -260,17 +259,17 @@ trait Reader {
 }
 
 /// An X read: the whole response, relayed to the supplier as it arrives.
-struct XReader(Vec<u8>);
+struct XReader(Vec<u8>, usize);
 
 impl Reader for XReader {
     const PLAIN: bool = true;
     const HIDDEN: bool = true;
     fn push(&mut self, data: &[u8]) -> Result<bool> {
-        if self.0.len() + data.len() > MAX_RECV {
-            bail!("response exceeds {MAX_RECV} bytes");
+        if self.0.len() + data.len() > self.1 {
+            bail!("response exceeds {} bytes", self.1);
         }
         self.0.extend_from_slice(data);
-        Ok(xpolicy::response_complete(&self.0))
+        Ok(xpolicy::response_complete_limit(&self.0, self.1))
     }
     async fn flush(&mut self) -> Result<()> {
         Ok(())
@@ -279,7 +278,7 @@ impl Reader for XReader {
         bail!("server closed before the response was complete")
     }
     fn complete(&self) -> bool {
-        xpolicy::response_complete(&self.0)
+        xpolicy::response_complete_limit(&self.0, self.1)
     }
     fn tag(error: anyhow::Error, _: Failure) -> anyhow::Error {
         error
@@ -598,11 +597,19 @@ fn parse_request(payload: &[u8], transfers: usize) -> Result<Request> {
 ///
 /// `authorize` sees the public request and its hidden ranges before any key
 /// material is used for it, and must reject anything the job does not allow.
+#[cfg(test)]
 pub async fn run<S>(conn: &mut Conn<S>, config: Arc<ClientConfig>, server_name: &str, authorize: impl Fn(&[u8], &[Range<usize>]) -> Result<()>) -> Result<Outcome>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut received = XReader(Vec::new());
+    run_with_limit(conn, config, server_name, crate::xprove::MAX_RECV, authorize).await
+}
+
+pub async fn run_with_limit<S>(conn: &mut Conn<S>, config: Arc<ClientConfig>, server_name: &str, max_recv: usize, authorize: impl Fn(&[u8], &[Range<usize>]) -> Result<()>) -> Result<Outcome>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut received = XReader(Vec::new(), max_recv);
     let sealed = session(conn, config, server_name, authorize, &mut received, None).await?;
     conn.done(None, false).await?;
     Ok(Outcome { sent: sealed.sent, hidden: sealed.hidden, received: received.0 })
@@ -956,4 +963,10 @@ fn traffic_keys(conn: ClientConnection) -> Result<(ClientKey, Keys)> {
 #[cfg(test)]
 pub fn authorize_x(public: &[u8], hidden: &[Range<usize>]) -> Result<()> {
     xpolicy::check_request(public, hidden).map(|_| ())
+}
+
+/// The Reddit public-read request check alone, for relay tests without a job.
+#[cfg(test)]
+pub fn authorize_reddit(public: &[u8], hidden: &[Range<usize>]) -> Result<()> {
+    crate::redditpolicy::check_request(public, hidden).map(|_| ())
 }

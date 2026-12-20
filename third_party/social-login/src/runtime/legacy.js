@@ -487,25 +487,31 @@ function webglSpoofInit() {
   try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
 }
 
+function cdpBrowserExecutable() {
+  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
+  const system = process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  return fs.existsSync(system) ? system : chromium.executablePath();
+}
+
+function cdpBrowserArgs({ port, dir, proxyUrl, headless = HEADLESS, platform = process.platform, noSandbox = process.env.CAP_NO_SANDBOX }) {
+  const args = [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${dir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+  ];
+  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
+  if (headless) args.push("--headless=new");
+  if (platform === "linux" && noSandbox !== "false") args.push("--no-sandbox");
+  return args;
+}
+
 // openCDPSession starts a dedicated persistent Chrome profile and attaches to
 // it through Chrome's supported DevTools protocol instead of Playwright's
 // launch flags. X's Castle flow currently rejects Playwright-launched Chrome
 // even when the same account works in an attached browser session.
-function cdpBrowserExecutable() {
-  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
-  const systemExecutable = process.platform === "darwin"
-    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
-  return fs.existsSync(systemExecutable) ? systemExecutable : chromium.executablePath();
-}
-
-function cdpSessionEnvironmentArgs() {
-  const args = [];
-  if (HEADLESS) args.push("--headless=new");
-  if (process.platform === "linux" && process.env.CAP_NO_SANDBOX !== "false") args.push("--no-sandbox");
-  return args;
-}
-
 async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
   const budget = currentLoginBudget();
   const dir = profileKey && PROFILE_BASE
@@ -516,23 +522,17 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
   await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
   const port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
-  const args = [
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${dir}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    ...cdpSessionEnvironmentArgs(),
-  ];
   let proxyBridge;
+  let effectiveProxy = proxyUrl;
   if (proxyUrl) {
     const parsedProxy = new URL(proxyUrl);
     if (parsedProxy.username || parsedProxy.password) {
       proxyBridge = await startCDPProxyBridge(proxyUrl);
-      args.push(`--proxy-server=${proxyBridge.url}`);
-    } else {
-      args.push(`--proxy-server=${proxyUrl}`);
+      effectiveProxy = proxyBridge.url;
     }
   }
+  const args = cdpBrowserArgs({ port, dir, proxyUrl: effectiveProxy });
+
   const executable = cdpBrowserExecutable();
   budget?.use("browser");
   const child = spawn(executable, args, { detached: true, stdio: "ignore" });
@@ -3073,7 +3073,7 @@ export const __test = {
   openLoginSession,
   openPlaywrightLoginSession,
   cdpBrowserExecutable,
-  cdpSessionEnvironmentArgs,
+  cdpBrowserArgs,
   normalizeRedditUsername,
   setCDPSessionOpener(opener) {
     const previous = cdpSessionOpener;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refresh the complete reddit-go source snapshot from a reviewed commit.
+"""Refresh the reddit-go runtime snapshot from a reviewed commit.
 
 The snapshot includes upstream source, commands, tests and fixtures so offline
 node builds never need access to the private reddit-go repository. UPSTREAM.json
@@ -35,6 +35,8 @@ def main():
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise SystemExit("Invalid upstream revision")
     names = sorted(git(args.source, "ls-tree", "-r", "--name-only", revision).decode().splitlines())
+    # Keep upstream engineering notes and CI configuration out of public releases.
+    names = [name for name in names if not name.startswith(("docs/", ".claude/", ".cursor/", ".github/"))]
     if not names or not any(name.endswith(".go") for name in names):
         raise SystemExit("Upstream source is missing")
     root = Path(__file__).resolve().parents[1]
@@ -60,7 +62,7 @@ def main():
         "version": args.version,
         "source_repository": args.repository,
         "source_revision": revision,
-        "scope": "Complete upstream source, commands, tests and fixtures at source_revision. No local changes. Every shipped file is hashed so offline builds use exactly the reviewed source.",
+        "scope": "Upstream source, commands, tests and fixtures without internal documentation or CI configuration. No local changes. Every shipped file is hashed so offline builds use exactly the reviewed source.",
         "refresh": f"python3 scripts/refresh-reddit-go-runtime.py /path/to/upstream <revision> --version <module-version> --module {args.module} --repository {args.repository} --destination {destination_name}",
         "sha256": hashes,
     }

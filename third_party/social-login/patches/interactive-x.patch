@@ -1566,25 +1566,31 @@
 -// (warmed cookies + a stable device identity); otherwise it falls back to an
 -// ephemeral context. The webdriver flag is hidden in both cases; stealth
 -// sessions additionally mask the SwiftShader WebGL renderer.
++function cdpBrowserExecutable() {
++  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
++  const system = process.platform === "darwin"
++    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
++    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
++  return fs.existsSync(system) ? system : chromium.executablePath();
++}
++
++function cdpBrowserArgs({ port, dir, proxyUrl, headless = HEADLESS, platform = process.platform, noSandbox = process.env.CAP_NO_SANDBOX }) {
++  const args = [
++    `--remote-debugging-port=${port}`,
++    `--user-data-dir=${dir}`,
++    "--no-first-run",
++    "--no-default-browser-check",
++  ];
++  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
++  if (headless) args.push("--headless=new");
++  if (platform === "linux" && noSandbox !== "false") args.push("--no-sandbox");
++  return args;
++}
++
 +// openCDPSession starts a dedicated persistent Chrome profile and attaches to
 +// it through Chrome's supported DevTools protocol instead of Playwright's
 +// launch flags. X's Castle flow currently rejects Playwright-launched Chrome
 +// even when the same account works in an attached browser session.
-+function cdpBrowserExecutable() {
-+  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
-+  const systemExecutable = process.platform === "darwin"
-+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-+    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
-+  return fs.existsSync(systemExecutable) ? systemExecutable : chromium.executablePath();
-+}
-+
-+function cdpSessionEnvironmentArgs() {
-+  const args = [];
-+  if (HEADLESS) args.push("--headless=new");
-+  if (process.platform === "linux" && process.env.CAP_NO_SANDBOX !== "false") args.push("--no-sandbox");
-+  return args;
-+}
-+
 +async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
 +  const budget = currentLoginBudget();
 +  const dir = profileKey && PROFILE_BASE
@@ -1595,23 +1601,17 @@
 +  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
 +  const port = listener.address().port;
 +  await new Promise(resolve => listener.close(resolve));
-+  const args = [
-+    `--remote-debugging-port=${port}`,
-+    `--user-data-dir=${dir}`,
-+    "--no-first-run",
-+    "--no-default-browser-check",
-+    ...cdpSessionEnvironmentArgs(),
-+  ];
 +  let proxyBridge;
++  let effectiveProxy = proxyUrl;
 +  if (proxyUrl) {
 +    const parsedProxy = new URL(proxyUrl);
 +    if (parsedProxy.username || parsedProxy.password) {
 +      proxyBridge = await startCDPProxyBridge(proxyUrl);
-+      args.push(`--proxy-server=${proxyBridge.url}`);
-+    } else {
-+      args.push(`--proxy-server=${proxyUrl}`);
++      effectiveProxy = proxyBridge.url;
 +    }
 +  }
++  const args = cdpBrowserArgs({ port, dir, proxyUrl: effectiveProxy });
++
 +  const executable = cdpBrowserExecutable();
 +  budget?.use("browser");
 +  const child = spawn(executable, args, { detached: true, stdio: "ignore" });
@@ -2255,7 +2255,7 @@
    openLoginSession,
 +  openPlaywrightLoginSession,
 +  cdpBrowserExecutable,
-+  cdpSessionEnvironmentArgs,
++  cdpBrowserArgs,
 +  normalizeRedditUsername,
 +  setCDPSessionOpener(opener) {
 +    const previous = cdpSessionOpener;
@@ -2926,6 +2926,48 @@
 + try {next.restore(state);assert.equal(next.deadline,state.deadline);assert.deepEqual(next.attempts,state.attempts);assert.throws(()=>next.use('browser'),e=>e.code==='attempts_exhausted');assert.throws(()=>next.use('credential'),e=>e.code==='attempts_exhausted');}finally{await next.dispose();}
 +});
 --- /dev/null
++++ b/test/browser-executable.test.js
+@@ -0,0 +1,39 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import fs from "node:fs";
++
++process.env.CAP_BROWSER_EXECUTABLE_PATH = "";
++const { chromium } = await import("playwright");
++const { __test: runtime } = await import("../src/runtime/legacy.js");
++
++test("CDP uses system Chrome when present and Playwright Chromium otherwise", t => {
++  const system = process.platform === "darwin"
++    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
++    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
++  let systemExists = false;
++  t.mock.method(fs, "existsSync", () => systemExists);
++  t.mock.method(chromium, "executablePath", () => "/playwright/bundled/chromium");
++  assert.equal(runtime.cdpBrowserExecutable(), "/playwright/bundled/chromium");
++  systemExists = true;
++  assert.equal(runtime.cdpBrowserExecutable(), system);
++});
++
++test("CDP launch flags match headless and Linux sandbox settings", () => {
++  const base = { port: 9222, dir: "/private/profile", proxyUrl: "http://proxy.example:8080" };
++  for (const noSandbox of [undefined, "true"]) {
++    const args = runtime.cdpBrowserArgs({ ...base, platform: "linux", headless: true, noSandbox });
++    assert.ok(args.includes("--headless=new"));
++    assert.ok(args.includes("--no-sandbox"));
++    assert.ok(args.includes("--proxy-server=http://proxy.example:8080"));
++    assert.ok(args.includes("--user-data-dir=/private/profile"));
++  }
++  const sandboxed = runtime.cdpBrowserArgs({ ...base, platform: "linux", headless: true, noSandbox: "false" });
++  assert.ok(sandboxed.includes("--headless=new"));
++  assert.equal(sandboxed.includes("--no-sandbox"), false);
++  const linuxVisible = runtime.cdpBrowserArgs({ ...base, platform: "linux", headless: false });
++  assert.equal(linuxVisible.includes("--headless=new"), false);
++  assert.ok(linuxVisible.includes("--no-sandbox"));
++  const macVisible = runtime.cdpBrowserArgs({ ...base, platform: "darwin", headless: false });
++  assert.equal(macVisible.includes("--headless=new"), false);
++  assert.equal(macVisible.includes("--no-sandbox"), false);
++});
+--- /dev/null
 +++ b/test/fixtures/reddit-otp-email.json
 @@ -0,0 +1,5 @@
 +{
@@ -3198,7 +3240,7 @@
 +});
 --- a/test/recovery-contract.test.js
 +++ b/test/recovery-contract.test.js
-@@ -11,10 +11,28 @@
+@@ -11,10 +11,16 @@
  const { chromium } = await import("playwright");
  const { SocialLoginService } = await import("../src/service.js");
  const { __test: runtime } = await import("../src/runtime/legacy.js");
@@ -3212,18 +3254,6 @@
 + assert.equal(runtime.normalizeRedditUsername("'Annual-Monitor6423"), "Annual-Monitor6423");
 + assert.equal(runtime.normalizeRedditUsername("  ''Ok-Bar-9165  "), "Ok-Bar-9165");
 +});
-+
-+test("CDP browser falls back to Playwright Chromium when system Chrome is absent", (t) => {
-+ t.mock.method(fs, "existsSync", () => false);
-+ assert.equal(runtime.cdpBrowserExecutable(), chromium.executablePath());
-+});
-+
-+test("CDP browser receives headless and platform sandbox flags", () => {
-+ const args = runtime.cdpSessionEnvironmentArgs();
-+ assert.ok(args.includes("--headless=new"));
-+ assert.equal(args.includes("--no-sandbox"), process.platform === "linux" && process.env.CAP_NO_SANDBOX !== "false");
-+});
-+
  
  const request = (platform, key, limits = {}) => ({
    platform, profile_key: key, username: "", password: "",

@@ -249,7 +249,7 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 			// A node that has halted relay after catching its verifier, or
 			// rests it after unopened sessions, keeps advertising MPC so the
 			// coordinator keeps sending it that work.
-			if kind == "x_read" && p.config.XRelay {
+			if (kind == "x_read" || kind == "reddit_read") && p.config.XRelay {
 				if worker.RelayPaused() {
 					h.ProofModes = []string{"mpc"}
 				} else {

@@ -25,9 +25,10 @@ type LeaseAcceptance struct {
 // 118 s). An x_read offer need not carry its payload, so the node cannot count
 // its pages before acceptance; the coordinator's deadline bounds the job.
 const (
-	MaxCodexOfferLifetime = 120 * time.Second
-	MaxXOfferLifetime     = 300 * time.Second
-	MaxWebOfferLifetime   = 300 * time.Second
+	MaxCodexOfferLifetime  = 120 * time.Second
+	MaxXOfferLifetime      = 300 * time.Second
+	MaxRedditOfferLifetime = 300 * time.Second
+	MaxWebOfferLifetime    = 300 * time.Second
 )
 
 // OfferLifetime is the longest lease a node accepts for service.
@@ -37,6 +38,8 @@ func OfferLifetime(service string) time.Duration {
 		return MaxWebOfferLifetime
 	case "x_read":
 		return MaxXOfferLifetime
+	case "reddit_read":
+		return MaxRedditOfferLifetime
 	}
 	return MaxCodexOfferLifetime
 }
@@ -137,7 +140,7 @@ func digest(value string) bool {
 // ValidOffer applies Accept's local checks to the unchanged offered terms. A
 // failure here means acceptance HTTP is never sent for the offer.
 func ValidOffer(offer Lease, now time.Time) error {
-	if !offer.AcceptanceRequired || offer.Version != Version || offer.VerifierToken != "" || !digest(offer.RequestSHA256) || !digest(offer.SignedJobID) || (offer.ServiceType != "codex" && offer.ServiceType != "x_read" && offer.ServiceType != "web") || !offer.LeaseDeadline.After(now) || offer.LeaseDeadline.After(now.Add(OfferLifetime(offer.ServiceType)+OfferClockSkew)) || !offer.SettlementDeadline.Equal(offer.LeaseDeadline) {
+	if !offer.AcceptanceRequired || offer.Version != Version || offer.VerifierToken != "" || !digest(offer.RequestSHA256) || !digest(offer.SignedJobID) || (offer.ServiceType != "codex" && offer.ServiceType != "x_read" && offer.ServiceType != "reddit_read" && offer.ServiceType != "web") || !offer.LeaseDeadline.After(now) || offer.LeaseDeadline.After(now.Add(OfferLifetime(offer.ServiceType)+OfferClockSkew)) || !offer.SettlementDeadline.Equal(offer.LeaseDeadline) {
 		return errors.New("invalid community offer")
 	}
 	// The pre-warm hint belongs to relay web offers only.
