@@ -22,6 +22,12 @@ test("Native X account input acknowledgments follow the visible import form tab 
   };
   assert.equal(nextAfterAccount(true), "x-profile");
   assert.equal(nextAfterAccount(false), "x-token");
+  const nextAfter = (id: string) => {
+    const enabled = controls.filter((control) => !control.disabled);
+    return enabled[enabled.findIndex((control) => control.id === id) + 1]?.id;
+  };
+  assert.equal(nextAfter("x-token"), "x-ct0");
+  assert.equal(nextAfter("x-ct0"), "submit");
   assert.match(form, /<input id="x-capacity" type="hidden" value="1">/);
   assert.match(form, /<label>Browser profile<select id="x-profile"/);
   assert.match(form, /<label>auth_token<input id="x-token"/);

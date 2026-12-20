@@ -719,9 +719,9 @@ test("X warm-up stages and daily budget render clear status rows and layout expo
   h.reads = { warmup_stage: "seasoned", day_reads: 0, day_limit: 0 };
   assert.equal(readHealth(s, xAccount)[0].label, "Search");
 
-  // Layout exposes #x-aged after #x-ct0 and before the Connect X submit button.
+  // Layout exposes #x-aged after the Connect X submit button so ct0 -> Connect X tab order holds.
   assert.match(
     layout,
-    /<input id="x-ct0"[^>]*><\/label>\s*<label id="x-aged-row" class="check"><input id="x-aged" type="checkbox">Pre-aged X account · skip new-account warm-up<\/label>\s*<button type="submit">Connect X<\/button>/,
+    /<input id="x-ct0"[^>]*><\/label><button type="submit">Connect X<\/button>\s*<label id="x-aged-row" class="check"><input id="x-aged" type="checkbox">Pre-aged X account · skip new-account warm-up<\/label>/,
   );
 });
