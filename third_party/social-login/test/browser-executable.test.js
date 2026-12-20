@@ -17,3 +17,23 @@ test("CDP uses system Chrome when present and Playwright Chromium otherwise", t 
   systemExists = true;
   assert.equal(runtime.cdpBrowserExecutable(), system);
 });
+
+test("CDP launch flags match headless and Linux sandbox settings", () => {
+  const base = { port: 9222, dir: "/private/profile", proxyUrl: "http://proxy.example:8080" };
+  for (const noSandbox of [undefined, "true"]) {
+    const args = runtime.cdpBrowserArgs({ ...base, platform: "linux", headless: true, noSandbox });
+    assert.ok(args.includes("--headless=new"));
+    assert.ok(args.includes("--no-sandbox"));
+    assert.ok(args.includes("--proxy-server=http://proxy.example:8080"));
+    assert.ok(args.includes("--user-data-dir=/private/profile"));
+  }
+  const sandboxed = runtime.cdpBrowserArgs({ ...base, platform: "linux", headless: true, noSandbox: "false" });
+  assert.ok(sandboxed.includes("--headless=new"));
+  assert.equal(sandboxed.includes("--no-sandbox"), false);
+  const linuxVisible = runtime.cdpBrowserArgs({ ...base, platform: "linux", headless: false });
+  assert.equal(linuxVisible.includes("--headless=new"), false);
+  assert.ok(linuxVisible.includes("--no-sandbox"));
+  const macVisible = runtime.cdpBrowserArgs({ ...base, platform: "darwin", headless: false });
+  assert.equal(macVisible.includes("--headless=new"), false);
+  assert.equal(macVisible.includes("--no-sandbox"), false);
+});

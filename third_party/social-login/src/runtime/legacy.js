@@ -492,6 +492,19 @@ function cdpBrowserExecutable() {
   return fs.existsSync(system) ? system : chromium.executablePath();
 }
 
+function cdpBrowserArgs({ port, dir, proxyUrl, headless = HEADLESS, platform = process.platform, noSandbox = process.env.CAP_NO_SANDBOX }) {
+  const args = [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${dir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+  ];
+  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
+  if (headless) args.push("--headless=new");
+  if (platform === "linux" && noSandbox !== "false") args.push("--no-sandbox");
+  return args;
+}
+
 // openCDPSession starts a dedicated persistent Chrome profile and attaches to
 // it through Chrome's supported DevTools protocol instead of Playwright's
 // launch flags. X's Castle flow currently rejects Playwright-launched Chrome
@@ -506,13 +519,7 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
   await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
   const port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
-  const args = [
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${dir}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-  ];
-  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
+  const args = cdpBrowserArgs({ port, dir, proxyUrl });
   const executable = cdpBrowserExecutable();
   budget?.use("browser");
   const child = spawn(executable, args, { detached: true, stdio: "ignore" });
@@ -2959,6 +2966,7 @@ export const __test = {
   openLoginSession,
   openPlaywrightLoginSession,
   cdpBrowserExecutable,
+  cdpBrowserArgs,
   normalizeRedditUsername,
   setCDPSessionOpener(opener) {
     const previous = cdpSessionOpener;
