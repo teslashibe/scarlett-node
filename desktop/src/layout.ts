@@ -81,9 +81,8 @@ export const layout = `
             <p class="muted">Close the selected browser before importing. The OS may ask for permission; protected stores can use cookie paste</p>
             <div class="form-divider"><span>Or paste session cookies</span></div>
             <label>auth_token<input id="x-token" type="password" autocomplete="off" spellcheck="false" maxlength="64" required></label>
-            <label>ct0<input id="x-ct0" type="password" autocomplete="off" spellcheck="false" maxlength="160" required></label>
-            <label id="x-aged-row" class="check"><input id="x-aged" type="checkbox">Pre-aged X account · skip new-account warm-up</label>
-            <button type="submit">Connect X</button><p id="x-import-note" class="muted"></p>
+            <label>ct0<input id="x-ct0" type="password" autocomplete="off" spellcheck="false" maxlength="160" required></label><button type="submit">Connect X</button>
+            <label id="x-aged-row" class="check"><input id="x-aged" type="checkbox">Pre-aged X account · skip new-account warm-up</label><p id="x-import-note" class="muted"></p>
           </form>
         </details>
         <details id="reddit-panel" class="connection">
