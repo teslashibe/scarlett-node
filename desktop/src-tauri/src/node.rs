@@ -435,10 +435,10 @@ fn reddit_session_input(session: &str) -> Result<Vec<u8>> {
     }
     let value: Value = serde_json::from_str(session).map_err(|_| Error::InvalidInput)?;
     let object = value.as_object().ok_or(Error::InvalidInput)?;
-    if !object
+    if object
         .get("token")
         .and_then(Value::as_str)
-        .is_some_and(|token| !token.is_empty())
+        .is_none_or(|token| token.is_empty())
         || object.get("cookies").is_some_and(|v| !v.is_object())
         || object.get("proxy").is_some_and(|v| !v.is_string())
         || object.get("username").is_some_and(|v| !v.is_string())
