@@ -9,24 +9,26 @@
 
 <p align="center">
   A program you run at home, as a desktop app or a headless binary, that earns points on the Scarlett network<br>
-  by proving with TLS proofs that an X read, a Codex run or a public web page came straight from its source, unaltered.
+  by proving with TLS proofs that an X read, a Reddit read, a Codex run or a public web page came straight from its source, unaltered.
 </p>
 
 <p align="center">
   <a href="https://github.com/teslashibe/scarlett-node/actions/workflows/ci.yml"><img src="https://github.com/teslashibe/scarlett-node/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/teslashibe/scarlett-node/releases"><img src="https://img.shields.io/github/v/release/teslashibe/scarlett-node" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&logoColor=white" alt="Go 1.25">
+  <img src="https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white" alt="Go 1.26">
   <img src="https://img.shields.io/badge/Rust-1.95-DEA584?logo=rust&logoColor=white" alt="Rust 1.95">
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-555" alt="macOS, Windows, Linux">
 </p>
 
 <p align="center">
   <b><a href="docs/REFERENCE.md">Full technical reference</a></b> ·
-  <a href="https://network.scarlett.ai/docs/">Operator docs</a> ·
+  <a href="https://docs.scarlett.ai/nodes/">Operator docs</a> ·
   <a href="packaging/INSTALL.md">Install</a> ·
   <a href="desktop/README.md">Desktop app</a> ·
+  <a href=".agents/skills/scarlett-node/SKILL.md">Setup skill</a> ·
   <a href="api/node-v1.openapi.yaml">Wire API</a> ·
-  <a href="api/x-request-catalog.json">X request catalog</a>
+  <a href="api/x-request-catalog.json">X catalog</a> ·
+  <a href="api/reddit-request-catalog.json">Reddit catalog</a>
 </p>
 
 ---
@@ -226,6 +228,20 @@ Reddit account sessions use the same sticky routing through `SCARLETT_REDDIT_EGR
 | Reads allowed | Typed jobs use the four catalog reads; the transport allows 14 | Only the four catalog reads; the verifier refuses others |
 | Default | Always served | On; `SCARLETT_X_RELAY=0` turns it off |
 
+### Reddit reads
+
+The node serves five public Reddit reads, published in [`api/reddit-request-catalog.json`](api/reddit-request-catalog.json):
+
+| Read | Operation | Scope |
+| --- | --- | --- |
+| Search | `search` | Global search, 1 to 100 posts per page, 1 to 10 cursor-chained pages |
+| Subreddit search | `subreddit_search` | Subreddit search, 1 to 100 posts per page, 1 to 10 cursor-chained pages |
+| Subreddit listing | `subreddit_listing` | `hot`, `new`, `top` or `rising`, 1 to 100 posts per page, 1 to 10 cursor-chained pages |
+| Post | `post_info` | One post by `t3_` ID |
+| Comments | `post_comments` | One post's comment tree (`comment_limit` up to 500, `comment_depth` up to 10) |
+
+Each exchange pins an exact `GET` to `www.reddit.com` or `oauth.reddit.com`, proven by MPC-TLS (`scarlett-prover prove-reddit`) or keyed relay (`scarlett-prover relay-reddit`, policy `reddit-relay-v1`, controlled by `SCARLETT_X_RELAY`). Only the OAuth `Authorization` bearer value and the `token_v2`, `reddit_session`, `csrf_token`, `loid`, `session` and `session_tracker` cookie values are hidden. When Reddit challenges a JSON endpoint, the worker falls back to the derived public HTML target allowed by the verifier plan, deduplicating rotated session cookies across cursor-chained pages and retrying transient proxy 502s without spending verifier attempts.
+
 ### Web pages
 
 A `web` job fetches one public `https` page from the node's own connection, so the site sees the node's IP (a home connection, or a residential proxy in front of a server). It needs no account. The verifier is the TLS client through the node's TCP connection (`scarlett-prover relay-web`, keyed relay with nothing hidden), so the node never sees the page and cannot alter it; buyers receive a Scarlett-signed attestation of what the verifier received. It is not a zero-knowledge proof.
@@ -294,11 +310,11 @@ Settings come from the environment, typically via `~/.config/scarlett-node/node.
 | `SCARLETT_X_SESSION` | Absolute path to a private x-go session JSON file (single-account mode) |
 | `SCARLETT_REDDIT_SESSION` | Absolute path to a private Reddit session JSON file (single-account mode) |
 | `SCARLETT_ACCOUNTS_FILE` | Absolute path of the multi-account registry, if not in the state directory |
-| `SCARLETT_X_RELAY` | Serve X jobs proven by keyed relay; `0` serves MPC-TLS only |
+| `SCARLETT_X_RELAY` | Serve X and Reddit jobs proven by keyed relay; `0` serves MPC-TLS only |
 | `SCARLETT_CODEX_CONCURRENCY` | Total simultaneous Codex jobs across accounts |
-| `SCARLETT_X_CONCURRENCY` | Total simultaneous X jobs across accounts, 1–32 headless or 1–8 in desktop Device settings |
-| `SCARLETT_REDDIT_CONCURRENCY` | Total simultaneous Reddit jobs across accounts, 1–32 |
-| `SCARLETT_REDDIT_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 proxy for Reddit session validation; desktop uses private state file `reddit-egress-proxy`; Webshare sticky endpoints are assigned per account |
+| `SCARLETT_X_CONCURRENCY` | Total simultaneous X jobs across accounts, 1–32 (headless and desktop Device settings) |
+| `SCARLETT_REDDIT_CONCURRENCY` | Total simultaneous Reddit jobs across accounts, 1–32 (headless and desktop Device settings) |
+| `SCARLETT_REDDIT_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 proxy for Reddit session validation and proofs; desktop uses private state file `reddit-egress-proxy`; Webshare sticky endpoints are assigned per account |
 | `SCARLETT_X_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 proxy for every X login, API request and proof connection; desktop uses private state file `x-egress-proxy`; Webshare sticky endpoints are assigned per account |
 | `SCARLETT_X_ACCOUNT_CONCURRENCY` | Optional ceiling per authenticated X account, 1–32; CLI default 32 retains the registry limit, desktop sets 1 |
 | `SCARLETT_WEB_CONCURRENCY` | Simultaneous web pages, 1–32, or `auto` to adapt between 2 and 16 from 4 (default 4) |
@@ -344,11 +360,11 @@ scarlett-node accounts login-x research 1        # browser login with hidden pro
 scarlett-node accounts login-x research 1 reconnect # verify saved session first, then recover if expired
 ```
 
-Reddit account registration accepts the saved `{username,token,cookies,proxy}` session schema. The node verifies each identity with Reddit's `MeContext` through its sticky proxy, rejects duplicate identities, and binds the verified identity to the exact credential bytes. Reconnect requires the same Reddit identity. The desktop Connect a Reddit session form uses the same verified flow. Coordinator pricing, Reddit proof execution and public-read dispatch are separate from this account infrastructure.
+Reddit account registration accepts the saved `{username,token,cookies,proxy}` session schema. The node verifies each identity with Reddit's `MeContext` through its sticky proxy, rejects duplicate identities, and binds the verified identity to the exact credential bytes. Reconnect requires the same Reddit identity. The desktop **Connect a Reddit session** form uses the same verified flow.
 
 ## Development
 
-Go module `github.com/teslashibe/scarlett-node` on Go 1.25; the Rust proof helper in `prover/` pins Rust 1.95 through `prover/rust-toolchain.toml`.
+Go module `github.com/teslashibe/scarlett-node` on Go 1.26; the Rust proof helper in `prover/` pins Rust 1.95 through `prover/rust-toolchain.toml`.
 
 ```sh
 go build ./...
@@ -402,7 +418,7 @@ Offline fixtures cover the operation lifecycle and account replacement. They do 
 
 Each verified X identity has one execution lane and a shared local quota domain. Adding another session for the same X identity does not add capacity. Reusing an identity on another node does not create independent provider quota; these checks currently cover one node.
 
-The node accepts up to 32 X accounts and 32 Reddit accounts, but account count alone does not raise the job limit. Set `SCARLETT_X_CONCURRENCY` from 1 to 32 on a headless node. In the desktop app, use **Device settings → Maximum simultaneous X and Reddit jobs** (1–8, default 2). Actual parallelism is the smallest of that setting, ready distinct accounts and available provider quota. For example, after connecting 10 accounts, raise the desktop limit toward 8 or set `SCARLETT_X_CONCURRENCY=10` headlessly; leaving it at 2 still runs only 2 X jobs at once. Changes apply the next time the node starts.
+The node accepts up to 32 X accounts and 32 Reddit accounts, but account count alone does not raise the job limit. Set `SCARLETT_X_CONCURRENCY` and `SCARLETT_REDDIT_CONCURRENCY` from 1 to 32 on a headless node. In the desktop app, use **Device settings → Maximum simultaneous X and Reddit jobs** (1–32, default 2). Actual parallelism is the smallest of that setting, ready distinct accounts and available provider quota. For example, after connecting 12 accounts, raise the desktop limit to 12 or set `SCARLETT_X_CONCURRENCY=12` / `SCARLETT_REDDIT_CONCURRENCY=12` headlessly; leaving it at 2 still runs only 2 jobs per service at once. Changes apply the next time the node starts.
 
 Heartbeats report the physical configured ceiling separately from current runnable capacity. Managed accounts expose bounded aggregate account counts and readiness for search, profile, post and thread. Operation capacities overlap and must never be added together. A known eligibility deadline posts the node's availability at that deadline while the heartbeat stays held; dispatch still checks the selected identity and session before accepting the immutable request. Inherited unresolved X journals hold X admission until reconciliation because those records cannot prove their original account identity.
 
