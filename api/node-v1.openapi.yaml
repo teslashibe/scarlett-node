@@ -707,7 +707,7 @@ components:
           maxItems: 2
           uniqueItems: true
           description: >-
-            x_read only. Proof modes the operator lets this node serve. Absent means mpc only,
+            x_read and reddit_read only. Proof modes the operator lets this node serve. Absent means mpc only,
             which is all a node without the field serves. A coordinator must not send a relay
             job to a node that does not list relay, and should omit proof_mode on mpc jobs so
             nodes that predate the field still accept them.

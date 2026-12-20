@@ -17,7 +17,17 @@ use crate::{
 
 pub const WWW_HOST: &str = "www.reddit.com";
 pub const OAUTH_HOST: &str = "oauth.reddit.com";
-pub const MAX_RECV: usize = 32 << 20;
+pub const MAX_RECV: usize = 2 << 20;
+// Count serialized bytes too. Control characters and quotes can make the
+// durable representation much larger than a decoded response.
+const MAX_ENCODED_EXCHANGE: usize = 5 << 19;
+
+/// Even unsuccessful exchanges can be retained. Reserve space for the
+/// payload, every attempt, and the bounded receipt envelope (128-byte IDs,
+/// token, expiry, status, indices, counts and timings for at most 20 attempts).
+pub fn receipt_bound(payload_bytes: usize, attempts: usize) -> u64 {
+    (payload_bytes + attempts * MAX_ENCODED_EXCHANGE + (64 << 10)) as u64
+}
 const MAX_RECV_BODY: usize = MAX_RECV;
 const MAX_EXCHANGES: usize = 10;
 const MAX_ATTEMPTS: usize = 20;
@@ -387,11 +397,16 @@ pub fn check(server_name: &str, sent: &[u8], sent_hidden: &[Range<usize>], recei
     if !received_hidden.is_empty() {
         bail!("part of Reddit's response was hidden");
     }
-    let (status, body) = xpolicy::response_body_limit(received, MAX_RECV_BODY)?;
-    if body.len() > MAX_RECV_BODY {
-        bail!("Reddit response body is too large");
+    if received.len() > MAX_RECV {
+        bail!("Reddit response is too large");
     }
-    Ok(exchange_for(request, status, body))
+    // Persist only the decoded body. Response headers can carry session cookies.
+    let (status, body) = xpolicy::response_body_limit(received, MAX_RECV_BODY)?;
+    let exchange = exchange_for(request, status, body);
+    if serde_json::to_vec(&exchange)?.len() > MAX_ENCODED_EXCHANGE {
+        bail!("Reddit exchange exceeds its receipt budget");
+    }
+    Ok(exchange)
 }
 
 /// The request half of `check`, also used before a relay authorizes a read.
@@ -440,9 +455,7 @@ fn operation_for_target(host: &str, target: &str) -> Option<String> {
     let (path, _) = target.split_once('?').unwrap_or((target, ""));
     let html_search = host == WWW_HOST && (path == "/search/" || subreddit_endpoint(path).is_some_and(|(_, endpoint)| endpoint == "search/"));
     let html_listing = host == WWW_HOST && (subreddit_endpoint(path).is_some_and(|(_, endpoint)| matches!(endpoint, "hot/" | "new/" | "top/" | "rising/")) || path.strip_prefix("/svc/shreddit/community-more-posts/").is_some_and(|sort| matches!(sort, "hot/" | "new/" | "top/" | "rising/")));
-    let operation = if path == "/search.json" || path == "/search/" {
-        SEARCH
-    } else if path == "/svc/shreddit/search" && host == WWW_HOST {
+    let operation = if path == "/search.json" || path == "/search/" || (path == "/svc/shreddit/search" && host == WWW_HOST) {
         SEARCH
     } else if html_search && subreddit_endpoint(path).is_some() {
         SUBREDDIT_SEARCH
@@ -795,7 +808,7 @@ mod tests {
         assert_eq!(assign(&specs, &done, &next).unwrap(), 1);
         let wrong_cursor = exchange_for(check_request(&raw(OAUTH_HOST, &first.target.replace("limit=2", "after=t3_wrong&limit=2")), &[]).unwrap(), 200, String::new());
         assert!(assign(&specs, &done, &wrong_cursor).is_err());
-        let repeated = [(0, &initial, cursors.as_slice()), (1, &next, &[].as_slice())];
+        let repeated = [(0, &initial, cursors.as_slice()), (1, &next, [].as_slice())];
         assert!(assign(&specs, &repeated, &next).is_err());
     }
 
@@ -862,16 +875,20 @@ mod tests {
         let comments = check(OAUTH_HOST, &raw(OAUTH_HOST, comments_target), &[], &response(&comments_body), &[]).unwrap();
         assert!(outcome(&comments).0);
         let web_target = "/svc/shreddit/search?q=x";
-        let web_response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\n<html");
+        let web_response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\n<html";
         let web = check(WWW_HOST, &raw(WWW_HOST, web_target), &[], web_response.as_bytes(), &[]).unwrap();
         assert!(outcome(&web).0);
     }
 
     #[test]
-    fn reddit_html_can_exceed_the_x_response_limit() {
-        let body = "<html>".to_owned() + &"x".repeat(9 << 20) + "</html>";
-        let got = check(WWW_HOST, &raw(WWW_HOST, "/r/rust/hot/"), &[], &response(&body), &[]).unwrap();
-        assert!(outcome(&got).0);
+    fn bounds_wire_bytes_and_escaped_exchange_bytes() {
+        let sent = raw(WWW_HOST, "/search.json?q=x&raw_json=1");
+        assert!(check(WWW_HOST, &sent, &[], &response(&"x".repeat(MAX_RECV)), &[]).is_err());
+        let escaped = response(&"\x01".repeat(512 << 10));
+        assert!(escaped.len() < MAX_RECV);
+        assert!(check(WWW_HOST, &sent, &[], &escaped, &[]).is_err());
+        assert!(check(WWW_HOST, &sent, &[], &response(&"x".repeat(MAX_RECV - 256)), &[]).is_ok());
+        assert!(receipt_bound(1 << 20, MAX_ATTEMPTS) < crate::verifier_store::MAX_RECORD_BYTES);
     }
 
     #[test]

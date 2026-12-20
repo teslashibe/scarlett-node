@@ -969,6 +969,18 @@ mod durable_tests {
         }
     }
     #[tokio::test]
+    async fn reddit_receipt_budget_is_checked_before_durable_admission() {
+        let dir = Temp::new();
+        let mut s = shared(&dir.0);
+        Arc::get_mut(&mut s).unwrap().0.limits.max_record_bytes = 1 << 20;
+        let mut r = request(now_ms() + 30_000);
+        r.payload = json!({"type":"reddit.read","exchanges":[{"operation":"search","host":"www.reddit.com","target":"/search.json?q=rust&raw_json=1"}],"max_attempts":2});
+        assert_eq!(create(State(s.clone()), headers(), Json(r)).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(s.1.lock().unwrap().by_job.is_empty());
+        assert_eq!(create(State(s.clone()), headers(), Json(request(now_ms() + 30_000))).await.0, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
     async fn persisted_reddit_response_restores_its_cursor_and_partial_receipt() {
         let dir = Temp::new();
         let s = shared(&dir.0);
@@ -980,7 +992,11 @@ mod durable_tests {
         let mut r = request(now_ms() + 30_000);
         r.payload = payload;
         assert_eq!(create(State(s.clone()), headers(), Json(r)).await.0, StatusCode::CREATED);
-        let exchange = Exchange { operation: "search".into(), query_id: String::new(), variables: json!({"target":target}), features: Some(json!({"host":"www.reddit.com"})), field_toggles: None, http_status: 200, body: json!({"kind":"Listing","data":{"after":"t3_next","children":[]}}).to_string() };
+        let sent = format!("GET {target} HTTP/1.1\r\nHost: www.reddit.com\r\nConnection: close\r\n\r\n");
+        let body = json!({"kind":"Listing","data":{"after":"t3_next","children":[]}}).to_string();
+        let received = format!("HTTP/1.1 200 OK\r\nSet-Cookie: token_v2=private-marker\r\nSet-Cookie: reddit_session=do-not-save\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let exchange = redditpolicy::check("www.reddit.com", sent.as_bytes(), &[], received.as_bytes(), &[]).unwrap();
+        assert_eq!(exchange.body, body);
         let (fulfilled, cursors) = redditpolicy::outcome(&exchange);
         assert!(fulfilled && cursors == vec!["t3_next"]);
         {
@@ -994,6 +1010,14 @@ mod durable_tests {
             }
             sessions.commit(&key).unwrap();
         }
+        let mut found = false;
+        for file in std::fs::read_dir(&dir.0).unwrap().flatten().filter(|f| f.path().is_file()) {
+            let bytes = std::fs::read(file.path()).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            found |= text.contains("t3_next");
+            assert!(!text.contains("private-marker") && !text.contains("do-not-save") && !text.contains("Set-Cookie"));
+        }
+        assert!(found);
         drop(s);
         let s = shared(&dir.0);
         let sessions = s.1.lock().unwrap();
@@ -3707,6 +3731,12 @@ async fn create(State(shared): State<Shared>, headers: HeaderMap, Json(request):
             return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()})));
         }
     };
+    if let Kind::X(ReadSpecs::Reddit(_, attempts), _) = &kind
+        && durable
+        && redditpolicy::receipt_bound(serde_json::to_vec(&request.payload).expect("JSON value").len(), *attempts) > config.limits.max_record_bytes
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"verifier record limit is below this Reddit job's receipt bound"})));
+    }
     // A receipt that cannot be stored would take the whole verifier down when
     // its hop commits, so a job whose receipt JSON could outgrow the record
     // limit is refused now. The page itself is a file of its own.

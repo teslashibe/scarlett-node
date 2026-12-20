@@ -1,0 +1,33 @@
+{
+  "operations": {
+    "post_comments": {
+      "operation": "post_comments",
+      "host": "www.reddit.com",
+      "target": "/comments/abc123.json?limit=200&raw_json=1&sort=confidence"
+    },
+    "post_info": {
+      "operation": "post_info",
+      "host": "www.reddit.com",
+      "target": "/api/info?id=t3_abc123&raw_json=1"
+    },
+    "search": {
+      "operation": "search",
+      "host": "www.reddit.com",
+      "target": "/search.json?limit=25&q=bitcoin&raw_json=1"
+    },
+    "subreddit_listing": {
+      "operation": "subreddit_listing",
+      "host": "www.reddit.com",
+      "target": "/r/golang/hot.json?limit=25&raw_json=1"
+    },
+    "subreddit_search": {
+      "operation": "subreddit_search",
+      "host": "www.reddit.com",
+      "target": "/r/golang/search.json?limit=25&q=bitcoin&raw_json=1&restrict_sr=on"
+    }
+  },
+  "policy_reference": "reddit-public-v1",
+  "source_module": "github.com/teslashibe/reddit-go",
+  "source_version": "b6cf7f1c693c5ad929ff5cd7c26acbabe28ce534",
+  "version": "node-v2"
+}

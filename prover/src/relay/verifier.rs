@@ -40,10 +40,8 @@ use super::{
 };
 use crate::{
     body::{Sink, Stored},
-    redditpolicy,
     webpolicy::{Counts, FrameError, Framer, Response},
     xpolicy,
-    xprove::MAX_RECV,
 };
 
 /// Handshake bytes the verifier will accept from, or send to, the server.
@@ -599,11 +597,12 @@ fn parse_request(payload: &[u8], transfers: usize) -> Result<Request> {
 ///
 /// `authorize` sees the public request and its hidden ranges before any key
 /// material is used for it, and must reject anything the job does not allow.
+#[cfg(test)]
 pub async fn run<S>(conn: &mut Conn<S>, config: Arc<ClientConfig>, server_name: &str, authorize: impl Fn(&[u8], &[Range<usize>]) -> Result<()>) -> Result<Outcome>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    run_with_limit(conn, config, server_name, MAX_RECV, authorize).await
+    run_with_limit(conn, config, server_name, crate::xprove::MAX_RECV, authorize).await
 }
 
 pub async fn run_with_limit<S>(conn: &mut Conn<S>, config: Arc<ClientConfig>, server_name: &str, max_recv: usize, authorize: impl Fn(&[u8], &[Range<usize>]) -> Result<()>) -> Result<Outcome>
@@ -969,5 +968,5 @@ pub fn authorize_x(public: &[u8], hidden: &[Range<usize>]) -> Result<()> {
 /// The Reddit public-read request check alone, for relay tests without a job.
 #[cfg(test)]
 pub fn authorize_reddit(public: &[u8], hidden: &[Range<usize>]) -> Result<()> {
-    redditpolicy::check_request(public, hidden).map(|_| ())
+    crate::redditpolicy::check_request(public, hidden).map(|_| ())
 }

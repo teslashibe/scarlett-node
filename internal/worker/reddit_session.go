@@ -132,7 +132,7 @@ func VerifyRedditSession(ctx context.Context, session RedditSession) (VerifiedRe
 	if !validRedditSession(session) {
 		return VerifiedRedditIdentity{}, errors.New("invalid Reddit session")
 	}
-	client := newRedditIdentityClient(&reddit.Options{Token: session.Token, Cookies: session.Cookies, ProxyURL: session.Proxy, PublicHTMLFallback: true})
+	client := newRedditIdentityClient(&reddit.Options{Token: session.Token, Cookies: session.Cookies, ProxyURL: session.Proxy})
 	if err := client.EnsureAccessTokenContext(ctx); err != nil {
 		return VerifiedRedditIdentity{}, err
 	}

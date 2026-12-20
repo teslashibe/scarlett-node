@@ -88,8 +88,8 @@ func (t RedditTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	cmd := exec.CommandContext(req.Context(), t.Prover, command)
 	cmd.Stdin = bytes.NewReader(input)
 	var stdout, stderr limitedBuffer
-	// A 32 MiB HTML page is base64-encoded in the helper's summary.
-	stdout.max, stderr.max = 48<<20, 16<<10
+	// Allow for base64 and metadata around the 2 MiB response.
+	stdout.max, stderr.max = 4<<20, 16<<10
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	observe, err := beginProofObservation(req.Context())
 	if err != nil {

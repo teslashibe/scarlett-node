@@ -181,7 +181,7 @@ func TestRedditCursorChains(t *testing.T) {
 	}
 }
 
-func TestRedditDerivedHTMLFallback(t *testing.T) {
+func TestRedditRefusalStopsEveryOperation(t *testing.T) {
 	for _, request := range []coordinator.RedditRequest{
 		{Operation: "search", Query: "bitcoin", Limit: 25},
 		{Operation: "subreddit_search", Subreddit: "golang", Query: "proof", Limit: 25},
@@ -193,20 +193,13 @@ func TestRedditDerivedHTMLFallback(t *testing.T) {
 			c, l, plan := redditFixture(t, request)
 			var calls atomic.Int32
 			proof := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				page := int(calls.Add(1))
-				if page == 1 {
-					if req.URL.RequestURI() != plan.Exchanges[0].Target {
-						t.Error("first request was not pinned JSON", req.URL.String())
-					}
-					return xResponse(req, 403, `forbidden`), nil
+				if calls.Add(1) != 1 || req.URL.RequestURI() != plan.Exchanges[0].Target {
+					t.Error("unexpected request after refusal")
 				}
-				if page != 2 || redditMatch(plan.Exchanges[0], req) != redditHTML {
-					t.Error("second request was not exact derived HTML", req.URL.String())
-				}
-				return redditSuccess(request, req), nil
+				return xResponse(req, 403, "forbidden"), nil
 			})
-			if code := redditRun(c, l, proof); code != "" || calls.Load() != 2 {
-				t.Fatal("derived HTML fallback failed", code, calls.Load())
+			if code := redditRun(c, l, proof); code == "" || calls.Load() != 1 {
+				t.Fatal("provider refusal must stop this read", code, calls.Load())
 			}
 		})
 	}
@@ -265,32 +258,16 @@ func TestRedditCommentJSONExpansionSeparatelyPinned(t *testing.T) {
 	}
 }
 
-func TestRedditCommentHTMLExpansionSeparatelyPinned(t *testing.T) {
+func TestRedditUnpinnedExpansionStopsAtInitialPage(t *testing.T) {
 	request := coordinator.RedditRequest{Operation: "post_comments", PostID: "abc", Sort: "old", Limit: 2, Depth: 4}
-	c, l, plan := redditFixture(t, request)
-	expansion := "/r/golang/comments/abc/comment/root/?depth=4&limit=2&sort=old"
-	plan.Exchanges = append(plan.Exchanges, redditSpec{Operation: request.Operation, Host: "www.reddit.com", Target: expansion})
-	plan.MaxAttempts = 4
-	l.RedditPayload, _ = json.Marshal(plan)
+	c, l, _ := redditFixture(t, request)
 	var calls atomic.Int32
 	proof := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		switch calls.Add(1) {
-		case 1:
-			return xResponse(req, 403, `forbidden`), nil
-		case 2:
-			return xResponse(req, 200, redditHTMLPost()+`<shreddit-comment thingid="t1_root" postid="t3_abc" parentid="t3_abc" author="other" depth="0"></shreddit-comment><a slot="more-comments-permalink" href="`+expansion+`">more</a>`), nil
-		case 3:
-			if req.URL.RequestURI() != expansion {
-				t.Error("wrong HTML expansion target", req.URL.String())
-			}
-			return xResponse(req, 200, `<html>expanded comments</html>`), nil
-		default:
-			t.Error("extra expansion")
-			return nil, errors.New("extra")
-		}
+		calls.Add(1)
+		return xResponse(req, 200, redditComments(`{"kind":"more","data":{"id":"more1","children":["comment1"]}}`)), nil
 	})
-	if code := redditRun(c, l, proof); code != "" || calls.Load() != 3 {
-		t.Fatal("pinned HTML expansion failed", code, calls.Load())
+	if code := redditRun(c, l, proof); code != "" || calls.Load() != 1 {
+		t.Fatal("initial comments must succeed without requesting more", code, calls.Load())
 	}
 }
 
@@ -449,7 +426,7 @@ func TestRedditProofTrafficBound(t *testing.T) {
 
 func TestRedditObservedRead(t *testing.T) {
 	request := coordinator.RedditRequest{Operation: "search", Query: "fixture", Limit: 2}
-	for _, status := range []int{200, 404, 0} {
+	for _, status := range []int{200, 403, 404, 429, 0} {
 		c, l, _ := redditFixture(t, request)
 		count := 0
 		c.ObserveRedditRead = func(op string, httpStatus int, served bool) {
@@ -466,6 +443,31 @@ func TestRedditObservedRead(t *testing.T) {
 		}))
 		if count != 1 {
 			t.Errorf("status %d observed %d times", status, count)
+		}
+	}
+}
+
+func TestRedditRequestCatalogMatchesPinnedReads(t *testing.T) {
+	raw, err := os.ReadFile("../../api/fixtures/reddit-request-catalog.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catalog struct {
+		Operations map[string]redditSpec `json:"operations"`
+	}
+	if err := json.Unmarshal(raw, &catalog); err != nil || len(catalog.Operations) != 5 {
+		t.Fatal("invalid Reddit catalog", err)
+	}
+	for _, request := range []coordinator.RedditRequest{
+		{Operation: "search", Query: "bitcoin", Limit: 25},
+		{Operation: "subreddit_search", Subreddit: "golang", Query: "bitcoin", Limit: 25},
+		{Operation: "subreddit_listing", Subreddit: "golang", Sort: "hot", Limit: 25},
+		{Operation: "post_info", PostID: "abc123"},
+		{Operation: "post_comments", PostID: "abc123", Sort: "confidence", Limit: 200},
+	} {
+		s := catalog.Operations[request.Operation]
+		if s.Operation != request.Operation || s.Host != "www.reddit.com" || s.Target != redditInitialTarget(request) || s.CursorFrom != nil {
+			t.Errorf("catalog drift for %s", request.Operation)
 		}
 	}
 }
