@@ -25,6 +25,7 @@ const MAX_ENCODED_EXCHANGE: usize = 5 << 19;
 /// Even unsuccessful exchanges can be retained. Reserve space for the
 /// payload, every attempt, and the bounded receipt envelope (128-byte IDs,
 /// token, expiry, status, indices, counts and timings for at most 20 attempts).
+#[cfg(unix)]
 pub fn receipt_bound(payload_bytes: usize, attempts: usize) -> u64 {
     (payload_bytes + attempts * MAX_ENCODED_EXCHANGE + (64 << 10)) as u64
 }
@@ -888,6 +889,11 @@ mod tests {
         assert!(escaped.len() < MAX_RECV);
         assert!(check(WWW_HOST, &sent, &[], &escaped, &[]).is_err());
         assert!(check(WWW_HOST, &sent, &[], &response(&"x".repeat(MAX_RECV - 256)), &[]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reddit_worst_case_fits_durable_store() {
         assert!(receipt_bound(1 << 20, MAX_ATTEMPTS) < crate::verifier_store::MAX_RECORD_BYTES);
     }
 
