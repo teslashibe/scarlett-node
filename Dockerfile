@@ -2,6 +2,8 @@ FROM golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aae
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY third_party/x-go ./third_party/x-go
+COPY third_party/reddit-go ./third_party/reddit-go
+COPY third_party/impersonate-go ./third_party/impersonate-go
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -o /scarlett-node . && \
