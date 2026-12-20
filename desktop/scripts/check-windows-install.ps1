@@ -688,7 +688,7 @@ function Check-Preferences {
     Open-Disclosure 'Device settings'
     Check-DefaultCheckbox 'Keep running when the window closes' 'Background mode was not opt-in'
     Check-DefaultCheckbox 'Open Scarlett when I log in' 'Start at login was not opt-in'
-    Set-Number 'Maximum simultaneous X jobs' 3
+    Set-Number 'Maximum simultaneous X and Reddit jobs' 3
     Click-Button 'Save device preferences'
     Wait-PreferenceSave 18088 $false
     Wait-Check { Saved-XConcurrency 3 } 15 'Visible X job limit was not saved privately'
@@ -1607,7 +1607,7 @@ function Check-InstallationRoundTrip {
             throw $failure
         }
         Open-Disclosure 'Device settings'
-        Set-Number 'Maximum simultaneous X jobs' 4
+        Set-Number 'Maximum simultaneous X and Reddit jobs' 4
         Click-Button 'Save device preferences'
         Wait-PreferenceSave 18088 $false
         Wait-Check { Saved-XConcurrency 4 } 15 'Baseline app did not retain its X job limit'
