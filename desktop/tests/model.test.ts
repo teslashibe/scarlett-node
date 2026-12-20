@@ -295,6 +295,11 @@ test("Reddit rows show verified usernames and session health", () => {
   assert.equal(accountHealth(snapshot, account), REDDIT_SESSION_EXPIRED);
   assert.equal(needsRedditReconnect(snapshot, account), true);
   assert.equal(needsXReimport(snapshot, account), false);
+  snapshot.observation!.accounts![0].state = "ready";
+  assert.equal(accountHealth(snapshot, account), "Login verified");
+  snapshot.observation!.accounts![0].state = "configured";
+  assert.equal(accountHealth(snapshot, account), "Configured · verified on next read");
+  assert.doesNotMatch(accountHealth(snapshot, account), /Warming up/i);
   for (const state of ["identity_unverified", "duplicate_account"]) {
     snapshot.observation!.accounts![0].state = state;
     assert.match(accountHealth(snapshot, account), /Reddit|Duplicate/);

@@ -379,7 +379,7 @@ const X_STATES: Record<string, string> = {
 export const REDDIT_SESSION_EXPIRED =
   "Reddit session expired or revoked. Reconnect the account";
 const REDDIT_STATES: Record<string, string> = {
-  configured: "Warming up · checking login",
+  configured: "Configured · verified on next read",
   auth_required: REDDIT_SESSION_EXPIRED,
   identity_unverified: "Reddit identity not verified · waiting for a login check",
   duplicate_account: "Duplicate Reddit account · shares quota with another entry · remove this local entry",

@@ -44,4 +44,12 @@ func (p *servicePool) refreshRedditIdentities() {
 		seen[a.redditIdentity.ID] = true
 		seen[name] = true
 	}
+	if !p.redditIdentityError {
+		for _, key := range keys {
+			a := p.accounts[key]
+			if !a.duplicate && a.redditIdentity.ID != "" && a.entry.state == "configured" && a.entry.restUntil.IsZero() {
+				a.entry.state = "ready"
+			}
+		}
+	}
 }
