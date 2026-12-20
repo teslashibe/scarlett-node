@@ -71,25 +71,45 @@ func (c *Client) listingPublicHTMLContext(ctx context.Context, subreddit, sort, 
 }
 
 func (c *Client) publicHTMLGet(ctx context.Context, path string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		body, retry, err := c.publicHTMLGetAttempt(ctx, path)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if !retry {
+			return nil, err
+		}
+		if err := waitForReadRetry(ctx, attempt); err != nil {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) publicHTMLGetAttempt(ctx context.Context, path string) ([]byte, bool, error) {
 	resp, err := c.doRequestAcceptClient(ctx, http.MethodGet, wwwBaseURL+path, nil, "", "text/vnd.reddit.partial+html, text/html,application/xhtml+xml", c.publicHTMLClient)
 	if err != nil {
-		return nil, err
+		return nil, transientReadError(err), err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPublicHTMLSize+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading public HTML response from %s: %w", path, err)
+		err = fmt.Errorf("reading public HTML response from %s: %w", path, err)
+		return nil, transientReadError(err), err
 	}
 	if len(body) > maxPublicHTMLSize {
-		return nil, fmt.Errorf("public HTML response from %s exceeds %d bytes", path, maxPublicHTMLSize)
+		return nil, false, fmt.Errorf("public HTML response from %s exceeds %d bytes", path, maxPublicHTMLSize)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status %d from %s: %s", resp.StatusCode, path, truncate(string(body), 200))
+		err = fmt.Errorf("unexpected status %d from %s: %s", resp.StatusCode, path, truncate(string(body), 200))
+		return nil, retryableReadStatus(resp.StatusCode), err
 	}
 	if strings.Contains(string(body), "<title>Reddit - Prove your humanity</title>") || strings.Contains(string(body), "js_challenge") {
-		return nil, fmt.Errorf("public HTML response from %s is a Reddit challenge", path)
+		return nil, false, fmt.Errorf("public HTML response from %s is a Reddit challenge", path)
 	}
-	return body, nil
+	return body, false, nil
 }
 
 func isForbiddenReadError(err error) bool {

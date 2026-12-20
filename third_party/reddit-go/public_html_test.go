@@ -2,6 +2,7 @@ package reddit
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -88,6 +89,28 @@ func publicDefaultTestClient(handler http.RoundTripper) *Client {
 
 func publicHTMLResponse(status int, body []byte) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(body)))}
+}
+
+func TestPublicHTMLGetRetriesTransientProxyFailures(t *testing.T) {
+	for _, mode := range []string{"connect error", "status"} {
+		t.Run(mode, func(t *testing.T) {
+			var requests int
+			c := publicHTMLTestClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if requests <= 4 {
+					if mode == "connect error" {
+						return nil, errors.New("impersonate: proxy CONNECT to www.reddit.com:443 failed: 502 Bad Gateway")
+					}
+					return publicHTMLResponse(http.StatusBadGateway, []byte("bad gateway")), nil
+				}
+				return publicHTMLResponse(http.StatusOK, []byte("ok")), nil
+			}))
+			body, err := c.publicHTMLGet(context.Background(), "/r/OpenAI/hot/")
+			if err != nil || string(body) != "ok" || requests != 5 {
+				t.Fatalf("body %q requests %d err %v; want retries until success", body, requests, err)
+			}
+		})
+	}
 }
 
 func TestPublicHTMLFallbackClientIsOptIn(t *testing.T) {

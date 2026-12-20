@@ -7,7 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/ncruces/go-sqlite3 v0.34.4
 	github.com/teslashibe/open-agent-api v0.1.32
-	github.com/teslashibe/reddit-go v1.11.2-0.20261219231815-b6cf7f1c693c
+	github.com/teslashibe/reddit-go v1.11.2-0.20261219211049-2eea7110c14d
 	github.com/teslashibe/x-go v1.18.8
 	go.yaml.in/yaml/v2 v2.4.2
 	golang.org/x/crypto v0.56.0
@@ -44,6 +44,9 @@ require (
 // third_party/reddit-go/UPSTREAM.json and third_party/impersonate-go/UPSTREAM.json.
 replace github.com/teslashibe/x-go v1.18.8 => ./third_party/x-go
 
-replace github.com/teslashibe/reddit-go v1.11.2-0.20261219231815-b6cf7f1c693c => ./third_party/reddit-go
+replace (
+	github.com/teslashibe/reddit-go v1.11.2-0.20261219211049-2eea7110c14d => ./third_party/reddit-go
+	github.com/teslashibe/reddit-go v1.11.2-0.20261219231815-b6cf7f1c693c => ./third_party/reddit-go
+)
 
 replace github.com/teslashibe/impersonate-go v0.2.1 => ./third_party/impersonate-go

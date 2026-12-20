@@ -26,7 +26,6 @@ const (
 	matrixBaseURL    = "https://matrix.redditspace.com"
 	defaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	defaultTimeout   = 30 * time.Second
-	oauthGetAttempts = 3
 )
 
 // Options configures the messenger client.
@@ -353,13 +352,13 @@ func (m *Client) publicGetContext(ctx context.Context, path string) ([]byte, err
 
 func (m *Client) readGetContext(ctx context.Context, baseURL, path string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt < oauthGetAttempts; attempt++ {
+	for attempt := 0; ; attempt++ {
 		body, retry, err := m.readGetAttempt(ctx, baseURL, path)
 		if err == nil {
 			return body, nil
 		}
 		lastErr = err
-		if !retry || attempt == oauthGetAttempts-1 {
+		if !retry {
 			return nil, err
 		}
 		if err := waitForReadRetry(ctx, attempt); err != nil {
@@ -405,7 +404,7 @@ func transientReadError(err error) bool {
 	message := strings.ToLower(err.Error())
 	for _, marker := range []string{
 		"connection refused", "connection reset", "broken pipe",
-		"server misbehaving", "tls handshake timeout",
+		"server misbehaving", "tls handshake timeout", "502 bad gateway",
 	} {
 		if strings.Contains(message, marker) {
 			return true
@@ -423,11 +422,14 @@ func retryableReadStatus(status int) bool {
 
 func waitForReadRetry(ctx context.Context, attempt int) error {
 	base := 250 * time.Millisecond
-	if attempt > 0 {
-		base = 750 * time.Millisecond
+	for shift := 0; shift < attempt && base < 5*time.Second; shift++ {
+		base *= 2
 	}
-	// A small bounded jitter prevents concurrent watch workers from retrying
-	// the same residential gateway in lockstep.
+	if base > 5*time.Second {
+		base = 5 * time.Second
+	}
+	// Exponential backoff with a small bounded jitter prevents concurrent watch
+	// workers from retrying the same residential gateway in lockstep.
 	jitter := time.Duration(time.Now().UnixNano()%int64(150*time.Millisecond)) + 25*time.Millisecond
 	timer := time.NewTimer(base + jitter)
 	defer timer.Stop()
