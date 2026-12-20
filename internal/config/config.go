@@ -98,12 +98,13 @@ type Config struct {
 	// target is dialled through (SCARLETT_WEB_EGRESS_PROXY), such as a
 	// residential proxy in front of a cloud server. It never leaves this node.
 	WebEgressProxy *WebProxy
-	// XEgressProxy, when set, is the HTTP CONNECT or SOCKS5 proxy every X read uses:
-	// the node's own X API calls (validation, bootstrap, refresh) and the
-	// prover's connection to x.com both tunnel through it
-	// (SCARLETT_X_EGRESS_PROXY), such as a rotating residential proxy so X
-	// sees the proxy's addresses instead of this machine's. Credentials stay
-	// on this node and never enter a lease or report.
+	// XEgressProxy, when set, is the rotating HTTP CONNECT or SOCKS5 proxy every
+	// X read uses: the node's own X API calls (validation, bootstrap, refresh)
+	// and the prover's connection to x.com both tunnel through it
+	// (SCARLETT_X_EGRESS_PROXY), such as a rotating US residential proxy so X
+	// sees the proxy's addresses instead of this machine's. X accounts share
+	// this pool; only Reddit sessions receive per-account sticky endpoints.
+	// Credentials stay on this node and never enter a lease or report.
 	XEgressProxy *WebProxy
 	// RedditEgressProxy is the sticky proxy used for Reddit sessions that do
 	// not already carry their saved proxy affinity.
@@ -713,13 +714,11 @@ func (p *WebProxy) URL() string {
 	return u.String()
 }
 
-// ForAccount assigns one sticky Webshare SOCKS5 endpoint per local X account.
-// The operator supplies the first endpoint from a block of 100; x01 through
-// x100 select them in order and other IDs use a stable hash. This preserves
-// each account's exit across login, warm-up and proofs while spreading accounts
-// over distinct residential addresses. Other proxies pass through unchanged.
+// ForAccount passes the configured X proxy through unchanged. X uses a
+// rotating US residential pool; unlike Reddit, accounts do not require one
+// sticky exit endpoint. Reddit's ForRedditAccount remains per-account sticky.
 func (p *WebProxy) ForAccount(accountID string) *WebProxy {
-	return p.forNumberedAccount(accountID, 'x')
+	return p
 }
 
 // ForRedditAccount is the Reddit equivalent of ForAccount. r01 through r100

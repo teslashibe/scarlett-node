@@ -7,9 +7,9 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/config"
 )
 
-// validStoredProxy accepts a saved session's proxy URL: an http or https URL
-// with a host, such as the login flow recorded. It is affinity metadata only
-// and never dialled by the node's proof-aware client.
+// validStoredProxy accepts a saved X session's proxy URL: an http, https or
+// SOCKS5 URL with a host, such as the rotating X egress or login flow recorded.
+// It is affinity metadata only and never dialled by the node's proof-aware client.
 func validStoredProxy(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "socks5") && u.Host != ""
@@ -36,9 +36,8 @@ func xProxyFor(p *config.WebProxy, accountID string) *xProxyInput {
 }
 
 // xEgressTransport dials every unproven X request (session validation,
-// bootstrap pages, main.js) through the operator's X egress proxy. Normal
-// keep-alive reuse lets a warm client finish its validation and bootstrap
-// without needless new tunnels or avoidable exit rotation.
+// bootstrap pages, main.js) through the operator's rotating US X egress proxy.
+// The proxy itself chooses each exit address.
 func xEgressTransport(p *config.WebProxy, accountID string) http.RoundTripper {
 	if p == nil {
 		return nil

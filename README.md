@@ -210,9 +210,9 @@ The coordinator constructs the request; buyers cannot supply URLs, query IDs, fe
 
 Set `SCARLETT_X_EGRESS_PROXY=(http|socks5)://[user:pass@]host:port` to route X browser logins, session validation, bootstrap requests and both proof modes through a non-intercepting proxy. Use a residential endpoint when X should not see this machine's address. X and web proxies are independent, so each service can use a different provider, endpoint, region or rotation behavior. For a desktop-launched node, save the X URL alone in the private 0600 file `x-egress-proxy` inside the node state directory. The proxy sees only the tunnel to `x.com:443`; its address and credentials never enter jobs, proofs, logs or heartbeats.
 
-For Webshare sticky sessions, set the first SOCKS5 endpoint from the generated block of 100. The node assigns `x01` through `x100` to consecutive endpoints and other local IDs by a stable hash, so each X account keeps one residential IP across login, validation and proofs. For example, `socks5://user-us-994516:password@p.webshare.io:1080` assigns `x01` to session 994516, `x02` to 994517 and so on.
+X uses the configured rotating US residential proxy through `SCARLETT_X_EGRESS_PROXY` or `x-egress-proxy`; all X accounts share that rotating pool and are not assigned per-account sticky endpoints.
 
-Reddit account sessions use the same sticky routing through `SCARLETT_REDDIT_EGRESS_PROXY` or the private state file `reddit-egress-proxy`. The Reddit Webshare block starts at 994526, immediately after the first ten X endpoints: `r01` selects 994526, `r02` selects 994527 and `r100` selects 994625; other local IDs use a stable hash. A saved Reddit session's own `proxy` takes precedence and is preserved across verification and reconnect.
+Reddit account sessions use per-account sticky routing through `SCARLETT_REDDIT_EGRESS_PROXY` or the private state file `reddit-egress-proxy`. The Reddit Webshare block starts at 994526: `r01` selects 994526, `r02` selects 994527 and `r100` selects 994625; other local IDs use a stable hash. A saved Reddit session's own `proxy` takes precedence and is preserved across verification and reconnect.
 
 ### X proof modes
 
@@ -299,7 +299,7 @@ Settings come from the environment, typically via `~/.config/scarlett-node/node.
 | `SCARLETT_X_CONCURRENCY` | Total simultaneous X jobs across accounts, 1–32 headless or 1–8 in desktop Device settings |
 | `SCARLETT_REDDIT_CONCURRENCY` | Total simultaneous Reddit jobs across accounts, 1–32 |
 | `SCARLETT_REDDIT_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 proxy for Reddit session validation; desktop uses private state file `reddit-egress-proxy`; Webshare sticky endpoints are assigned per account |
-| `SCARLETT_X_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 proxy for every X login, API request and proof connection; desktop uses private state file `x-egress-proxy`; Webshare sticky endpoints are assigned per account |
+| `SCARLETT_X_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 rotating US proxy for every X login, API request and proof connection; desktop uses private state file `x-egress-proxy` |
 | `SCARLETT_X_ACCOUNT_CONCURRENCY` | Optional ceiling per authenticated X account, 1–32; CLI default 32 retains the registry limit, desktop sets 1 |
 | `SCARLETT_WEB_CONCURRENCY` | Simultaneous web pages, 1–32, or `auto` to adapt between 2 and 16 from 4 (default 4) |
 | `SCARLETT_WEB_EGRESS_PROXY` | Optional HTTP `CONNECT` proxy for web targets, such as a US-region residential proxy; desktop uses private state file `web-egress-proxy`; never logged or reported |

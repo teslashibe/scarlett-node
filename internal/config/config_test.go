@@ -341,20 +341,16 @@ func TestXAndWebProxyStateFiles(t *testing.T) {
 	}
 }
 
-func TestXProxySOCKS5AssignsStickyAccounts(t *testing.T) {
+func TestXProxySOCKS5UsesRotatingConfiguredEndpoint(t *testing.T) {
 	proxy, err := parseXProxy("socks5://qvxmslta-us-994516:password@p.webshare.io:1080")
 	if err != nil || proxy.Scheme != "socks5" {
 		t.Fatal("SOCKS5 proxy rejected", err)
 	}
-	for account, want := range map[string]string{"x01": "qvxmslta-us-994516", "x02": "qvxmslta-us-994517", "x03": "qvxmslta-us-994518", "x100": "qvxmslta-us-994615"} {
+	for _, account := range []string{"x01", "x02", "x03", "x100", "research", "other"} {
 		u, err := url.Parse(proxy.ForAccount(account).URL())
-		if err != nil || u.Scheme != "socks5" || u.User.Username() != want {
-			t.Fatalf("%s received the wrong sticky endpoint: %v %v", account, u, err)
+		if err != nil || u.Scheme != "socks5" || u.User.Username() != "qvxmslta-us-994516" {
+			t.Fatalf("%s changed the configured rotating X endpoint: %v %v", account, u, err)
 		}
-	}
-	first := proxy.ForAccount("research").URL()
-	if first != proxy.ForAccount("research").URL() || first == proxy.ForAccount("other").URL() {
-		t.Fatal("custom account endpoint assignment is not stable and distinct")
 	}
 	httpProxy, _ := ParseWebProxy("http://proxy.example:8080")
 	if httpProxy.ForAccount("x02") != httpProxy {
