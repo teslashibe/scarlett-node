@@ -33,6 +33,7 @@ test("CDP browser receives headless and platform sandbox flags", () => {
  assert.equal(args.includes("--no-sandbox"), process.platform === "linux" && process.env.CAP_NO_SANDBOX !== "false");
 });
 
+
 const request = (platform, key, limits = {}) => ({
   platform, profile_key: key, username: "", password: "",
   operation_owner: "owner".repeat(10), connection_id: "connection", generation: "1", revision: "1", recovery_claim: "claim",

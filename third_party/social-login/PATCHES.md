@@ -8,6 +8,8 @@ The existing owner-bound challenge and browser-hold registries retain ownership,
 
 Native helper support uses explicit `CAP_BROWSER_EXECUTABLE_PATH`, loopback `HOST`, and `SOCIAL_LOGIN_MANAGED=1` stdin EOF shutdown. Native readiness requires Xvfb only on Linux. No login-time browser download is introduced.
 
+Local X and Reddit native browser onboarding uses the same persistent profiles, sticky proxies, bounded attempts and browser cleanup. Its disposable mailbox adapter uses [mail.tm](https://mail.tm/) through the caller's sticky HTTP/SOCKS5 proxy, parses only matching X/Reddit OTP or confirmation messages, and exports only validated authenticated cookies. `account_signup: 1` and `signup_platforms` advertise this contract.
+
 Run `node scripts/verify-social-login.mjs`, `npm ci --ignore-scripts --prefix third_party/social-login`, and `npm test --prefix third_party/social-login`. Every X route in `interactive-x.test.js` is intercepted, so the fixtures never contact the provider. Native generated resources additionally require `scripts/verify-x-login-runtime.mjs`. Linux Chromium fixture acceptance runs in `x-browser-runtime.yml`; installed macOS/Windows acceptance and one bounded opt-in live burner test remain release gates.
 
 When upstream implements the same guarantees, pin that release, remove equivalent patch hunks, regenerate source hashes and run all fixtures. This repository does not modify or publish the upstream repository.

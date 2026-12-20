@@ -7,7 +7,7 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "check": "node --check src/server.js && node --check src/service.js && node --check src/runtime/legacy.js && node --check src/runtime/login-budget.js && node --check src/runtime/challenges.js && node --check src/runtime/browser-holds.js && node --check src/runtime/clock.js && node --check src/runtime/profiles.js && node --check src/platforms/registry.js",
+    "check": "node --check src/server.js && node --check src/service.js && node --check src/runtime/legacy.js && node --check src/runtime/login-budget.js && node --check src/runtime/challenges.js && node --check src/runtime/browser-holds.js && node --check src/runtime/clock.js && node --check src/runtime/profiles.js && node --check src/platforms/registry.js && node --check src/email/mailtm.js && node --check src/email/proxy-fetch.js && node --check src/phone/textverified.js && node --check src/signup/signup.js && node --check src/signup/state.js && node --check src/proxy/bridge.js && node --check src/platforms/reddit-native-captcha.js",
     "test": "node --test"
   },
   "engines": {

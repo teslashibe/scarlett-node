@@ -439,6 +439,7 @@ fn reddit_session_input(session: &str) -> Result<Vec<u8>> {
         .get("token")
         .and_then(Value::as_str)
         .is_none_or(|token| token.is_empty())
+
         || object.get("cookies").is_some_and(|v| !v.is_object())
         || object.get("proxy").is_some_and(|v| !v.is_string())
         || object.get("username").is_some_and(|v| !v.is_string())
@@ -757,6 +758,7 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
                             if *field == "reads" {
                                 safe.insert("reads".into(), read_health(value));
                             } else if *field == "username" {
+
                                 let service =
                                     obj.get("service").and_then(Value::as_str).unwrap_or("");
                                 if let Some(name) = value.as_str().filter(|name| {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -59,6 +60,7 @@ func TestVerifyRedditSessionBootstrapsAndUsesMeWithStickySession(t *testing.T) {
 		t.Fatal("browser session was not bootstrapped before MeContext", calls)
 	}
 	if options == nil || options.Token != session.Token || options.ProxyURL != session.Proxy || !options.PublicHTMLFallback || !reflect.DeepEqual(options.Cookies, session.Cookies) {
+
 		t.Fatal("token, cookies or sticky proxy were not preserved", options)
 	}
 }
