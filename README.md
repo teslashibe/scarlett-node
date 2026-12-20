@@ -94,7 +94,7 @@ For X there are two ways to run step 2. **MPC-TLS** is the standard TLSNotary mo
     </td>
     <td width="33%" valign="top">
       <b>Multiple accounts</b><br>
-      Up to 16 Codex, 16 X and 16 Reddit accounts per node, fair rotation, and per-account cooldowns that survive restart.
+      Up to 32 Codex, 32 X and 32 Reddit accounts per node, fair rotation, and per-account cooldowns that survive restart.
     </td>
     <td width="33%" valign="top">
       <b>Desktop or headless</b><br>
@@ -358,7 +358,7 @@ go test ./...
 cd prover && cargo test
 ```
 
-CI ([`ci.yml`](.github/workflows/ci.yml)) runs `gofmt` over first-party Go files, `go build`, `go vet`, `go test -race ./...` and `cargo test --locked`. The gateway is used only through the public `github.com/teslashibe/open-agent-api/pkg/codex` package at a pinned release; `third_party/x-go` is a pinned snapshot with source hashes in `UPSTREAM.json`.
+CI ([`ci.yml`](.github/workflows/ci.yml)) runs `gofmt` over first-party Go files, `go build`, `go vet`, `go test -race ./...` and `cargo test --locked`. The gateway is used only through the public `github.com/teslashibe/open-agent-api/pkg/codex` package at a pinned release; `third_party/x-go`, `third_party/reddit-go` and `third_party/impersonate-go` are pinned snapshots with source hashes in `UPSTREAM.json`.
 
 The live X check is opt-in and uses a real X session, calling read methods only:
 
@@ -402,7 +402,7 @@ Offline fixtures cover the operation lifecycle and account replacement. They do 
 
 Each verified X identity has one execution lane and a shared local quota domain. Adding another session for the same X identity does not add capacity. Reusing an identity on another node does not create independent provider quota; these checks currently cover one node.
 
-The node accepts up to 16 X accounts, but account count alone does not raise the job limit. Set `SCARLETT_X_CONCURRENCY` from 1 to 32 on a headless node. In the desktop app, use **Device settings → Maximum simultaneous X jobs** (1–8, default 2). Actual parallelism is the smallest of that setting, ready distinct accounts and available provider quota. For example, after connecting 10 accounts, raise the desktop limit toward 8 or set `SCARLETT_X_CONCURRENCY=10` headlessly; leaving it at 2 still runs only 2 X jobs at once. Changes apply the next time the node starts.
+The node accepts up to 32 X accounts and 32 Reddit accounts, but account count alone does not raise the job limit. Set `SCARLETT_X_CONCURRENCY` from 1 to 32 on a headless node. In the desktop app, use **Device settings → Maximum simultaneous X and Reddit jobs** (1–8, default 2). Actual parallelism is the smallest of that setting, ready distinct accounts and available provider quota. For example, after connecting 10 accounts, raise the desktop limit toward 8 or set `SCARLETT_X_CONCURRENCY=10` headlessly; leaving it at 2 still runs only 2 X jobs at once. Changes apply the next time the node starts.
 
 Heartbeats report the physical configured ceiling separately from current runnable capacity. Managed accounts expose bounded aggregate account counts and readiness for search, profile, post and thread. Operation capacities overlap and must never be added together. A known eligibility deadline posts the node's availability at that deadline while the heartbeat stays held; dispatch still checks the selected identity and session before accepting the immutable request. Inherited unresolved X journals hold X admission until reconciliation because those records cannot prove their original account identity.
 

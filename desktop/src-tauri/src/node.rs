@@ -393,6 +393,27 @@ fn web_browser_concurrency_env(browser: u8, web: u8) -> Option<String> {
     }
 }
 
+fn read_health(value: &Value) -> Value {
+    let mut reads = serde_json::Map::new();
+    for op in ["search", "profile", "post", "thread"] {
+        let Some(r) = value.get(op) else { continue };
+        let (Some(http), Some(at), Some(served)) =
+            (r["http"].as_u64(), r["at"].as_u64(), r["served"].as_bool())
+        else {
+            continue;
+        };
+        if http > 599 || !(1..=253402300799).contains(&at) {
+            continue;
+        }
+        let code = r["code"].as_u64().filter(|n| matches!(*n, 64 | 326));
+        reads.insert(
+            op.into(),
+            json!({"http":http,"at":at,"served":served,"code":code,"gate":r["gate"]==true}),
+        );
+    }
+    Value::Object(reads)
+}
+
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 32
@@ -414,10 +435,11 @@ fn reddit_session_input(session: &str) -> Result<Vec<u8>> {
     }
     let value: Value = serde_json::from_str(session).map_err(|_| Error::InvalidInput)?;
     let object = value.as_object().ok_or(Error::InvalidInput)?;
-    if !object
+    if object
         .get("token")
         .and_then(Value::as_str)
-        .is_some_and(|token| !token.is_empty())
+        .is_none_or(|token| token.is_empty())
+
         || object.get("cookies").is_some_and(|v| !v.is_object())
         || object.get("proxy").is_some_and(|v| !v.is_string())
         || object.get("username").is_some_and(|v| !v.is_string())
@@ -435,7 +457,9 @@ fn valid_selection(service: &str, id: &str, concurrency: u8) -> Result<()> {
     }
     Ok(())
 }
-/// Codex accounts the node accepts per provider; see maxProviderAccounts.
+/// X and Reddit each accept 32 accounts; the registry can also contain Codex.
+const MAX_ACCOUNT_RECORDS: usize = 96;
+/// Codex accounts the desktop app-owned login flow accepts separately.
 const MAX_CODEX_ACCOUNTS: usize = 8;
 const CODEX_PROFILE_NAMES: u32 = 10_000;
 // Reserve a new app-owned profile atomically, including after cancelled logins.
@@ -628,7 +652,7 @@ fn updated(raw: &[u8]) -> Result<()> {
 }
 fn account_projection(raw: &[u8]) -> Result<Vec<Account>> {
     let records: Vec<Value> = serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
-    if records.len() > 16 {
+    if records.len() > MAX_ACCOUNT_RECORDS {
         return Err(Error::CommandFailed);
     }
     records
@@ -712,6 +736,7 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
                 "in_flight",
                 "last_error_code",
                 "rest_until",
+                "reads",
                 "username",
             ][..],
         ),
@@ -722,7 +747,7 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
             .map(|items| {
                 items
                     .iter()
-                    .take(16)
+                    .take(MAX_ACCOUNT_RECORDS)
                     .filter_map(|item| {
                         let obj = item.as_object()?;
                         let mut safe = serde_json::Map::new();
@@ -730,7 +755,10 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
                             let Some(value) = obj.get(*field) else {
                                 continue;
                             };
-                            if *field == "username" {
+                            if *field == "reads" {
+                                safe.insert("reads".into(), read_health(value));
+                            } else if *field == "username" {
+
                                 let service =
                                     obj.get("service").and_then(Value::as_str).unwrap_or("");
                                 if let Some(name) = value.as_str().filter(|name| {
@@ -1940,6 +1968,14 @@ esac
         assert_eq!(v["summaries"], json!([]));
     }
     #[test]
+    fn read_evidence_excludes_private_fields() {
+        let raw = br#"{"accounts":[{"reads":{"search":{"at":123,"http":403,"code":64,"served":false,"body":"private"},"extra":"private"}}]}"#;
+        let projected = observation_projection(raw).unwrap();
+        assert_eq!(projected["accounts"][0]["reads"]["search"]["code"], 64);
+        assert!(!projected.to_string().contains("private"));
+    }
+
+    #[test]
     fn browser_inventory_and_failures_never_project_paths_or_credentials() {
         let profile = json!({"id":"firefox_0123456789abcdef0123456789abcdef", "browser":"firefox", "label":"Firefox / Isolated"});
         let raw = serde_json::to_vec(&vec![profile.clone()]).unwrap();
@@ -2904,6 +2940,21 @@ esac
         assert_eq!(std::fs::read(&session).unwrap(), synthetic_session);
         let stored: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
         assert_eq!(stored["accounts"], json!([]));
+    }
+    #[test]
+    fn x_and_reddit_account_projections_accept_thirty_two_each() {
+        let mut accounts = Vec::new();
+        let mut health = Vec::new();
+        for i in 1..=32 {
+            for service in ["x_read", "reddit_read"] {
+                let id = format!("account-{i}");
+                accounts.push(json!({"id":id,"service":service,"concurrency":1}));
+                health.push(json!({"id":id,"service":service,"state":"ready"}));
+            }
+        }
+        assert_eq!(account_projection(&serde_json::to_vec(&accounts).unwrap()).unwrap().len(), 64);
+        let status = observation_projection(&serde_json::to_vec(&json!({"accounts":health})).unwrap()).unwrap();
+        assert_eq!(status["accounts"].as_array().unwrap().len(), 64);
     }
     #[test]
     fn unrecognized_registry_is_not_mocked_ready() {

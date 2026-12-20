@@ -9,6 +9,7 @@ import { failureNotice, updatedBanner, updateSummary, updateToast, validVersion,
 import { availableNetworkSlots, diagnosticsNote, localCapacity, renderDiagnostics, webPagesServed, xDiagnostics, type Diagnostics } from "./diagnostics.ts";
 import {
   accountHealth,
+  xReadHealth,
   accountTitle,
   validWebConcurrency,
   validWebBrowserConcurrency,
@@ -254,7 +255,23 @@ function render(s: Snapshot) {
       : expiredX || expiredReddit
         ? accountHealth(s, a)
         : `${accountHealth(s, a)} · ${jobLimit}`;
+    if (!waiting && a.service === "x_read" && !expiredX) {
+      const status = accountHealth(s, a);
+      state.textContent = status === "ready" ? "Ready for jobs" : status === "exhausted" ? "Temporarily unavailable" : status;
+    }
+
     text.append(title, state);
+    if (!waiting && a.service === "x_read") {
+      for (const { label, detail, tone } of xReadHealth(s, a)) {
+        const line = document.createElement("p");
+        line.className = "read-health";
+        const badge = document.createElement("b");
+        badge.dataset.tone = tone;
+        badge.textContent = label;
+        line.append(badge, detail);
+        text.append(line);
+      }
+    }
     const actions = document.createElement("div");
     actions.className = "actions";
     if (expiredX || expiredReddit) {
@@ -683,7 +700,7 @@ $("preferences-form").addEventListener("submit", event => {
   const webConcurrency = Number($<HTMLSelectElement>("web-concurrency").value);
   const webBrowserConcurrency = Number($<HTMLSelectElement>("web-browser-concurrency").value);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) { notice("Choose a local port between 1024 and 65535", true); return; }
-  if (!Number.isInteger(xConcurrency) || xConcurrency < 1 || xConcurrency > 8) { notice("Choose an X job limit between 1 and 8", true); return; }
+  if (!Number.isInteger(xConcurrency) || xConcurrency < 1 || xConcurrency > 8) { notice("Choose an X and Reddit job limit between 1 and 8", true); return; }
   if (!validWebConcurrency(webConcurrency)) { notice("Choose how many web pages to load at once", true); return; }
   if (!validWebBrowserConcurrency(webBrowserConcurrency)) { notice("Choose how many browser pages to load at once", true); return; }
   void act(async () => {

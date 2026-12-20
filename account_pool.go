@@ -39,14 +39,15 @@ type accountLease struct {
 	browser bool
 }
 type accountStatus struct {
-	ID        string    `json:"id"`
-	Service   string    `json:"service"`
-	State     string    `json:"state"`
-	Capacity  int       `json:"capacity"`
-	InFlight  int       `json:"in_flight"`
-	LastError string    `json:"last_error_code,omitempty"`
-	RestUntil time.Time `json:"rest_until,omitempty"`
-	Username  string    `json:"username,omitempty"`
+	Reads     *worker.XReads `json:"reads,omitempty"`
+	ID        string         `json:"id"`
+	Service   string         `json:"service"`
+	State     string         `json:"state"`
+	Capacity  int            `json:"capacity"`
+	InFlight  int            `json:"in_flight"`
+	LastError string         `json:"last_error_code,omitempty"`
+	RestUntil time.Time      `json:"rest_until,omitempty"`
+	Username  string         `json:"username,omitempty"`
 }
 type savedAccountHealth struct {
 	// Older readers ignore this optional marker and conservatively quarantine.
@@ -116,7 +117,7 @@ func (p *servicePool) initAccounts() {
 	if os.IsNotExist(e) {
 		return
 	}
-	if e != nil || json.Unmarshal(raw, &p.saved) != nil || p.saved == nil || len(p.saved) > 64 {
+	if e != nil || json.Unmarshal(raw, &p.saved) != nil || p.saved == nil || len(p.saved) > maxProviderAccounts*3 {
 		p.healthError = true
 		return
 	}
@@ -163,7 +164,7 @@ func (p *servicePool) saveHealth() {
 			delete(p.saved, key)
 		}
 	}
-	if len(p.saved) > 64 {
+	if len(p.saved) > maxProviderAccounts*3 {
 		p.healthError = true
 		return
 	}
@@ -789,6 +790,11 @@ func (p *servicePool) accountStatus() []accountStatus {
 			username = a.redditIdentity.Username
 		}
 		out = append(out, accountStatus{ID: a.spec.ID, Service: a.spec.Service, State: state, Capacity: capacity, InFlight: a.entry.inFlight, LastError: lastError, RestUntil: restUntil, Username: username})
+		if a.spec.Service == "x_read" && !a.removed {
+			if reads := worker.DefaultXClients().ObservedReads(a.spec.Path, a.identity); reads != (worker.XReads{}) {
+				out[len(out)-1].Reads = &reads
+			}
+		}
 	}
 	return out
 }

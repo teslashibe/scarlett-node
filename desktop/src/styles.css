@@ -200,3 +200,8 @@ dialog .actions { justify-content: flex-end; }
 @media (prefers-reduced-motion: no-preference) {
   button { transition: color .12s, border-color .12s, background .12s; }
 }
+.account-row .read-health { line-height: 1.5; }
+.read-health b { font-weight: 600; margin-right: 7px; }
+.read-health b[data-tone="up"] { color: var(--up); }
+.read-health b[data-tone="warn"] { color: var(--warn); }
+.read-health b[data-tone="down"] { color: var(--down); }

@@ -688,6 +688,7 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 		if e == nil && code == "" && binding.proven() != len(plan.Exchanges) {
 			code = "x_incomplete"
 		}
+		account.observeRead(warm, l.XRequest.Operation, binding, e == nil && code == "")
 		noteXRefusal(clients, account, warm, l.XRequest.Operation, binding.lastVerdict(), e == nil && code == "")
 		if e == nil {
 			return code

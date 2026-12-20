@@ -16,6 +16,7 @@ import {
   errorMessage,
   validId,
   accountHealth,
+  xReadHealth,
   accountTitle,
   drainingAccounts,
   needsXReimport,
@@ -560,4 +561,21 @@ test("The connection tiles have the values and notes render fills", () => {
   assert.match(layout, /<div class="metrics metrics-pair" role="group" aria-label="Connection to Scarlett">/);
   assert.match(layout, /<span class="metric-label">Last heartbeat<\/span>/);
   assert.match(layout, /<span class="metric-label">Missed jobs<\/span>/);
+});
+
+test("X login, search and profile evidence remain independent", () => {
+  const s = withX("ready");
+  const h = s.observation!.accounts![1];
+  assert.match(xReadHealth(s,xAccount)[0].detail,/No response/);
+  h.reads = {
+    profile: {http:403,code:64,served:false,at:1800000000},
+    search: {http:200,served:true,at:1800000001}
+  };
+  const rows = xReadHealth(s,xAccount);
+  assert.match(rows[0].detail,/Succeeded · HTTP 200/);
+  assert.match(rows[1].detail,/suspension .*64.*HTTP 403/);
+  h.reads.search = {http:404,served:false,at:1800000002};
+  assert.match(xReadHealth(s,xAccount)[0].detail,/cause unknown/);
+  s.observation!.state = "offline";
+  assert.deepEqual(xReadHealth(s,xAccount),[]);
 });

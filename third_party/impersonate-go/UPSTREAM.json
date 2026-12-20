@@ -1,0 +1,14 @@
+{
+  "module": "github.com/teslashibe/impersonate-go",
+  "version": "v0.2.1",
+  "source_repository": "https://github.com/teslashibe/impersonate-go",
+  "source_revision": "48505b11de39c13739da2df59ab7a2bbc0a9ab98",
+  "scope": "Complete upstream source, commands, tests and fixtures at source_revision. No local changes. Every shipped file is hashed so offline builds use exactly the reviewed source.",
+  "refresh": "python3 scripts/refresh-reddit-go-runtime.py /path/to/upstream <revision> --version <module-version> --module github.com/teslashibe/impersonate-go --repository https://github.com/teslashibe/impersonate-go --destination impersonate-go",
+  "sha256": {
+    "go.mod": "7bb29e9d5ec0a6e5800a4898dd16ba620d56f3655d290390d132fc193a30d412",
+    "go.sum": "d1bcbba4312be3aeee8aee128e00e80848bfefe909ceb3b78c4d6244fd62a394",
+    "impersonate.go": "d8e10fff4665e477732295243f6990705f8bee22be124e5cc02bca9953ce4848",
+    "impersonate_proxy_test.go": "238e587a4cfb55188bccf5a65757e8eefb7a35658dff9fcf7d9d1c4ed79b7105"
+  }
+}

@@ -7,7 +7,8 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/ncruces/go-sqlite3 v0.34.4
 	github.com/teslashibe/open-agent-api v0.1.32
-	github.com/teslashibe/reddit-go v1.11.2-0.20261219220519-38d878b14056
+	github.com/teslashibe/reddit-go v1.11.2-0.20261219231815-b6cf7f1c693c
+
 	github.com/teslashibe/x-go v1.18.8
 	go.yaml.in/yaml/v2 v2.4.2
 	golang.org/x/crypto v0.56.0
@@ -40,5 +41,10 @@ require (
 	google.golang.org/protobuf v1.36.8 // indirect
 )
 
-// Private runtime snapshot; source hashes are in third_party/x-go/UPSTREAM.json.
+// Private runtime snapshots; source hashes are in third_party/x-go/UPSTREAM.json,
+// third_party/reddit-go/UPSTREAM.json and third_party/impersonate-go/UPSTREAM.json.
 replace github.com/teslashibe/x-go v1.18.8 => ./third_party/x-go
+
+replace github.com/teslashibe/reddit-go v1.11.2-0.20261219231815-b6cf7f1c693c => ./third_party/reddit-go
+
+replace github.com/teslashibe/impersonate-go v0.2.1 => ./third_party/impersonate-go

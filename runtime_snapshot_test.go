@@ -4,11 +4,71 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"testing"
 )
+
+func TestRedditRuntimeSnapshotMatchesReviewedSource(t *testing.T) {
+	verifyCompleteRuntimeSnapshot(t, "third_party/reddit-go", "github.com/teslashibe/reddit-go")
+}
+
+func TestImpersonateRuntimeSnapshotMatchesReviewedSource(t *testing.T) {
+	verifyCompleteRuntimeSnapshot(t, "third_party/impersonate-go", "github.com/teslashibe/impersonate-go")
+}
+
+func verifyCompleteRuntimeSnapshot(t *testing.T, root, module string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "UPSTREAM.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metadata struct {
+		Module         string            `json:"module"`
+		SourceRevision string            `json:"source_revision"`
+		SHA256         map[string]string `json:"sha256"`
+	}
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata.Module != module || !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(metadata.SourceRevision) || len(metadata.SHA256) == 0 {
+		t.Fatal("runtime snapshot requires an exact reviewed upstream commit and source inventory")
+	}
+	actual := map[string]string{}
+	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		name, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if name != "UPSTREAM.json" {
+			actual[filepath.ToSlash(name)] = path
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(actual) != len(metadata.SHA256) {
+		t.Fatalf("Reddit runtime source inventory does not match provenance: %d files, %d hashes", len(actual), len(metadata.SHA256))
+	}
+	for name, path := range actual {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(content)
+		if metadata.SHA256[name] != hex.EncodeToString(sum[:]) {
+			t.Fatalf("Reddit runtime source does not match reviewed provenance: %s", name)
+		}
+	}
+}
 
 func TestXRuntimeSnapshotMatchesReviewedSource(t *testing.T) {
 	const root = "third_party/x-go"

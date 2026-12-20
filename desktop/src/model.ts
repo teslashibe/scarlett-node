@@ -12,7 +12,10 @@ export type Account = {
   username?: string;
 };
 export type BrowserProfile = { id: string; browser: "chrome" | "firefox" | "safari"; label: string };
+type ReadResult = { http: number; at: number; served: boolean; code?: number | null; gate?: boolean };
+const operations = ["search", "profile", "post", "thread"] as const;
 export type AccountHealth = {
+  reads?: Partial<Record<typeof operations[number], ReadResult>>;
   id: string;
   service: string;
   state?: string;
@@ -463,4 +466,43 @@ export function xLoginMessage(result: XLoginStatus): string {
  if (result.status === "cancelled") return "X login cancelled";
  if (result.status === "pending") return `Enter the verification code${result.destination ? ` sent to ${result.destination}` : ""}. This login expires at ${new Date(result.expires_at || "").toLocaleTimeString()}`;
  return ({restart_login:"This login expired or was restarted. Start a new login",cooldown:`X requested a cooldown${result.retry_after ? ` of ${result.retry_after} seconds` : ""}. Wait before starting another login`,verification_failed:"X could not verify the requested account. Your saved session was kept",account_changed:"The account changed during login. Your saved session was kept",duplicate_account:errorMessage("duplicate_account"),identity_mismatch:"This login belongs to a different X account. Add it as a new account",runtime_unavailable:"Browser login is unavailable in this build. Use browser import or cookie paste",login_busy:"Another X login is already running",invalid_input:"Check the local account ID, username and verification code"} as Record<string,string>)[result.code || ""] || "X login could not finish. Your saved session was kept";
+}
+
+function readReason(r: ReadResult): string {
+  if (r.code === 64) return "X reported suspension (code 64)";
+  if (r.code === 326) return "X locked the account (code 326)";
+  if (r.gate) return "X denied search for a suspended account";
+  if (r.served) return "Succeeded";
+  if (!r.http) return "No verified response";
+  if (r.http === 429) return "Rate limited";
+  if (r.http === 401) return "Authentication failed";
+  if (r.http === 403) return "Access denied";
+  if (r.http === 404) return "Not found · cause unknown";
+  if (r.http >= 500) return "Server error";
+  return "Read failed";
+}
+
+export function xReadHealth(s: Snapshot, a: Account) {
+  const rows: { label: string; detail: string; tone: string }[] = [];
+  const h = observedHealth(s, a);
+  if (a.service !== "x_read" || !nodeLive(s) || !h || (a.username && h.username && a.username !== h.username)) return rows;
+  const until = Date.parse(h.rest_until ?? "");
+  if (until > Date.now())
+    rows.push({label: "Cooldown", detail: "Until " + new Date(until).toLocaleString(), tone: "warn"});
+  if (h.last_error_code)
+    rows.push({label: "Last error", detail: h.last_error_code.replaceAll("_", " "), tone: "warn"});
+  for (const op of operations) {
+    const r = h.reads?.[op];
+    const label = op[0].toUpperCase() + op.slice(1);
+    if (!r) {
+      if (op === "search") rows.push({label, detail: "No response recorded this session", tone: "muted"});
+      continue;
+    }
+    const response = r.http ? " · HTTP " + r.http : "";
+    const time = new Date(r.at * 1000).toLocaleString();
+    rows.push({label, detail: readReason(r) + response + " · " + time,
+      tone: r.code || r.gate ? "down" : r.served ? "up" : "warn"});
+  }
+  return rows;
+
 }

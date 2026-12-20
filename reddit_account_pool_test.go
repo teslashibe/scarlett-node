@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+
 	"path/filepath"
 	"testing"
 
@@ -58,6 +60,39 @@ func TestRedditPoolSelectsDistinctVerifiedAccounts(t *testing.T) {
 		if status := p.accountStatus(); len(status) != 2 || status[0].Service != "reddit_read" || status[1].Service != "reddit_read" {
 			t.Fatal("Reddit account status missing", status, account)
 		}
+	}
+}
+
+func TestRedditPoolAdmitsTwentyAccounts(t *testing.T) {
+	p := poolFixture(t, "reddit_read")
+	p.config.RedditConcurrency = 32
+	p.entries["reddit_read"].capacity = 32
+	f := accountFile{Version: 1, Accounts: []providerAccount{}}
+	for i := 1; i <= 20; i++ {
+		id := fmt.Sprintf("r%02d", i)
+		path := filepath.Join(p.config.StateDir, id+".json")
+		writePrivateFixture(path, []byte(redditCredential("saved-"+id)), 0600)
+		f.Accounts = append(f.Accounts, providerAccount{ID: id, Service: "reddit_read", Path: path, Concurrency: 1})
+	}
+	saveAccountFixture(t, p, f)
+	for _, account := range f.Accounts {
+		saveVerifiedRedditFixture(t, p, account.Path, "id"+account.ID, "User-"+account.ID)
+	}
+	leases := []*accountLease{}
+	for range 20 {
+		lease, ok := p.acquireAccount("reddit_read")
+		if !ok {
+			t.Fatal("20-account Reddit pool exhausted early", len(leases))
+		}
+		leases = append(leases, lease)
+	}
+	seen := map[string]bool{}
+	for _, lease := range leases {
+		if seen[lease.id] {
+			t.Fatal("account selected twice", lease.id)
+		}
+		seen[lease.id] = true
+		p.finishAccount(lease, "")
 	}
 }
 

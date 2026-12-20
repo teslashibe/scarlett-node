@@ -491,6 +491,21 @@ function webglSpoofInit() {
 // it through Chrome's supported DevTools protocol instead of Playwright's
 // launch flags. X's Castle flow currently rejects Playwright-launched Chrome
 // even when the same account works in an attached browser session.
+function cdpBrowserExecutable() {
+  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
+  const systemExecutable = process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  return fs.existsSync(systemExecutable) ? systemExecutable : chromium.executablePath();
+}
+
+function cdpSessionEnvironmentArgs() {
+  const args = [];
+  if (HEADLESS) args.push("--headless=new");
+  if (process.platform === "linux" && process.env.CAP_NO_SANDBOX !== "false") args.push("--no-sandbox");
+  return args;
+}
+
 async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
   const budget = currentLoginBudget();
   const dir = profileKey && PROFILE_BASE
@@ -506,6 +521,7 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
     `--user-data-dir=${dir}`,
     "--no-first-run",
     "--no-default-browser-check",
+    ...cdpSessionEnvironmentArgs(),
   ];
   let proxyBridge;
   if (proxyUrl) {
@@ -517,9 +533,7 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
       args.push(`--proxy-server=${proxyUrl}`);
     }
   }
-  const executable = BROWSER_EXECUTABLE || (process.platform === "darwin"
-    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+  const executable = cdpBrowserExecutable();
   budget?.use("browser");
   const child = spawn(executable, args, { detached: true, stdio: "ignore" });
   let browser;
@@ -3058,6 +3072,8 @@ export const __test = {
   runProfileHarvest,
   openLoginSession,
   openPlaywrightLoginSession,
+  cdpBrowserExecutable,
+  cdpSessionEnvironmentArgs,
   normalizeRedditUsername,
   setCDPSessionOpener(opener) {
     const previous = cdpSessionOpener;

@@ -1,1151 +1,3 @@
---- a/package.json
-+++ b/package.json
-@@ -7,7 +7,7 @@
-   "main": "src/server.js",
-   "scripts": {
-     "start": "node src/server.js",
--    "check": "node --check src/server.js && node --check src/service.js && node --check src/runtime/legacy.js && node --check src/runtime/login-budget.js && node --check src/runtime/challenges.js && node --check src/runtime/browser-holds.js && node --check src/runtime/clock.js && node --check src/runtime/profiles.js && node --check src/platforms/registry.js",
-+    "check": "node --check src/server.js && node --check src/service.js && node --check src/runtime/legacy.js && node --check src/runtime/login-budget.js && node --check src/runtime/challenges.js && node --check src/runtime/browser-holds.js && node --check src/runtime/clock.js && node --check src/runtime/profiles.js && node --check src/platforms/registry.js && node --check src/email/mailtm.js && node --check src/email/proxy-fetch.js && node --check src/signup/signup.js && node --check src/signup/state.js && node --check src/proxy/bridge.js && node --check src/platforms/reddit-native-captcha.js",
-     "test": "node --test"
-   },
-   "engines": {
---- a/src/runtime/browser-holds.js
-+++ b/src/runtime/browser-holds.js
-@@ -41,7 +41,7 @@
-     if (!hold) return null;
-     this.#holds.delete(ownerToken);
-     this.#clock.clearTimeout(hold.timer);
--    if (hold.expiresAt <= this.#clock.now()) {
-+    if (hold.expiresAt <= this.#clock.now() || hold.session.closed) {
-       void this.#close(hold, "expired");
-       return null;
-     }
-@@ -77,6 +77,10 @@
-     }
-   }
-
-+  hasOwner(ownerToken) {
-+    return this.#holds.has(ownerToken);
-+  }
-+
-   hasProfile(platform, profileKey) {
-     return this.hasProfileID(platform, profileID(platform, profileKey));
-   }
-@@ -100,7 +104,7 @@
-     let timeout;
-     try {
-       await Promise.race([
--        Promise.resolve(hold.session.close(reason)).catch(() => {}),
-+        Promise.resolve(hold.session.close(reason)),
-         new Promise((_, reject) => {
-           timeout = this.#clock.setTimeout(
-             () => reject(new ServiceError("browser_close_timeout", "browser session close timed out", 504)),
---- a/src/runtime/challenges.js
-+++ b/src/runtime/challenges.js
-@@ -31,7 +31,7 @@
-     this.#clock = clock;
-   }
-
--  create(identity, credentials, result, deadline = Infinity) {
-+  create(identity, credentials, result, deadline = Infinity, budgetState) {
-     if (this.#closed) throw new ServiceError("shutting_down", "service is shutting down", 503);
-     this.#purge();
-     if (this.#profileGuards.has(profileID(identity.platform, identity.profileKey))) {
-@@ -66,6 +66,7 @@
-       ...identity,
-       profileID: profileID(identity.platform, identity.profileKey),
-       credentials,
-+      budgetState,
-       expiresAt,
-       timer,
-       attempts: prior?.attempts || 0,
---- a/src/runtime/legacy.js
-+++ b/src/runtime/legacy.js
-@@ -26,17 +26,22 @@
- import crypto from "node:crypto";
- import fs from "node:fs";
- import path from "node:path";
--import { execFile } from "node:child_process";
-+import { execFile, spawn } from "node:child_process";
-+import net from "node:net";
- import { pathToFileURL } from "node:url";
- import process from "node:process";
- import { promisify } from "node:util";
- import os from "node:os";
- import { chromium } from "playwright";
- import { currentLoginBudget, credentialSubmission, loginSleep } from "./login-budget.js";
-+import { AccountSignup } from "../signup/signup.js";
-+import { startCDPProxyBridge } from "../proxy/bridge.js";
-+import { clearRedditNativeCaptcha } from "../platforms/reddit-native-captcha.js";
-
- const PORT = parseInt(process.env.PORT || "8090", 10);
- const HEADLESS = String(process.env.CAP_HEADLESS || "true") !== "false";
- const BROWSER_CHANNEL = (process.env.CAP_BROWSER_CHANNEL || "").trim();
-+const BROWSER_EXECUTABLE = (process.env.CAP_BROWSER_EXECUTABLE_PATH || "").trim();
- const envInt = (name, fallback, min = 1) =>
-   Math.max(min, parseInt(process.env[name] || String(fallback), 10) || fallback);
- const MAX_SESSIONS = envInt("SOCIAL_LOGIN_MAX_CONCURRENCY", 4);
-@@ -54,6 +59,8 @@
- let drainPromise = null;
- let activeAdmissions = 0;
- const admissionQueue = [];
-+// Versioned service holds retain the same capacity charge while awaiting a code.
-+const serviceHolds = new Set();
- const trackedSessions = new Set();
-
- function telemetry(event, data = {}) {
-@@ -77,7 +84,7 @@
- }
-
- function dispatchAdmissions() {
--  while (accepting && activeAdmissions + challengeHolds.size < MAX_SESSIONS && admissionQueue.length) {
-+  while (accepting && activeAdmissions + challengeHolds.size + serviceHolds.size < MAX_SESSIONS && admissionQueue.length) {
-     const item = admissionQueue.shift();
-     clearTimeout(item.timer);
-     if (item.cancelled()) {
-@@ -96,7 +103,7 @@
-
- function acquireAdmission(cancelled = () => false, signal) {
-   if (!accepting) return Promise.reject(new AdmissionError("shutting_down", "service is shutting down"));
--  if (activeAdmissions + challengeHolds.size < MAX_SESSIONS) {
-+  if (activeAdmissions + challengeHolds.size + serviceHolds.size < MAX_SESSIONS) {
-     activeAdmissions++;
-     return Promise.resolve(releaseAdmission);
-   }
-@@ -127,7 +134,12 @@
- // A verification resume reuses a browser already counted in challengeHolds.
- // Claim that exact hold before considering general capacity; callers without
- // the matching platform/profile key still use the normal FIFO admission path.
--function acquireChallengeAdmission(platform, profileKey, verificationCode, cancelled = () => false, signal) {
-+function acquireChallengeAdmission(platform, profileKey, verificationCode, cancelled = () => false, signal, explicitHold) {
-+  if (explicitHold) {
-+    if (!serviceHolds.delete(explicitHold)) throw new AdmissionError("challenge_not_found", "browser hold is missing or expired");
-+    activeAdmissions++;
-+    return Promise.resolve({ held: explicitHold, release: releaseAdmission });
-+  }
-   const held = verificationCode ? takeChallengeHold(platform, profileKey) : null;
-   if (held) {
-     // Transfer the capacity charge from the parked-hold bucket to the active
-@@ -296,7 +308,7 @@
- // and the version tracks Chrome automatically. See #444 follow-up (X detection).
- const UA =
-   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
--const CONTEXT_OPTS = BROWSER_CHANNEL
-+const CONTEXT_OPTS = (BROWSER_CHANNEL || BROWSER_EXECUTABLE)
-   ? { viewport: { width: 1280, height: 900 }, locale: "en-US" }
-   : { userAgent: UA, viewport: { width: 1280, height: 900 }, locale: "en-US" };
-
-@@ -475,15 +487,92 @@
-   try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
- }
-
--// openLoginSession returns { context, page, close }. With a profileKey and
--// PROFILE_BASE configured it launches a PERSISTENT per-user Chrome profile
--// (warmed cookies + a stable device identity); otherwise it falls back to an
--// ephemeral context. The webdriver flag is hidden in both cases; stealth
--// sessions additionally mask the SwiftShader WebGL renderer.
-+// openCDPSession starts a dedicated persistent Chrome profile and attaches to
-+// it through Chrome's supported DevTools protocol instead of Playwright's
-+// launch flags. X's Castle flow currently rejects Playwright-launched Chrome
-+// even when the same account works in an attached browser session.
-+async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
-+  const budget = currentLoginBudget();
-+  const dir = profileKey && PROFILE_BASE
-+    ? path.join(PROFILE_BASE, sanitizeProfileKey(profileKey))
-+    : path.join(os.tmpdir(), `social-login-cdp-${crypto.randomUUID()}`);
-+  fs.mkdirSync(dir, { recursive: true });
-+  const listener = net.createServer();
-+  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
-+  const port = listener.address().port;
-+  await new Promise(resolve => listener.close(resolve));
-+  const args = [
-+    `--remote-debugging-port=${port}`,
-+    `--user-data-dir=${dir}`,
-+    "--no-first-run",
-+    "--no-default-browser-check",
-+  ];
-+  let proxyBridge;
-+  if (proxyUrl) {
-+    const parsedProxy = new URL(proxyUrl);
-+    if (parsedProxy.username || parsedProxy.password) {
-+      proxyBridge = await startCDPProxyBridge(proxyUrl);
-+      args.push(`--proxy-server=${proxyBridge.url}`);
-+    } else {
-+      args.push(`--proxy-server=${proxyUrl}`);
-+    }
-+  }
-+  const executable = BROWSER_EXECUTABLE || (process.platform === "darwin"
-+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-+    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
-+  budget?.use("browser");
-+  const child = spawn(executable, args, { detached: true, stdio: "ignore" });
-+  let browser;
-+  try {
-+    const started = Date.now();
-+    for (;;) {
-+      budget?.check();
-+      try {
-+        const response = await fetch(`http://127.0.0.1:${port}/json/version`);
-+        if (response.ok) break;
-+      } catch {}
-+      if (Date.now() - started > 15000) throw new Error("Chrome CDP endpoint did not start");
-+      await new Promise(resolve => setTimeout(resolve, 200));
-+    }
-+    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-+    const context = browser.contexts()[0];
-+    const session = trackSession({
-+      context,
-+      persistent: Boolean(profileKey && PROFILE_BASE),
-+      rawClose: async () => {
-+        await browser.close().catch(() => {});
-+        child.kill("SIGTERM");
-+        await proxyBridge?.close();
-+      },
-+    });
-+    session.page = context.pages()[0] || await context.newPage();
-+    return session;
-+  } catch (error) {
-+    if (browser) await browser.close().catch(() => {});
-+    child.kill("SIGTERM");
-+    await proxyBridge?.close();
-+    throw error;
-+  }
-+}
-+
-+let cdpSessionOpener = openCDPSessionBrowser;
-+
-+// openLoginSession returns { context, page, close }. X uses a CDP-attached
-+// browser; the other recipes use Playwright's persistent or ephemeral context.
- async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
-+  if (stealth) return cdpSessionOpener({ proxyUrl, profileKey });
-+  return openPlaywrightLoginSession({ proxyUrl, profileKey, stealth, loadCapsolverExt });
-+}
-+
-+// With a profileKey and PROFILE_BASE this launches a PERSISTENT per-user
-+// Chrome profile (warmed cookies + a stable device identity); otherwise it
-+// falls back to an ephemeral context. The webdriver flag is hidden in both
-+// cases; stealth sessions additionally mask the SwiftShader WebGL renderer.
-+async function openPlaywrightLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
-   const budget = currentLoginBudget();
-   const options = () => ({
-     ...launchOptions(proxyUrl, { stealth, loadCapsolverExt }),
-+    ...(BROWSER_EXECUTABLE ? { executablePath: BROWSER_EXECUTABLE } : {}),
-     timeout: budget ? budget.timeout(30_000) : 30_000,
-   });
-   const launch = async (fn) => {
-@@ -513,7 +602,7 @@
-     budget?.check();
-     const hideWebdriver = () => Object.defineProperty(navigator, "webdriver", { get: () => undefined });
-     await session.context.addInitScript(hideWebdriver);
--    if (stealth && WEBGL_SPOOF) await session.context.addInitScript(webglSpoofInit);
-+    if (stealth) await session.context.addInitScript(webglSpoofInit);
-     session.page = session.context.pages()[0] || await session.context.newPage();
-     budget?.check();
-     return session;
-@@ -787,6 +876,10 @@
- // explicitly so the caller can tell the user to retry later instead of
- // surfacing a generic credential failure.
- const X_RATE_LIMIT_RE = /temporarily limited your login|try again later/i;
-+// X's single-page login (/i/jf/onboarding/web, late 2026) builds each step from
-+// api.x.com/1.1/flow/timeline.json and jf.x.com/onboarding/web. When a slow
-+// connection aborts one of those calls the page shows only this line.
-+const X_FLOW_ERROR_RE = /something went wrong\.?\s*(?:please\s+)?try again/i;
- // X's new-device confirmation-code screen. Detected by on-screen copy so the
- // challenge is recognized even when the input selector varies by flow variant.
- const X_CODE_CHALLENGE_RE = /security code|sent you a code|enter the code|confirmation code|check your email|we sent|verification code/i;
-@@ -885,9 +978,14 @@
- // events. page.fill() sets the value without firing those, so the button stays
- // effectively dead. Clear first, then type.
- async function xType(locator, value) {
--  await locator.click({ timeout: 8000 }).catch(() => {});
--  try { await locator.fill(""); } catch {}
--  await locator.pressSequentially(value, { delay: 55 });
-+  for (let attempt = 0; attempt < 2; attempt++) {
-+    await locator.click({ timeout: 8000 });
-+    await locator.page().waitForTimeout(200);
-+    try { await locator.fill(""); } catch {}
-+    await locator.pressSequentially(value, { delay: attempt === 0 ? 120 : 240 });
-+    if (await locator.inputValue() === value) return;
-+  }
-+  throw new Error("X input did not accept the full value");
- }
-
- // humanWarm simulates a returning user idling on a page: small mouse moves,
-@@ -918,12 +1016,64 @@
- // base page outside #layers — scoping only to the modal there silently finds
- // nothing, so the step is skipped and the login stalls. Returns null if neither
- // scope yields a visible field within the timeouts.
-+// X's single-page login has no #layers modal, so both scopes are polled
-+// together instead of waiting out the modal first. It also keeps an inert,
-+// transparent password input on the username step that Playwright counts as
-+// visible; xUsable rejects fields a person could not type into.
-+async function xUsable(field) {
-+  if (typeof field?.evaluate !== "function") return true;
-+  return field.evaluate(el => {
-+    if (el.closest("[inert], [aria-hidden='true']")) return false;
-+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
-+      const style = getComputedStyle(node);
-+      if (style.display === "none" || style.visibility !== "visible" || Number(style.opacity) === 0) return false;
-+    }
-+    return true;
-+  }).catch(() => false);
-+}
-+
- async function xField(page, modal, selector, timeoutMs) {
--  let f = modal.locator(selector).first();
--  try { await f.waitFor({ state: "visible", timeout: timeoutMs }); return f; } catch {}
--  f = page.locator(selector).first();
--  try { await f.waitFor({ state: "visible", timeout: 4000 }); return f; } catch {}
-+  const deadline = Date.now() + (currentLoginBudget()?.timeout(timeoutMs) ?? timeoutMs);
-+  do {
-+    currentLoginBudget()?.check();
-+    for (const root of [modal, page]) {
-+      const fields = root.locator(`:is(${selector}):visible:enabled`);
-+      const count = await fields.count().catch(() => 0);
-+      for (let i = 0; i < count; i++) {
-+        const field = fields.nth(i);
-+        if (await xUsable(field)) return field;
-+      }
-+    }
-+    if (Date.now() >= deadline) break;
-+    await page.waitForTimeout(Math.max(1, Math.min(100, deadline - Date.now())));
-+  } while (Date.now() < deadline);
-   return null;
-+}
-+
-+// xLoginForm waits for the username field. Nothing has been typed yet, so when
-+// X answers "Something went wrong" the step is reloaded, at most three times.
-+async function xLoginForm(page, modal, selector, timeoutMs) {
-+  const deadline = Date.now() + (currentLoginBudget()?.timeout(timeoutMs) ?? timeoutMs);
-+  let reloads = 0;
-+  let flowFailed = false;
-+  for (;;) {
-+    currentLoginBudget()?.check();
-+    const field = await xField(page, modal, selector, 0);
-+    if (field) return field;
-+    if (X_FLOW_ERROR_RE.test(await page.locator("body").innerText().catch(() => ""))) {
-+      flowFailed = true;
-+      if (reloads >= 3 || Date.now() >= deadline) break;
-+      reloads++;
-+      await page.reload({ waitUntil: "domcontentloaded", timeout: Math.max(1, deadline - Date.now()) }).catch(error => {
-+        currentLoginBudget()?.check();
-+        if (error?.name !== "TimeoutError") throw error;
-+      });
-+      continue;
-+    }
-+    if (Date.now() >= deadline) break;
-+    await page.waitForTimeout(Math.max(1, Math.min(250, deadline - Date.now())));
-+  }
-+  throw new Error(flowFailed ? "X sign-in page kept failing to load" : "username field not found");
- }
-
- // xClick clicks the first enabled button in `scope` matching any pattern,
-@@ -936,7 +1086,7 @@
-     for (const re of patterns) {
-       const btn = root.getByRole("button", { name: re }).first();
-       if (await btn.count().catch(() => 0)) {
--        if (await btn.isDisabled().catch(() => false)) continue;
-+        if (await btn.isDisabled().catch(() => false) || !await xUsable(btn)) continue;
-         beforeSubmit();
-         try { await btn.click({ timeout: 8000 }); return true; } catch { currentLoginBudget()?.check(); }
-       }
-@@ -996,17 +1146,35 @@
-   }
- }
-
--async function loginX({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
--  const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey, stealth: true });
--  const capturedUserAgent = await page.evaluate(() => navigator.userAgent).catch(() => "");
-+function xProfileWarmedRecently(profileKey) {
-+  if (!profileKey || !PROFILE_BASE) return false;
-+  try {
-+    const metadata = JSON.parse(fs.readFileSync(path.join(PROFILE_BASE, sanitizeProfileKey(profileKey), ".social-login-profile.json"), "utf8"));
-+    const created = Date.parse(metadata.created_at);
-+    // smore-agents reuses a warmed profile for 24h. Give each profile one
-+    // initial warm-up, then do not repeat that automated home-page visit on
-+    // every cooldown retry. created_at is stable; last_used_at is not.
-+    return Number.isFinite(created) && Date.now() - created >= 10 * 60 * 1000;
-+  } catch {
-+    return false;
-+  }
-+}
-+
-+async function loginX({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey) {
-+  if (challengeHold) return finishXLogin(challengeHold, verificationCode, proxyUrl);
-+  if (verificationCode) throw new Error("challenge browser is required for code continuation");
-+  const session = await openLoginSession({ proxyUrl, profileKey, stealth: true });
-+  const { context, page, close } = session;
-   // Set when X presents its new-device confirmation-code challenge but no code
-   // is available yet — surfaced as verification_code_required so the agent
-   // collects one via the in-chat social_two_factor card.
--  let needsVerification = false;
-+  let handedOff = false;
-   try {
--    // Warm a persistent profile first: visiting x.com logged-out lets cf_clearance
--    // and the Castle device identity accrue so the subsequent login looks like a
--    // returning user rather than a cold automation session. X's anti-bot edge
-+    // Warm each persistent profile once: visiting x.com logged-out lets
-+    // cf_clearance and the Castle device identity accrue so the subsequent login
-+    // looks like a returning user rather than a cold automation session. Later
-+    // retries skip this visit for 10 minutes (smore-agents reuses warmth for 24h).
-+    // X's anti-bot edge
-     // shows "We've temporarily limited your login" at the username step when the
-     // session looks freshly automated (no warm cookies, instant deep-link to the
-     // login flow, no human input cadence). To get past it we (1) dwell on the
-@@ -1015,8 +1183,14 @@
-     // "Sign in" affordance like a human, falling back to a direct nav only if the
-     // link can't be found.
-     let reachedLogin = false;
--    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
--    await humanWarm(page);
-+    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: currentLoginBudget()?.timeout(60000) ?? 60000 });
-+    const existing = await context.cookies(["https://x.com"]);
-+    if (existing.some(c => c.name === "auth_token") && existing.some(c => c.name === "ct0") &&
-+        !/\/i\/(?:flow|jf)\/|\/login/.test(page.url()) && !(await xVisibleCodeField(page))) {
-+      handedOff = true;
-+      return await finishXLogin(session, "", proxyUrl);
-+    }
-+    if (!xProfileWarmedRecently(profileKey)) await humanWarm(page);
-
-     // Try to enter the flow organically via the "Sign in" link/button.
-     for (const re of [/^sign in$/i, /^log in$/i]) {
-@@ -1048,20 +1222,9 @@
-     // Step 1 — username/email. The current flow redirects to
-     // /i/jf/onboarding/web and labels the field name="username_or_email"; older
-     // variants use name="text". Accept both.
--    const userSel = 'input[name="username_or_email"], input[name="text"], input[autocomplete~="username"], input[type="text"]';
--    let userField = modal.locator(userSel).first();
--    try {
--      await userField.waitFor({ state: "visible", timeout: 45000 });
--    } catch {
--      // Fallback: no modal layer (old single-page flow) — use page scope.
--      userField = page.locator(userSel).first();
--      try {
--        await userField.waitFor({ state: "visible", timeout: 15000 });
--      } catch {
--        const snippet = (await bodyText()).replace(/\s+/g, " ").slice(0, 400);
--        throw new Error(`username field not found (url=${page.url()} body="${snippet}")`);
--      }
--    }
-+    // The single-page login (no #layers) is polled on the base page at once.
-+    const userSel = 'input[name="username_or_email"], input[name="username"], input[name="text"], input[autocomplete~="username"], input[type="text"]';
-+    const userField = await xLoginForm(page, modal, userSel, 90000);
-     // Small human beat before the first keystroke so the username step isn't
-     // entered the instant the field renders.
-     await page.mouse.move(200 + Math.random() * 300, 200 + Math.random() * 200, { steps: 5 }).catch(() => {});
-@@ -1070,6 +1233,7 @@
-     await xClick(page, modal, [/^next$/i, /^continue$/i, /^log in$/i]);
-     await page.waitForTimeout(2500);
-
-+    if (X_FLOW_ERROR_RE.test(await bodyText())) throw new Error("X sign-in page failed to load the password step");
-     let limited = X_RATE_LIMIT_RE.test(await bodyText());
-
-     // Optional interstitial: X asks to re-enter the username/email/phone to
-@@ -1099,98 +1263,79 @@
-       limited = limited || X_RATE_LIMIT_RE.test(await bodyText());
-     }
-
--    // Step 3 — challenge: X interposes a confirmation-code step after the
--    // password for logins from a new device/IP (the warmed residential egress
--    // looks unfamiliar to a brand-new account). It renders an
--    // ocfEnterTextTextInput and emails/SMSes a code, or — for accounts with an
--    // authenticator app — asks for a TOTP. Handle both:
--    //   - an emailed/SMS code pasted via the social_two_factor card
--    //     (verificationCode) takes precedence;
--    //   - else a freshly computed TOTP when the account has 2FA configured;
--    //   - else surface verification_code_required so the agent asks the user.
--    // The persistent profile keeps the device identity across the code retry,
--    // so re-login won't re-trip Castle and the emailed code stays valid.
--    if (!limited) {
--      const codeSel = 'input[name="code"], input[data-testid="ocfEnterTextTextInput"], input[name="text"], input[name="verfication_code"], input[autocomplete="one-time-code"], input[inputmode="numeric"]';
--      let challenge = await xField(page, modal, codeSel, 12000);
--      // The code screen can lag the password submit; also recognize it by its
--      // on-screen copy so we don't fall through to a generic failure when the
--      // input selector hasn't matched yet.
--      const challengeByText = X_CODE_CHALLENGE_RE.test(await bodyText());
--      if (challenge || challengeByText) {
--        const code = (verificationCode && String(verificationCode).trim()) ||
--          (totpSecret ? totpNow(totpSecret) : "");
--        if (!code) {
--          needsVerification = true;
--        } else {
--          // Re-resolve the field if text matched first (give it a beat to render).
--          if (!challenge) {
--            await page.waitForTimeout(1500);
--            challenge = await xField(page, modal, codeSel, 8000);
--          }
--          if (challenge) {
--            await xType(challenge, code);
--            await xClick(page, modal, [/^next$/i, /^verify$/i, /^log in$/i, /^continue$/i]);
--            await page.waitForTimeout(3000);
--            limited = limited || X_RATE_LIMIT_RE.test(await bodyText());
--          } else {
--            needsVerification = true;
--          }
--        }
--      }
--    }
--
--    // Wait for the session to materialize (auth_token + ct0), bailing early if
--    // X shows the rate-limit interstitial.
-+    handedOff = true;
-+    return await finishXLogin(session, "", proxyUrl);
-+  } finally {
-+    if (!handedOff) await close();
-+  }
-+}
-+
-+const X_CODE_SELECTOR = 'input[name="code"], input[name="text"], input[data-testid="ocfEnterTextTextInput"], input[name="verfication_code"], input[autocomplete="one-time-code"], input[inputmode="numeric"]';
-+
-+async function xVisibleCodeField(page) {
-+  const fields = page.locator(X_CODE_SELECTOR);
-+  for (let i = 0; i < await fields.count(); i++) {
-+    const field = fields.nth(i);
-+    if (await field.isVisible() && await xUsable(field)) return field;
-+  }
-+  return null;
-+}
-+
-+function xCodeRejection(body) {
-+  const phrases = body.match(/\b(?:(?:incorrect|wrong|invalid|expired)(?:\s+(?:verification|security|confirmation))?\s+code|(?:verification\s+|security\s+|confirmation\s+)?code(?:\s+you\s+entered)?(?:\s+is|\s+was)?\s+(?:incorrect|wrong|invalid|expired|not\s+(?:valid|correct)))\b/gi) || [];
-+  return phrases.map(value => value.toLowerCase().replace(/\s+/g, " ")).join("\n");
-+}
-+
-+// A code continuation only touches the retained page. No login navigation,
-+// browser launch, password fill or password submission is permitted here.
-+async function finishXLogin(session, verificationCode, proxyUrl) {
-+  const { context, page, close } = session;
-+  let parked = false;
-+  try {
-+    const modal = page.locator("#layers");
-+    const bodyText = () => page.locator("body").innerText();
-+    let codeField = await xVisibleCodeField(page);
-+    let previousRejection = "";
-+    let rejectionCleared = false;
-+    if (verificationCode) {
-+      previousRejection = xCodeRejection(await bodyText());
-+      if (!codeField) throw new Error("challenge page is no longer available");
-+      await xType(codeField, String(verificationCode).trim());
-+      await xClick(page, modal, [/^next$/i, /^verify$/i, /^log in$/i, /^continue$/i]);
-+      await page.waitForTimeout(1500);
-+    }
-     const deadline = Math.min(Date.now() + 30000, currentLoginBudget()?.deadline ?? Infinity);
--    let ok = false;
--    while (Date.now() < deadline) {
--      const cks = await context.cookies();
--      if (cks.find((c) => c.name === "auth_token") && cks.find((c) => c.name === "ct0")) { ok = true; break; }
--      if (X_RATE_LIMIT_RE.test(await bodyText())) { limited = true; break; }
--      await page.waitForTimeout(1500);
--    }
--
--    const cookies = await context.cookies();
--    const map = Object.fromEntries(cookies.map((c) => [c.name, c.value]));
--    let hints = [];
--    let rateLimited = false;
--    let finalBody = "";
--    if (!ok) {
-+    for (;;) {
-+      currentLoginBudget()?.check();
-       const body = await bodyText();
--      finalBody = body;
--      if (X_RATE_LIMIT_RE.test(body)) {
--        rateLimited = true;
--        hints.push("rate_limited: X temporarily limited login; try again later");
--      }
--      // Signal the code challenge so the Go layer returns verification_required
--      // and the agent collects a code via the social_two_factor card.
--      if (needsVerification && !rateLimited) {
--        hints.push("verification_code_required");
--      }
--      const more = body
--        .split("\n")
--        .map((l) => l.trim())
--        .filter((l) => l && /wrong|incorrect|verify|suspicious|unusual|couldn|limit|code|sent/i.test(l))
--        .slice(0, 6);
--      hints = [...new Set([...hints, ...more])];
--    }
--    return {
--      ok,
--      rateLimited,
--      finalUrl: page.url(),
--      cookies: map,
--      session: {
--        auth_token: map.auth_token || null,
--        ct0: map.ct0 || null,
--        user_agent: capturedUserAgent || await page.evaluate(() => navigator.userAgent).catch(() => ""),
--      },
--      hints,
--      challengeMethod: hints.includes("verification_code_required") ? "email_sms_in_app" : "",
--      maskedDestination: extractMaskedDestination(finalBody),
--    };
-+      const rateLimited = X_RATE_LIMIT_RE.test(body);
-+      codeField = await xVisibleCodeField(page);
-+      const codeRequired = Boolean(codeField) || X_CODE_CHALLENGE_RE.test(body);
-+      const rejection = xCodeRejection(body);
-+      if (!rejection) rejectionCleared = true;
-+      // The old error can stay visible while a later code is accepted. Only a
-+      // changed rejection or one observed after clearing settles this submission.
-+      const freshRejection = Boolean(rejection) && (rejectionCleared || rejection !== previousRejection);
-+      const challengeSettled = codeRequired && (!verificationCode || freshRejection);
-+      const cookies = await context.cookies(["https://x.com"]);
-+      const map = Object.fromEntries(cookies.map((c) => [c.name, c.value]));
-+      // Stale auth cookies on a challenge/login page never establish success.
-+      const ok = !rateLimited && !codeRequired && !/\/i\/(?:flow|jf)\/|\/login/.test(page.url()) && Boolean(map.auth_token && map.ct0);
-+      if (ok || rateLimited || challengeSettled || Date.now() >= deadline) {
-+        parked = !ok && !rateLimited && codeRequired;
-+        return {
-+          ok, rateLimited, finalUrl: page.url(), cookies: ok ? map : {},
-+          session: ok ? { auth_token: map.auth_token, ct0: map.ct0, user_agent: await page.evaluate(() => navigator.userAgent) } : {},
-+          hints: parked ? ["verification_code_required"] : rateLimited ? ["rate_limited"] : ["login_failed"],
-+          challengeMethod: parked ? "verification_code" : "",
-+          maskedDestination: parked ? extractMaskedDestination(body) : "",
-+          ...(parked ? { browserHold: Object.assign(session, { proxyUrl }) } : {}),
-+        };
-+      }
-+      await loginSleep(250);
-+    }
-   } finally {
--    await close();
-+    if (!parked) await close();
-   }
- }
-
-@@ -2259,6 +2404,11 @@
-   Math.max(1, parseInt(process.env.REDDIT_CAPSOLVER_ATTEMPTS || "3", 10) || 3),
- );
-
-+function normalizeRedditUsername(value) {
-+  // Spreadsheet exports often prefix usernames with an Excel text marker.
-+  return String(value || "").trim().replace(/^'+/, "");
-+}
-+
- function redditCookieMap(cookies) {
-   const map = {};
-   for (const c of cookies) {
-@@ -2281,12 +2431,81 @@
-   };
- }
-
--async function capsolverSolveRedditEnterprise() {
-+function redditPreloginCaptchaForm({ expectedSitekey, expectedWebsiteURL, expectedFormAction, expectedBinding, matchResponse, nativeFence, token, inspect = false } = {}) {
-+  const reject = reason => inspect ? { form: null, diagnostic: { reason } } : null;
-+  if (location.origin !== "https://www.reddit.com" || !["/login/", "/register/"].includes(location.pathname)) return reject("location_unsupported");
-+  if (document.forms.length !== 1) return reject("form_count_unsupported");
-+  if (expectedWebsiteURL && location.href !== expectedWebsiteURL) return reject("page_changed");
-+  const websiteURL = location.href;
-+  const form = document.forms[0];
-+  const widgets = form.querySelectorAll("[data-sitekey]");
-+  const widget = widgets[0];
-+  const action = new URL(form.action, location.href);
-+  if (expectedFormAction && action.href !== expectedFormAction) return reject("action_changed");
-+  const response = form.querySelector('textarea[name="g-recaptcha-response"]');
-+  const sitekey = widget?.getAttribute("data-sitekey") || "";
-+  if (form.method !== "post" || action.origin !== "https://www.reddit.com" || !["/login/", "/register/"].includes(action.pathname) ||
-+    form.onsubmit || form.hasAttribute("onsubmit") || widgets.length !== 1 || widget?.getAttribute("data-callback") !== "submit" ||
-+    widget?.hasAttribute("data-s") || !/^[A-Za-z0-9_-]{20,100}$/.test(sitekey) || expectedSitekey && sitekey !== expectedSitekey) return reject("form_unsupported");
-+  const captured = { sitekey, websiteURL, formAction: action.href };
-+  if (!response) return inspect ? { form: null, pendingForm: captured, diagnostic: { reason: "response_missing" } } : null;
-+  if (form.elements.length !== 1 || form.elements[0] !== response) return reject("controls_unsupported");
-+  if (expectedBinding && (expectedBinding.form !== form || expectedBinding.response !== response || expectedBinding.widget !== widget)) return reject("form_changed");
-+  if (matchResponse !== undefined && (typeof matchResponse !== "string" || response.value !== matchResponse)) return reject("response_changed");
-+  const currentMatches = value => location.href === websiteURL && document.forms.length === 1 && document.forms[0] === form &&
-+    form.method === "post" && new URL(form.action, location.href).href === action.href && !form.onsubmit && !form.hasAttribute("onsubmit") &&
-+    form.elements.length === 1 && form.elements[0] === response && response.form === form && response.name === "g-recaptcha-response" &&
-+    response.value === value && form.querySelectorAll("[data-sitekey]").length === 1 && form.querySelector("[data-sitekey]") === widget &&
-+    widget.getAttribute("data-sitekey") === sitekey && widget.getAttribute("data-callback") === "submit" && !widget.hasAttribute("data-s");
-+  if (nativeFence) {
-+    if (!/^[A-Za-z0-9_]{20,100}$/.test(nativeFence.name) || typeof nativeFence.nonce !== "string" ||
-+      typeof window[nativeFence.name] !== "function" || Object.hasOwn(form, "submit")) return reject("fence_unsupported");
-+    const nativeSubmit = HTMLFormElement.prototype.submit;
-+    const notify = window[nativeFence.name];
-+    let attempts = 0;
-+    const fencedSubmit = function () {
-+      attempts++;
-+      const value = response.value;
-+      const accepted = this === form && attempts === 1 && /^[A-Za-z0-9_.-]{20,16384}$/.test(value) && currentMatches(value);
-+      void notify({ nonce: nativeFence.nonce, accepted, token: accepted ? value : "" }).catch(() => {});
-+      if (accepted) nativeSubmit.call(form);
-+    };
-+    Object.defineProperty(form, "submit", { value: fencedSubmit });
-+    form.addEventListener("submit", event => {
-+      event.preventDefault();
-+      event.stopImmediatePropagation();
-+      fencedSubmit.call(form);
-+    }, { capture: true });
-+  }
-+  if (token) {
-+    response.value = token;
-+    response.dispatchEvent(new Event("input", { bubbles: true }));
-+    response.dispatchEvent(new Event("change", { bubbles: true }));
-+    if (!currentMatches(token)) {
-+      response.value = "";
-+      return reject("form_changed");
-+    }
-+    HTMLFormElement.prototype.submit.call(form);
-+  }
-+  return inspect ? { form: captured, diagnostic: { reason: "form_matched" } } : captured;
-+}
-+
-+async function clearRedditPreloginCaptcha(context, page) {
-+  const challenge = await page.evaluate(redditPreloginCaptchaForm, { inspect: true });
-+  if (!challenge?.form) return false;
-+  return clearRedditNativeCaptcha(context, page, challenge.form, {
-+    formGuard: redditPreloginCaptchaForm,
-+    apiKey: CAPSOLVER_API_KEY,
-+    timeoutMs: CAPSOLVER_SOLVE_TIMEOUT_MS,
-+  });
-+}
-+
-+async function capsolverSolveRedditEnterprise({ websiteURL = "https://www.reddit.com/login", pageAction = "login" } = {}) {
-   const task = {
-     type: "ReCaptchaV3EnterpriseTaskProxyLess",
--    websiteURL: "https://www.reddit.com/login",
-+    websiteURL,
-     websiteKey: REDDIT_RECAPTCHA_SITE_KEY,
--    pageAction: "login",
-+    pageAction,
-     isEnterprise: true,
-     minScore: 0.9,
-     isSession: true,
-@@ -2502,6 +2721,7 @@
- // CapSolver, fall back to the warmed-profile in-page click path.
- // Returns the reddit_session + token_v2 cookies the Go client reuses.
- async function loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
-+  username = normalizeRedditUsername(username);
-   const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey });
-   try {
-     const bodyText = () => page.locator("body").innerText().catch(() => "");
-@@ -2664,8 +2884,8 @@
-       loginLinkedIn({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey),
-   },
-   x: {
--    run: ({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) =>
--      loginX({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey),
-+    run: ({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey) =>
-+      loginX({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey),
-   },
-   tiktok: {
-     run: ({ username, password, verificationCode }, proxyUrl, profileKey) =>
-@@ -2679,6 +2899,28 @@
-
- export { classifyLinkedInScreen, isHardProxyTunnelError, shouldReuseLinkedInSession };
- export const hasBrowserLoginRecipe = (platform) => Boolean(BROWSER_LOGIN_RECIPES[platform]);
-+export const hasBrowserSignupRecipe = (platform) => platform === "x" || platform === "reddit";
-+
-+async function runBrowserSignup(platform, input, proxyUrl, profileKey, signal) {
-+  if (!hasBrowserSignupRecipe(platform)) throw new Error("unknown signup platform " + platform);
-+  const cancelled = () => Boolean(signal?.aborted);
-+  const release = await acquireAdmission(cancelled, signal);
-+  try {
-+    if (cancelled()) throw new AdmissionError("request_cancelled", "request cancelled before browser signup");
-+    return await withProfileLock(profileKey, () => {
-+      currentLoginBudget()?.check();
-+      const signup = new AccountSignup({
-+        openSession: openLoginSession,
-+        solveRedditCaptcha: CAPSOLVER_API_KEY ? capsolverSolveRedditEnterprise : undefined,
-+        clearPreloginCaptcha: CAPSOLVER_API_KEY ? clearRedditPreloginCaptcha : undefined,
-+        applySolverCookies: applyCapsolverSessionCookies,
-+      });
-+      return signup.signup(platform, input, proxyUrl, profileKey, signal);
-+    });
-+  } finally {
-+    release();
-+  }
-+}
-
- async function runBrowserLogin(platform, input, proxyUrl, profileKey, signal) {
-   const recipe = BROWSER_LOGIN_RECIPES[platform];
-@@ -2710,7 +2952,7 @@
-     };
-   }
-   const cancelled = () => Boolean(signal?.aborted);
--  const admission = await acquireChallengeAdmission(platform, profileKey, code, cancelled, signal);
-+  const admission = await acquireChallengeAdmission(platform, profileKey, code, cancelled, signal, input.challengeHold);
-   if (cancelled()) {
-     admission.release();
-     throw new AdmissionError("request_cancelled", "request cancelled before browser login");
-@@ -2719,7 +2961,22 @@
-   const recipeFlight = withProfileLock(profileKey, () => {
-     currentLoginBudget()?.check();
-     if (input.challengeHold) currentLoginBudget()?.bind(() => input.challengeHold.close("cancelled"));
--    return recipe.run(input, proxyUrl, profileKey);
-+    return recipe.run(input, proxyUrl, profileKey).then((result) => {
-+      if (result.browserHold) {
-+        const hold = result.browserHold;
-+        if (!hold.capacityClose) {
-+          const close = hold.close;
-+          hold.capacityClose = true;
-+          hold.close = async (reason) => {
-+            try { await close(reason); }
-+            finally { serviceHolds.delete(hold); dispatchAdmissions(); }
-+          };
-+          hold.context?.once("close", () => { hold.closed = true; trackedSessions.delete(hold); serviceHolds.delete(hold); dispatchAdmissions(); });
-+        }
-+        serviceHolds.add(hold);
-+      }
-+      return result;
-+    });
-   })
-     .finally(admission.release);
-   const flight = recipeFlight;
-@@ -2736,15 +2993,15 @@
-   const reasons = [];
-   let processCount = -1;
-   if (!accepting) reasons.push("admission_closed");
--  if (!process.env.DISPLAY && !HEADLESS) reasons.push("display_unset");
--  if (!HEADLESS) {
-+  if (process.platform === "linux" && !process.env.DISPLAY && !HEADLESS) reasons.push("display_unset");
-+  if (process.platform === "linux" && !HEADLESS) {
-     try {
-       await execFileAsync("xdpyinfo", [], { timeout: 1500, env: process.env });
-     } catch {
-       reasons.push("xvfb_unreachable");
-     }
-   }
--  try {
-+  if (process.platform !== "win32") try {
-     const { stdout } = await execFileAsync("ps", ["-e", "-o", "pid="], { timeout: 1500 });
-     processCount = stdout.trim() ? stdout.trim().split(/\n/).length : 0;
-     if (processCount >= MAX_PROCESSES) reasons.push("process_threshold");
-@@ -2794,11 +3051,19 @@
-   discoverLinkedInVoyagerQueryIDs,
-   linkedinQueryIDCache,
-   runBrowserLogin,
-+  runBrowserSignup,
-   loginLinkedIn,
-   prewarmX,
-   harvestX,
-   runProfileHarvest,
-   openLoginSession,
-+  openPlaywrightLoginSession,
-+  normalizeRedditUsername,
-+  setCDPSessionOpener(opener) {
-+    const previous = cdpSessionOpener;
-+    cdpSessionOpener = opener;
-+    return () => { cdpSessionOpener = previous; };
-+  },
-   loginRedditViaCapSolver,
-   xClick,
-   launchPersistentContextWithRecovery,
-@@ -2818,10 +3083,12 @@
-     return () => { BROWSER_LOGIN_RECIPES[platform] = previous; };
-   },
-   reset() {
-+    accepting = true;
-+    shuttingDown = false;
-     draining = false;
-     activeRequests = 0;
-     drainPromise = null;
-     freshLoginFlights.clear();
-   },
--  state: () => ({ draining, activeRequests, holds: challengeHolds.size }),
-+  state: () => ({ draining, activeRequests, holds: challengeHolds.size + serviceHolds.size, activeAdmissions }),
- };
---- a/src/runtime/login-budget.js
-+++ b/src/runtime/login-budget.js
-@@ -16,7 +16,7 @@
-   #limits;
-   attempts = { browser: 0, credential: 0, solver: 0, complete: true };
-
--  constructor(input = {}, signals = [], expiresAt = Infinity) {
-+  constructor(input = {}, signals = [], expiresAt = Infinity, maximums = {}) {
-     if (!input || typeof input !== "object" || Array.isArray(input)) {
-       throw new ServiceError("invalid_budget", "budget must be an object", 400);
-     }
-@@ -24,8 +24,8 @@
-     this.#limits = {};
-     for (const [kind, fallback] of Object.entries(defaults)) {
-       const value = input[`max_${kind}_attempts`] ?? fallback;
--      if (!Number.isSafeInteger(value) || value < 0 || value > 10) {
--        throw new ServiceError("invalid_budget", "attempt limits must be integers from 0 to 10", 400);
-+      if (!Number.isSafeInteger(value) || value < 0 || value > (maximums[kind] ?? 10)) {
-+        throw new ServiceError("invalid_budget", `attempt limits must be integers from 0 to ${maximums[kind] ?? 10}`, 400);
-       }
-       this.#limits[kind] = value;
-     }
-@@ -40,6 +40,19 @@
-     this.#timer.unref?.();
-   }
-
-+  snapshot() {
-+    return { limits: { ...this.#limits }, attempts: { ...this.attempts }, deadline: this.deadline };
-+  }
-+  restore(state) {
-+    if (!state) return;
-+    // The original operation owns aggregate limits. A continuation can request
-+    // zero new launches/submissions; it cannot erase previous attempts.
-+    for (const kind of Object.keys(state.limits)) {
-+      this.#limits[kind] = Math.min(state.limits[kind], state.attempts[kind] + this.#limits[kind]);
-+    }
-+    this.attempts = { ...state.attempts };
-+    this.capDeadline(state.deadline);
-+  }
-   get signal() { return this.#controller.signal; }
-   markIncomplete() { this.attempts.complete = false; }
-   follow(signal) {
---- a/src/server.js
-+++ b/src/server.js
-@@ -86,6 +86,15 @@
-         const { status, result } = await activeService.login(request, controller.signal);
-         return json(res, status, success(result));
-       }
-+      if (req.method === "POST" && (req.url === "/v1/signup" || req.url === "/v1/signup/bounded")) {
-+        authorize(req, token);
-+        const request = await readJSON(req);
-+        if (req.url === "/v1/signup/bounded" && !request.budget) {
-+          throw new ServiceError("invalid_budget", "bounded signup requires a budget", 400);
-+        }
-+        const { status, result } = await activeService.signup(request, controller.signal);
-+        return json(res, status, success(result));
-+      }
-       if (req.method === "POST" && req.url === "/v1/profiles/prewarm") {
-         authorize(req, token);
-         return json(res, 200, success(await activeService.prewarm(await readJSON(req), controller.signal)));
-@@ -96,7 +105,7 @@
-       }
-       if (req.method === "POST" && req.url === "/v1/challenges/cancel") {
-         authorize(req, token);
--        return json(res, 200, success(activeService.cancelChallenge(await readJSON(req))));
-+        return json(res, 200, success(await activeService.cancelChallenge(await readJSON(req))));
-       }
-       const profile = req.method === "DELETE" ? profileDeleteParameters(req.url) : undefined;
-       if (profile) {
-@@ -115,7 +124,6 @@
-         console.error(JSON.stringify({
-           event: "unhandled_login_error",
-           name: error?.name,
--          message: error instanceof Error ? error.message : String(error),
-           code: error?.code,
-         }));
-       }
-@@ -148,7 +156,11 @@
- }
-
- if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-+  if (process.env.SOCIAL_LOGIN_MANAGED === "1") {
-+    process.stdin.resume();
-+    process.stdin.once("end", () => void shutdown());
-+  }
-   process.once("SIGTERM", () => void shutdown());
-   process.once("SIGINT", () => void shutdown());
--  server.listen(PORT, () => console.log(JSON.stringify({ event: "listening", port: PORT })));
-+  server.listen(PORT, process.env.HOST || "0.0.0.0", () => console.log(JSON.stringify({ event: "listening", port: PORT })));
- }
---- a/src/service.js
-+++ b/src/service.js
-@@ -1,4 +1,4 @@
--import { __test as defaultRuntime, hasBrowserLoginRecipe } from "./runtime/legacy.js";
-+import { __test as defaultRuntime, hasBrowserLoginRecipe, hasBrowserSignupRecipe } from "./runtime/legacy.js";
- import { ServiceError, statusForLogin } from "./http/errors.js";
- import { ProfileLocks, ProfileStore } from "./runtime/profiles.js";
- import { parseProxyURL } from "./proxy/parse.js";
-@@ -35,7 +35,7 @@
-   }
-
-   capabilities() {
--    return { recovery_budget: 1, profile_harvest: ["x", "reddit"] };
-+    return { recovery_budget: 1, profile_harvest: ["x", "reddit"], interactive_x: 1, account_signup: 1, signup_platforms: ["x", "reddit"] };
-   }
-
-   health() {
-@@ -82,6 +82,71 @@
-     }
-   }
-
-+  async signup(request, signal) {
-+    const budget = new LoginBudget({ ...request.budget, max_solver_attempts: request.budget?.max_solver_attempts ?? 20 }, [signal], Infinity, { solver: 20 });
-+    this.#budgets.add(budget);
-+    try {
-+      const response = await loginBudgetScope.run(budget, () => this.#signup(request, budget));
-+      response.result.attempts = { ...budget.attempts };
-+      response.result.deadline_at = new Date(budget.deadline).toISOString();
-+      return response;
-+    } catch (error) {
-+      if (error instanceof ServiceError || error?.name === "AdmissionError") {
-+        error.details = { attempts: { ...budget.attempts }, deadline_at: new Date(budget.deadline).toISOString() };
-+        throw error;
-+      }
-+      const result = {
-+        ok: false,
-+        failureType: isHardProxyTunnelError(error?.message) ? "proxy_error" : "signup_failed",
-+        retryable: true,
-+        attempts: { ...budget.attempts },
-+        deadline_at: new Date(budget.deadline).toISOString(),
-+      };
-+      this.#runtime.attachLoginMeta(result, { proxyUrl: request.proxy_url, status: 503 });
-+      return { status: 503, result };
-+    } finally {
-+      await budget.dispose();
-+      this.#budgets.delete(budget);
-+    }
-+  }
-+
-+  async #signup(request, budget) {
-+    const signal = budget.signal;
-+    budget.check();
-+    if (this.#draining) throw new ServiceError("shutting_down", "service is shutting down", 503);
-+    const platform = String(request.platform || "");
-+    const profileKey = String(request.profile_key || "");
-+    if (!hasBrowserSignupRecipe(platform)) {
-+      throw new ServiceError("unsupported_platform", `unsupported signup platform: ${platform}`, 400);
-+    }
-+    if (!profileKey) throw new ServiceError("invalid_request", "profile_key is required for signup", 400);
-+    const proxy = parseProxyURL(request.proxy_url);
-+    if (!proxy) throw new ServiceError("invalid_request", "a sticky proxy_url is required for signup", 400);
-+    if (!String(request.proxy_lease || "")) {
-+      throw new ServiceError("invalid_request", "proxy_lease is required for signup", 400);
-+    }
-+    if (this.#challenges.hasProfile(platform, profileKey) || this.#browserHolds.hasProfile(platform, profileKey)) {
-+      throw new ServiceError("profile_busy", "profile is awaiting challenge continuation", 409);
-+    }
-+    let releaseProfile;
-+    const session = Symbol("signup");
-+    try {
-+      releaseProfile = this.#locks.acquire(platform, profileKey);
-+      await this.#profiles.admit(platform, profileKey);
-+      budget.check();
-+      const operation = this.#runtime.runBrowserSignup(platform, {}, proxy.url, profileID(platform, profileKey), signal);
-+      this.#sessions.set(session, operation);
-+      const result = await operation;
-+      budget.check();
-+      this.#runtime.attachLoginMeta(result, { proxyUrl: request.proxy_url, status: statusForLogin(result) });
-+      if (result.ok) this.#profiles.touch(platform, profileKey);
-+      return { status: statusForLogin(result), result };
-+    } finally {
-+      this.#sessions.delete(session);
-+      releaseProfile?.();
-+    }
-+  }
-+
-   async #login(request, budget) {
-     const signal = budget.signal;
-     budget.check();
-@@ -123,19 +188,34 @@
-     if (challengeID && !verificationCode) {
-       throw new ServiceError("invalid_request", "verification_code is required for continuation", 400);
-     }
--    const held = challengeID
--      ? this.#challenges.claimContinuation(challengeID, { platform, profileKey, proxyLease, proxyURL, ...owner })
--      : undefined;
-+    let held;
-+    if (challengeID) {
-+      try {
-+        held = this.#challenges.claimContinuation(challengeID, { platform, profileKey, proxyLease, proxyURL, ...owner });
-+      } catch (error) {
-+        if (error.code === "attempts_exhausted") await this.#browserHolds.release(owner.ownerToken, "attempts_exhausted");
-+        throw error;
-+      }
-+    }
-+    if (!held && (this.#challenges.hasProfile(platform, profileKey) || this.#browserHolds.hasProfile(platform, profileKey))) {
-+      throw new ServiceError("profile_busy", "profile is awaiting challenge continuation", 409);
-+    }
-     let releaseProfile;
-+    let browserHold;
-     const session = Symbol("login");
-     try {
-       releaseProfile = this.#locks.acquire(platform, profileKey);
-       await this.#profiles.admit(platform, profileKey);
-       if (held) {
-+        budget.restore(held.budgetState);
-         budget.follow(this.#challenges.signal(held.ownerToken));
-         budget.capDeadline(held.expiresAt);
-       }
-       budget.check();
-+      if (held) {
-+        browserHold = this.#browserHolds.take(held.ownerToken);
-+        if (platform === "x" && !browserHold) throw new ServiceError("challenge_not_found", "challenge browser is missing or closed", 404);
-+      }
-       const operation = harvest
-         ? this.#runtime.runProfileHarvest(platform, proxyURL, profileID(platform, profileKey), signal)
-         : recipe.login({
-@@ -143,7 +223,7 @@
-           password: held?.credentials.password || password,
-           totpSecret: held?.credentials.totpSecret || request.totp_secret,
-           verificationCode,
--          challengeHold: held ? this.#browserHolds.take(held.ownerToken) : undefined,
-+          challengeHold: browserHold,
-         }, proxyURL, profileID(platform, profileKey), signal);
-       this.#sessions.set(session, operation);
-       const result = await operation;
-@@ -156,11 +236,21 @@
-             held?.credentials || { username, password },
-             result,
-             budget.deadline,
-+            budget.snapshot(),
-           );
-           if (result.browserHold) {
-+            const browser = result.browserHold;
-             await this.#browserHolds.park(owner.ownerToken,
--              { platform, profileKey }, result.browserHold,
-+              { platform, profileKey }, browser,
-               Math.max(1, Date.parse(result.challenge.expires_at) - Date.now()));
-+            if (!browser.serviceCloseBound && browser.context?.once) {
-+              browser.serviceCloseBound = true;
-+              browser.context.once("close", () => {
-+                if (!this.#browserHolds.hasOwner(owner.ownerToken)) return;
-+                this.#challenges.cancel(owner.ownerToken, { platform, profileKey, proxyLease, proxyURL, ...owner });
-+                void this.#browserHolds.release(owner.ownerToken, "browser_closed").catch(() => {});
-+              });
-+            }
-             delete result.browserHold;
-           }
-         } catch (error) {
-@@ -176,7 +266,12 @@
-       if (result.ok || challengeID || result.reused) this.#profiles.touch(platform, profileKey);
-       return { status: statusForLogin(result), result };
-     } catch (error) {
--      if (challengeID) this.#challenges.settle(owner.ownerToken, signal?.aborted ? "cancelled" : "failed");
-+      if (challengeID) {
-+        this.#challenges.consume(challengeID);
-+        this.#challenges.settle(owner.ownerToken, signal?.aborted ? "cancelled" : "failed");
-+        await Promise.resolve(browserHold?.close("continuation_failed")).catch(() => {});
-+        await this.#browserHolds.release(owner.ownerToken, "continuation_failed").catch(() => {});
-+      }
-       budget.check();
-       if (error instanceof ServiceError) throw error;
-       if (error?.name === "AdmissionError") {
-@@ -213,6 +308,9 @@
-       if (Date.parse(value.expires_at) > Date.now()) return { ...value, reused: true };
-       if (this.#prewarms.get(key) === existing) this.#prewarms.delete(key);
-       else return { ...(await this.#prewarms.get(key)), reused: true };
-+    }
-+    if (this.#challenges.hasProfile(platform, profileKey) || this.#browserHolds.hasProfile(platform, profileKey)) {
-+      throw new ServiceError("profile_busy", "profile is awaiting challenge continuation", 409);
-     }
-     const operation = (async () => {
-       await this.#profiles.admit(platform, profileKey);
-@@ -246,10 +344,10 @@
-     return this.#challenges.status(String(request.operation_owner || ""), this.#challengeIdentity(request));
-   }
-
--  cancelChallenge(request) {
-+  async cancelChallenge(request) {
-     const ownerToken = String(request.operation_owner || "");
-     const result = this.#challenges.cancel(ownerToken, this.#challengeIdentity(request));
--    void this.#browserHolds.release(ownerToken, "cancelled").catch(() => {});
-+    await this.#browserHolds.release(ownerToken, "cancelled");
-     return result;
-   }
-
---- a/test/recovery-contract.test.js
-+++ b/test/recovery-contract.test.js
-@@ -11,10 +11,16 @@
- const { chromium } = await import("playwright");
- const { SocialLoginService } = await import("../src/service.js");
- const { __test: runtime } = await import("../src/runtime/legacy.js");
-+runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...params, stealth: true }));
- const { LoginBudget, loginBudgetScope, currentLoginBudget } = await import("../src/runtime/login-budget.js");
- const { ChallengeStore } = await import("../src/runtime/challenges.js");
- const { FakeClock } = await import("./fake-clock.js");
- const originalLaunch = chromium.launchPersistentContext.bind(chromium);
-+
-+test("Reddit usernames strip spreadsheet text markers", () => {
-+ assert.equal(runtime.normalizeRedditUsername("'Annual-Monitor6423"), "Annual-Monitor6423");
-+ assert.equal(runtime.normalizeRedditUsername("  ''Ok-Bar-9165  "), "Ok-Bar-9165");
-+});
-
- const request = (platform, key, limits = {}) => ({
-   platform, profile_key: key, username: "", password: "",
 --- /dev/null
 +++ b/NOTICE.md
 @@ -0,0 +1,3 @@
@@ -1206,6 +58,17 @@
 +    "test/recovery-contract.test.js": "441b631b38f5fb156db919ca45ee57aca1a55c685686b1b5eddb685eed593b75"
 +  }
 +}
+--- a/package.json
++++ b/package.json
+@@ -7,7 +7,7 @@
+   "main": "src/server.js",
+   "scripts": {
+     "start": "node src/server.js",
+-    "check": "node --check src/server.js && node --check src/service.js && node --check src/runtime/legacy.js && node --check src/runtime/login-budget.js && node --check src/runtime/challenges.js && node --check src/runtime/browser-holds.js && node --check src/runtime/clock.js && node --check src/runtime/profiles.js && node --check src/platforms/registry.js",
++    "check": "node --check src/server.js && node --check src/service.js && node --check src/runtime/legacy.js && node --check src/runtime/login-budget.js && node --check src/runtime/challenges.js && node --check src/runtime/browser-holds.js && node --check src/runtime/clock.js && node --check src/runtime/profiles.js && node --check src/platforms/registry.js && node --check src/email/mailtm.js && node --check src/email/proxy-fetch.js && node --check src/phone/textverified.js && node --check src/signup/signup.js && node --check src/signup/state.js && node --check src/proxy/bridge.js && node --check src/platforms/reddit-native-captcha.js",
+     "test": "node --test"
+   },
+   "engines": {
 --- /dev/null
 +++ b/src/email/mailtm.js
 @@ -0,0 +1,142 @@
@@ -1476,6 +339,72 @@
 +  } finally {
 +    socket?.destroy();
 +  }
++}
+--- /dev/null
++++ b/src/phone/textverified.js
+@@ -0,0 +1,63 @@
++import { loginSleep } from "../runtime/login-budget.js";
++
++const FREE_URL = "https://app.textverified.com/free";
++const LOGIN_URL = "https://app.textverified.com/login";
++
++function formattedNumber(value) {
++  const digits = String(value || "").replace(/\D/g, "");
++  if (digits.length !== 10) throw new Error("a 10-digit TextVerified phone number is required");
++  return `+1 (${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
++}
++
++export class TextVerifiedPhone {
++  constructor({ context, phoneNumber, email, password }) {
++    this.context = context;
++    this.phoneNumber = String(phoneNumber || "").replace(/\D/g, "");
++    this.email = email;
++    this.password = password;
++    this.page = null;
++  }
++
++  async #login() {
++    const body = await this.page.locator("body").innerText().catch(() => "");
++    if (!/sign in/i.test(body) || /sign out/i.test(body)) return;
++    await this.page.goto(LOGIN_URL, { waitUntil: "domcontentloaded" });
++    await this.page.getByRole("textbox", { name: /email address/i }).fill(this.email);
++    await this.page.getByRole("button", { name: /^next$/i }).click();
++    await this.page.getByRole("textbox", { name: /password/i }).fill(this.password);
++    await this.page.getByRole("button", { name: /login with password/i }).click();
++    await this.page.goto(FREE_URL, { waitUntil: "domcontentloaded" });
++  }
++
++  async #openMessages() {
++    if (!this.page) this.page = await this.context.newPage();
++    await this.page.goto(FREE_URL, { waitUntil: "domcontentloaded" });
++    await this.#login();
++    const heading = this.page.getByRole("heading", { name: formattedNumber(this.phoneNumber), exact: true }).first();
++    const button = heading.locator("xpath=following-sibling::button").first();
++    await button.click({ timeout: 20_000 });
++  }
++
++  async waitForVerification(platform, { timeoutMs = 90_000 } = {}) {
++    if (platform !== "x") throw new Error("TextVerified only supports X signup");
++    await this.#openMessages();
++    const deadline = Date.now() + timeoutMs;
++    for (;;) {
++      const body = await this.page.locator("body").innerText().catch(() => "");
++      const match = body.match(/X login code:\s*(\d{6})\b/i);
++      if (match) return { code: match[1] };
++      if (Date.now() >= deadline) throw new Error("x verification SMS timed out");
++      const refresh = this.page.getByRole("button", { name: /refresh sms/i }).first();
++      if (await refresh.count().catch(() => 0)) await refresh.click().catch(() => {});
++      await loginSleep(1500);
++    }
++  }
++}
++
++export function createTextVerifiedPhone({ context, input = {} }) {
++  const phoneNumber = input.phoneNumber || process.env.TEXTVERIFIED_PHONE_NUMBER || "";
++  const email = String(process.env.TEXTVERIFIED_EMAIL || "");
++  const password = String(process.env.TEXTVERIFIED_PASSWORD || "");
++  if (!phoneNumber || !email || !password) throw new Error("TextVerified phone number, email and password are required for X signup");
++  return new TextVerifiedPhone({ context, phoneNumber, email, password });
 +}
 --- /dev/null
 +++ b/src/platforms/reddit-native-captcha.js
@@ -2502,10 +1431,1145 @@
 +    },
 +  };
 +}
+--- a/src/runtime/browser-holds.js
++++ b/src/runtime/browser-holds.js
+@@ -41,7 +41,7 @@
+     if (!hold) return null;
+     this.#holds.delete(ownerToken);
+     this.#clock.clearTimeout(hold.timer);
+-    if (hold.expiresAt <= this.#clock.now()) {
++    if (hold.expiresAt <= this.#clock.now() || hold.session.closed) {
+       void this.#close(hold, "expired");
+       return null;
+     }
+@@ -77,6 +77,10 @@
+     }
+   }
+ 
++  hasOwner(ownerToken) {
++    return this.#holds.has(ownerToken);
++  }
++
+   hasProfile(platform, profileKey) {
+     return this.hasProfileID(platform, profileID(platform, profileKey));
+   }
+@@ -100,7 +104,7 @@
+     let timeout;
+     try {
+       await Promise.race([
+-        Promise.resolve(hold.session.close(reason)).catch(() => {}),
++        Promise.resolve(hold.session.close(reason)),
+         new Promise((_, reject) => {
+           timeout = this.#clock.setTimeout(
+             () => reject(new ServiceError("browser_close_timeout", "browser session close timed out", 504)),
+--- a/src/runtime/challenges.js
++++ b/src/runtime/challenges.js
+@@ -31,7 +31,7 @@
+     this.#clock = clock;
+   }
+ 
+-  create(identity, credentials, result, deadline = Infinity) {
++  create(identity, credentials, result, deadline = Infinity, budgetState) {
+     if (this.#closed) throw new ServiceError("shutting_down", "service is shutting down", 503);
+     this.#purge();
+     if (this.#profileGuards.has(profileID(identity.platform, identity.profileKey))) {
+@@ -66,6 +66,7 @@
+       ...identity,
+       profileID: profileID(identity.platform, identity.profileKey),
+       credentials,
++      budgetState,
+       expiresAt,
+       timer,
+       attempts: prior?.attempts || 0,
+--- a/src/runtime/legacy.js
++++ b/src/runtime/legacy.js
+@@ -26,17 +26,22 @@
+ import crypto from "node:crypto";
+ import fs from "node:fs";
+ import path from "node:path";
+-import { execFile } from "node:child_process";
++import { execFile, spawn } from "node:child_process";
++import net from "node:net";
+ import { pathToFileURL } from "node:url";
+ import process from "node:process";
+ import { promisify } from "node:util";
+ import os from "node:os";
+ import { chromium } from "playwright";
+ import { currentLoginBudget, credentialSubmission, loginSleep } from "./login-budget.js";
++import { AccountSignup } from "../signup/signup.js";
++import { startCDPProxyBridge } from "../proxy/bridge.js";
++import { clearRedditNativeCaptcha } from "../platforms/reddit-native-captcha.js";
+ 
+ const PORT = parseInt(process.env.PORT || "8090", 10);
+ const HEADLESS = String(process.env.CAP_HEADLESS || "true") !== "false";
+ const BROWSER_CHANNEL = (process.env.CAP_BROWSER_CHANNEL || "").trim();
++const BROWSER_EXECUTABLE = (process.env.CAP_BROWSER_EXECUTABLE_PATH || "").trim();
+ const envInt = (name, fallback, min = 1) =>
+   Math.max(min, parseInt(process.env[name] || String(fallback), 10) || fallback);
+ const MAX_SESSIONS = envInt("SOCIAL_LOGIN_MAX_CONCURRENCY", 4);
+@@ -54,6 +59,8 @@
+ let drainPromise = null;
+ let activeAdmissions = 0;
+ const admissionQueue = [];
++// Versioned service holds retain the same capacity charge while awaiting a code.
++const serviceHolds = new Set();
+ const trackedSessions = new Set();
+ 
+ function telemetry(event, data = {}) {
+@@ -77,7 +84,7 @@
+ }
+ 
+ function dispatchAdmissions() {
+-  while (accepting && activeAdmissions + challengeHolds.size < MAX_SESSIONS && admissionQueue.length) {
++  while (accepting && activeAdmissions + challengeHolds.size + serviceHolds.size < MAX_SESSIONS && admissionQueue.length) {
+     const item = admissionQueue.shift();
+     clearTimeout(item.timer);
+     if (item.cancelled()) {
+@@ -96,7 +103,7 @@
+ 
+ function acquireAdmission(cancelled = () => false, signal) {
+   if (!accepting) return Promise.reject(new AdmissionError("shutting_down", "service is shutting down"));
+-  if (activeAdmissions + challengeHolds.size < MAX_SESSIONS) {
++  if (activeAdmissions + challengeHolds.size + serviceHolds.size < MAX_SESSIONS) {
+     activeAdmissions++;
+     return Promise.resolve(releaseAdmission);
+   }
+@@ -127,7 +134,12 @@
+ // A verification resume reuses a browser already counted in challengeHolds.
+ // Claim that exact hold before considering general capacity; callers without
+ // the matching platform/profile key still use the normal FIFO admission path.
+-function acquireChallengeAdmission(platform, profileKey, verificationCode, cancelled = () => false, signal) {
++function acquireChallengeAdmission(platform, profileKey, verificationCode, cancelled = () => false, signal, explicitHold) {
++  if (explicitHold) {
++    if (!serviceHolds.delete(explicitHold)) throw new AdmissionError("challenge_not_found", "browser hold is missing or expired");
++    activeAdmissions++;
++    return Promise.resolve({ held: explicitHold, release: releaseAdmission });
++  }
+   const held = verificationCode ? takeChallengeHold(platform, profileKey) : null;
+   if (held) {
+     // Transfer the capacity charge from the parked-hold bucket to the active
+@@ -296,7 +308,7 @@
+ // and the version tracks Chrome automatically. See #444 follow-up (X detection).
+ const UA =
+   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
+-const CONTEXT_OPTS = BROWSER_CHANNEL
++const CONTEXT_OPTS = (BROWSER_CHANNEL || BROWSER_EXECUTABLE)
+   ? { viewport: { width: 1280, height: 900 }, locale: "en-US" }
+   : { userAgent: UA, viewport: { width: 1280, height: 900 }, locale: "en-US" };
+ 
+@@ -475,15 +487,106 @@
+   try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
+ }
+ 
+-// openLoginSession returns { context, page, close }. With a profileKey and
+-// PROFILE_BASE configured it launches a PERSISTENT per-user Chrome profile
+-// (warmed cookies + a stable device identity); otherwise it falls back to an
+-// ephemeral context. The webdriver flag is hidden in both cases; stealth
+-// sessions additionally mask the SwiftShader WebGL renderer.
++// openCDPSession starts a dedicated persistent Chrome profile and attaches to
++// it through Chrome's supported DevTools protocol instead of Playwright's
++// launch flags. X's Castle flow currently rejects Playwright-launched Chrome
++// even when the same account works in an attached browser session.
++function cdpBrowserExecutable() {
++  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
++  const systemExecutable = process.platform === "darwin"
++    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
++    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
++  return fs.existsSync(systemExecutable) ? systemExecutable : chromium.executablePath();
++}
++
++function cdpSessionEnvironmentArgs() {
++  const args = [];
++  if (HEADLESS) args.push("--headless=new");
++  if (process.platform === "linux" && process.env.CAP_NO_SANDBOX !== "false") args.push("--no-sandbox");
++  return args;
++}
++
++async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
++  const budget = currentLoginBudget();
++  const dir = profileKey && PROFILE_BASE
++    ? path.join(PROFILE_BASE, sanitizeProfileKey(profileKey))
++    : path.join(os.tmpdir(), `social-login-cdp-${crypto.randomUUID()}`);
++  fs.mkdirSync(dir, { recursive: true });
++  const listener = net.createServer();
++  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
++  const port = listener.address().port;
++  await new Promise(resolve => listener.close(resolve));
++  const args = [
++    `--remote-debugging-port=${port}`,
++    `--user-data-dir=${dir}`,
++    "--no-first-run",
++    "--no-default-browser-check",
++    ...cdpSessionEnvironmentArgs(),
++  ];
++  let proxyBridge;
++  if (proxyUrl) {
++    const parsedProxy = new URL(proxyUrl);
++    if (parsedProxy.username || parsedProxy.password) {
++      proxyBridge = await startCDPProxyBridge(proxyUrl);
++      args.push(`--proxy-server=${proxyBridge.url}`);
++    } else {
++      args.push(`--proxy-server=${proxyUrl}`);
++    }
++  }
++  const executable = cdpBrowserExecutable();
++  budget?.use("browser");
++  const child = spawn(executable, args, { detached: true, stdio: "ignore" });
++  let browser;
++  try {
++    const started = Date.now();
++    for (;;) {
++      budget?.check();
++      try {
++        const response = await fetch(`http://127.0.0.1:${port}/json/version`);
++        if (response.ok) break;
++      } catch {}
++      if (Date.now() - started > 15000) throw new Error("Chrome CDP endpoint did not start");
++      await new Promise(resolve => setTimeout(resolve, 200));
++    }
++    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
++    const context = browser.contexts()[0];
++    const session = trackSession({
++      context,
++      persistent: Boolean(profileKey && PROFILE_BASE),
++      rawClose: async () => {
++        await browser.close().catch(() => {});
++        child.kill("SIGTERM");
++        await proxyBridge?.close();
++      },
++    });
++    session.page = context.pages()[0] || await context.newPage();
++    return session;
++  } catch (error) {
++    if (browser) await browser.close().catch(() => {});
++    child.kill("SIGTERM");
++    await proxyBridge?.close();
++    throw error;
++  }
++}
++
++let cdpSessionOpener = openCDPSessionBrowser;
++
++// openLoginSession returns { context, page, close }. X uses a CDP-attached
++// browser; the other recipes use Playwright's persistent or ephemeral context.
+ async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
++  if (stealth) return cdpSessionOpener({ proxyUrl, profileKey });
++  return openPlaywrightLoginSession({ proxyUrl, profileKey, stealth, loadCapsolverExt });
++}
++
++// With a profileKey and PROFILE_BASE this launches a PERSISTENT per-user
++// Chrome profile (warmed cookies + a stable device identity); otherwise it
++// falls back to an ephemeral context. The webdriver flag is hidden in both
++// cases; stealth sessions additionally mask the SwiftShader WebGL renderer.
++async function openPlaywrightLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
+   const budget = currentLoginBudget();
+   const options = () => ({
+     ...launchOptions(proxyUrl, { stealth, loadCapsolverExt }),
++    ...(BROWSER_EXECUTABLE ? { executablePath: BROWSER_EXECUTABLE } : {}),
+     timeout: budget ? budget.timeout(30_000) : 30_000,
+   });
+   const launch = async (fn) => {
+@@ -513,7 +616,7 @@
+     budget?.check();
+     const hideWebdriver = () => Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+     await session.context.addInitScript(hideWebdriver);
+-    if (stealth && WEBGL_SPOOF) await session.context.addInitScript(webglSpoofInit);
++    if (stealth) await session.context.addInitScript(webglSpoofInit);
+     session.page = session.context.pages()[0] || await session.context.newPage();
+     budget?.check();
+     return session;
+@@ -787,6 +890,10 @@
+ // explicitly so the caller can tell the user to retry later instead of
+ // surfacing a generic credential failure.
+ const X_RATE_LIMIT_RE = /temporarily limited your login|try again later/i;
++// X's single-page login (/i/jf/onboarding/web, late 2026) builds each step from
++// api.x.com/1.1/flow/timeline.json and jf.x.com/onboarding/web. When a slow
++// connection aborts one of those calls the page shows only this line.
++const X_FLOW_ERROR_RE = /something went wrong\.?\s*(?:please\s+)?try again/i;
+ // X's new-device confirmation-code screen. Detected by on-screen copy so the
+ // challenge is recognized even when the input selector varies by flow variant.
+ const X_CODE_CHALLENGE_RE = /security code|sent you a code|enter the code|confirmation code|check your email|we sent|verification code/i;
+@@ -885,9 +992,14 @@
+ // events. page.fill() sets the value without firing those, so the button stays
+ // effectively dead. Clear first, then type.
+ async function xType(locator, value) {
+-  await locator.click({ timeout: 8000 }).catch(() => {});
+-  try { await locator.fill(""); } catch {}
+-  await locator.pressSequentially(value, { delay: 55 });
++  for (let attempt = 0; attempt < 2; attempt++) {
++    await locator.click({ timeout: 8000 });
++    await locator.page().waitForTimeout(200);
++    try { await locator.fill(""); } catch {}
++    await locator.pressSequentially(value, { delay: attempt === 0 ? 120 : 240 });
++    if (await locator.inputValue() === value) return;
++  }
++  throw new Error("X input did not accept the full value");
+ }
+ 
+ // humanWarm simulates a returning user idling on a page: small mouse moves,
+@@ -918,12 +1030,64 @@
+ // base page outside #layers — scoping only to the modal there silently finds
+ // nothing, so the step is skipped and the login stalls. Returns null if neither
+ // scope yields a visible field within the timeouts.
++// X's single-page login has no #layers modal, so both scopes are polled
++// together instead of waiting out the modal first. It also keeps an inert,
++// transparent password input on the username step that Playwright counts as
++// visible; xUsable rejects fields a person could not type into.
++async function xUsable(field) {
++  if (typeof field?.evaluate !== "function") return true;
++  return field.evaluate(el => {
++    if (el.closest("[inert], [aria-hidden='true']")) return false;
++    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
++      const style = getComputedStyle(node);
++      if (style.display === "none" || style.visibility !== "visible" || Number(style.opacity) === 0) return false;
++    }
++    return true;
++  }).catch(() => false);
++}
++
+ async function xField(page, modal, selector, timeoutMs) {
+-  let f = modal.locator(selector).first();
+-  try { await f.waitFor({ state: "visible", timeout: timeoutMs }); return f; } catch {}
+-  f = page.locator(selector).first();
+-  try { await f.waitFor({ state: "visible", timeout: 4000 }); return f; } catch {}
++  const deadline = Date.now() + (currentLoginBudget()?.timeout(timeoutMs) ?? timeoutMs);
++  do {
++    currentLoginBudget()?.check();
++    for (const root of [modal, page]) {
++      const fields = root.locator(`:is(${selector}):visible:enabled`);
++      const count = await fields.count().catch(() => 0);
++      for (let i = 0; i < count; i++) {
++        const field = fields.nth(i);
++        if (await xUsable(field)) return field;
++      }
++    }
++    if (Date.now() >= deadline) break;
++    await page.waitForTimeout(Math.max(1, Math.min(100, deadline - Date.now())));
++  } while (Date.now() < deadline);
+   return null;
++}
++
++// xLoginForm waits for the username field. Nothing has been typed yet, so when
++// X answers "Something went wrong" the step is reloaded, at most three times.
++async function xLoginForm(page, modal, selector, timeoutMs) {
++  const deadline = Date.now() + (currentLoginBudget()?.timeout(timeoutMs) ?? timeoutMs);
++  let reloads = 0;
++  let flowFailed = false;
++  for (;;) {
++    currentLoginBudget()?.check();
++    const field = await xField(page, modal, selector, 0);
++    if (field) return field;
++    if (X_FLOW_ERROR_RE.test(await page.locator("body").innerText().catch(() => ""))) {
++      flowFailed = true;
++      if (reloads >= 3 || Date.now() >= deadline) break;
++      reloads++;
++      await page.reload({ waitUntil: "domcontentloaded", timeout: Math.max(1, deadline - Date.now()) }).catch(error => {
++        currentLoginBudget()?.check();
++        if (error?.name !== "TimeoutError") throw error;
++      });
++      continue;
++    }
++    if (Date.now() >= deadline) break;
++    await page.waitForTimeout(Math.max(1, Math.min(250, deadline - Date.now())));
++  }
++  throw new Error(flowFailed ? "X sign-in page kept failing to load" : "username field not found");
+ }
+ 
+ // xClick clicks the first enabled button in `scope` matching any pattern,
+@@ -936,7 +1100,7 @@
+     for (const re of patterns) {
+       const btn = root.getByRole("button", { name: re }).first();
+       if (await btn.count().catch(() => 0)) {
+-        if (await btn.isDisabled().catch(() => false)) continue;
++        if (await btn.isDisabled().catch(() => false) || !await xUsable(btn)) continue;
+         beforeSubmit();
+         try { await btn.click({ timeout: 8000 }); return true; } catch { currentLoginBudget()?.check(); }
+       }
+@@ -996,17 +1160,35 @@
+   }
+ }
+ 
+-async function loginX({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
+-  const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey, stealth: true });
+-  const capturedUserAgent = await page.evaluate(() => navigator.userAgent).catch(() => "");
++function xProfileWarmedRecently(profileKey) {
++  if (!profileKey || !PROFILE_BASE) return false;
++  try {
++    const metadata = JSON.parse(fs.readFileSync(path.join(PROFILE_BASE, sanitizeProfileKey(profileKey), ".social-login-profile.json"), "utf8"));
++    const created = Date.parse(metadata.created_at);
++    // smore-agents reuses a warmed profile for 24h. Give each profile one
++    // initial warm-up, then do not repeat that automated home-page visit on
++    // every cooldown retry. created_at is stable; last_used_at is not.
++    return Number.isFinite(created) && Date.now() - created >= 10 * 60 * 1000;
++  } catch {
++    return false;
++  }
++}
++
++async function loginX({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey) {
++  if (challengeHold) return finishXLogin(challengeHold, verificationCode, proxyUrl);
++  if (verificationCode) throw new Error("challenge browser is required for code continuation");
++  const session = await openLoginSession({ proxyUrl, profileKey, stealth: true });
++  const { context, page, close } = session;
+   // Set when X presents its new-device confirmation-code challenge but no code
+   // is available yet — surfaced as verification_code_required so the agent
+   // collects one via the in-chat social_two_factor card.
+-  let needsVerification = false;
++  let handedOff = false;
+   try {
+-    // Warm a persistent profile first: visiting x.com logged-out lets cf_clearance
+-    // and the Castle device identity accrue so the subsequent login looks like a
+-    // returning user rather than a cold automation session. X's anti-bot edge
++    // Warm each persistent profile once: visiting x.com logged-out lets
++    // cf_clearance and the Castle device identity accrue so the subsequent login
++    // looks like a returning user rather than a cold automation session. Later
++    // retries skip this visit for 10 minutes (smore-agents reuses warmth for 24h).
++    // X's anti-bot edge
+     // shows "We've temporarily limited your login" at the username step when the
+     // session looks freshly automated (no warm cookies, instant deep-link to the
+     // login flow, no human input cadence). To get past it we (1) dwell on the
+@@ -1015,8 +1197,14 @@
+     // "Sign in" affordance like a human, falling back to a direct nav only if the
+     // link can't be found.
+     let reachedLogin = false;
+-    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+-    await humanWarm(page);
++    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: currentLoginBudget()?.timeout(60000) ?? 60000 });
++    const existing = await context.cookies(["https://x.com"]);
++    if (existing.some(c => c.name === "auth_token") && existing.some(c => c.name === "ct0") &&
++        !/\/i\/(?:flow|jf)\/|\/login/.test(page.url()) && !(await xVisibleCodeField(page))) {
++      handedOff = true;
++      return await finishXLogin(session, "", proxyUrl);
++    }
++    if (!xProfileWarmedRecently(profileKey)) await humanWarm(page);
+ 
+     // Try to enter the flow organically via the "Sign in" link/button.
+     for (const re of [/^sign in$/i, /^log in$/i]) {
+@@ -1048,20 +1236,9 @@
+     // Step 1 — username/email. The current flow redirects to
+     // /i/jf/onboarding/web and labels the field name="username_or_email"; older
+     // variants use name="text". Accept both.
+-    const userSel = 'input[name="username_or_email"], input[name="text"], input[autocomplete~="username"], input[type="text"]';
+-    let userField = modal.locator(userSel).first();
+-    try {
+-      await userField.waitFor({ state: "visible", timeout: 45000 });
+-    } catch {
+-      // Fallback: no modal layer (old single-page flow) — use page scope.
+-      userField = page.locator(userSel).first();
+-      try {
+-        await userField.waitFor({ state: "visible", timeout: 15000 });
+-      } catch {
+-        const snippet = (await bodyText()).replace(/\s+/g, " ").slice(0, 400);
+-        throw new Error(`username field not found (url=${page.url()} body="${snippet}")`);
+-      }
+-    }
++    // The single-page login (no #layers) is polled on the base page at once.
++    const userSel = 'input[name="username_or_email"], input[name="username"], input[name="text"], input[autocomplete~="username"], input[type="text"]';
++    const userField = await xLoginForm(page, modal, userSel, 90000);
+     // Small human beat before the first keystroke so the username step isn't
+     // entered the instant the field renders.
+     await page.mouse.move(200 + Math.random() * 300, 200 + Math.random() * 200, { steps: 5 }).catch(() => {});
+@@ -1070,6 +1247,7 @@
+     await xClick(page, modal, [/^next$/i, /^continue$/i, /^log in$/i]);
+     await page.waitForTimeout(2500);
+ 
++    if (X_FLOW_ERROR_RE.test(await bodyText())) throw new Error("X sign-in page failed to load the password step");
+     let limited = X_RATE_LIMIT_RE.test(await bodyText());
+ 
+     // Optional interstitial: X asks to re-enter the username/email/phone to
+@@ -1099,98 +1277,79 @@
+       limited = limited || X_RATE_LIMIT_RE.test(await bodyText());
+     }
+ 
+-    // Step 3 — challenge: X interposes a confirmation-code step after the
+-    // password for logins from a new device/IP (the warmed residential egress
+-    // looks unfamiliar to a brand-new account). It renders an
+-    // ocfEnterTextTextInput and emails/SMSes a code, or — for accounts with an
+-    // authenticator app — asks for a TOTP. Handle both:
+-    //   - an emailed/SMS code pasted via the social_two_factor card
+-    //     (verificationCode) takes precedence;
+-    //   - else a freshly computed TOTP when the account has 2FA configured;
+-    //   - else surface verification_code_required so the agent asks the user.
+-    // The persistent profile keeps the device identity across the code retry,
+-    // so re-login won't re-trip Castle and the emailed code stays valid.
+-    if (!limited) {
+-      const codeSel = 'input[name="code"], input[data-testid="ocfEnterTextTextInput"], input[name="text"], input[name="verfication_code"], input[autocomplete="one-time-code"], input[inputmode="numeric"]';
+-      let challenge = await xField(page, modal, codeSel, 12000);
+-      // The code screen can lag the password submit; also recognize it by its
+-      // on-screen copy so we don't fall through to a generic failure when the
+-      // input selector hasn't matched yet.
+-      const challengeByText = X_CODE_CHALLENGE_RE.test(await bodyText());
+-      if (challenge || challengeByText) {
+-        const code = (verificationCode && String(verificationCode).trim()) ||
+-          (totpSecret ? totpNow(totpSecret) : "");
+-        if (!code) {
+-          needsVerification = true;
+-        } else {
+-          // Re-resolve the field if text matched first (give it a beat to render).
+-          if (!challenge) {
+-            await page.waitForTimeout(1500);
+-            challenge = await xField(page, modal, codeSel, 8000);
+-          }
+-          if (challenge) {
+-            await xType(challenge, code);
+-            await xClick(page, modal, [/^next$/i, /^verify$/i, /^log in$/i, /^continue$/i]);
+-            await page.waitForTimeout(3000);
+-            limited = limited || X_RATE_LIMIT_RE.test(await bodyText());
+-          } else {
+-            needsVerification = true;
+-          }
+-        }
+-      }
+-    }
+-
+-    // Wait for the session to materialize (auth_token + ct0), bailing early if
+-    // X shows the rate-limit interstitial.
++    handedOff = true;
++    return await finishXLogin(session, "", proxyUrl);
++  } finally {
++    if (!handedOff) await close();
++  }
++}
++
++const X_CODE_SELECTOR = 'input[name="code"], input[name="text"], input[data-testid="ocfEnterTextTextInput"], input[name="verfication_code"], input[autocomplete="one-time-code"], input[inputmode="numeric"]';
++
++async function xVisibleCodeField(page) {
++  const fields = page.locator(X_CODE_SELECTOR);
++  for (let i = 0; i < await fields.count(); i++) {
++    const field = fields.nth(i);
++    if (await field.isVisible() && await xUsable(field)) return field;
++  }
++  return null;
++}
++
++function xCodeRejection(body) {
++  const phrases = body.match(/\b(?:(?:incorrect|wrong|invalid|expired)(?:\s+(?:verification|security|confirmation))?\s+code|(?:verification\s+|security\s+|confirmation\s+)?code(?:\s+you\s+entered)?(?:\s+is|\s+was)?\s+(?:incorrect|wrong|invalid|expired|not\s+(?:valid|correct)))\b/gi) || [];
++  return phrases.map(value => value.toLowerCase().replace(/\s+/g, " ")).join("\n");
++}
++
++// A code continuation only touches the retained page. No login navigation,
++// browser launch, password fill or password submission is permitted here.
++async function finishXLogin(session, verificationCode, proxyUrl) {
++  const { context, page, close } = session;
++  let parked = false;
++  try {
++    const modal = page.locator("#layers");
++    const bodyText = () => page.locator("body").innerText();
++    let codeField = await xVisibleCodeField(page);
++    let previousRejection = "";
++    let rejectionCleared = false;
++    if (verificationCode) {
++      previousRejection = xCodeRejection(await bodyText());
++      if (!codeField) throw new Error("challenge page is no longer available");
++      await xType(codeField, String(verificationCode).trim());
++      await xClick(page, modal, [/^next$/i, /^verify$/i, /^log in$/i, /^continue$/i]);
++      await page.waitForTimeout(1500);
++    }
+     const deadline = Math.min(Date.now() + 30000, currentLoginBudget()?.deadline ?? Infinity);
+-    let ok = false;
+-    while (Date.now() < deadline) {
+-      const cks = await context.cookies();
+-      if (cks.find((c) => c.name === "auth_token") && cks.find((c) => c.name === "ct0")) { ok = true; break; }
+-      if (X_RATE_LIMIT_RE.test(await bodyText())) { limited = true; break; }
+-      await page.waitForTimeout(1500);
+-    }
+-
+-    const cookies = await context.cookies();
+-    const map = Object.fromEntries(cookies.map((c) => [c.name, c.value]));
+-    let hints = [];
+-    let rateLimited = false;
+-    let finalBody = "";
+-    if (!ok) {
++    for (;;) {
++      currentLoginBudget()?.check();
+       const body = await bodyText();
+-      finalBody = body;
+-      if (X_RATE_LIMIT_RE.test(body)) {
+-        rateLimited = true;
+-        hints.push("rate_limited: X temporarily limited login; try again later");
+-      }
+-      // Signal the code challenge so the Go layer returns verification_required
+-      // and the agent collects a code via the social_two_factor card.
+-      if (needsVerification && !rateLimited) {
+-        hints.push("verification_code_required");
+-      }
+-      const more = body
+-        .split("\n")
+-        .map((l) => l.trim())
+-        .filter((l) => l && /wrong|incorrect|verify|suspicious|unusual|couldn|limit|code|sent/i.test(l))
+-        .slice(0, 6);
+-      hints = [...new Set([...hints, ...more])];
+-    }
+-    return {
+-      ok,
+-      rateLimited,
+-      finalUrl: page.url(),
+-      cookies: map,
+-      session: {
+-        auth_token: map.auth_token || null,
+-        ct0: map.ct0 || null,
+-        user_agent: capturedUserAgent || await page.evaluate(() => navigator.userAgent).catch(() => ""),
+-      },
+-      hints,
+-      challengeMethod: hints.includes("verification_code_required") ? "email_sms_in_app" : "",
+-      maskedDestination: extractMaskedDestination(finalBody),
+-    };
++      const rateLimited = X_RATE_LIMIT_RE.test(body);
++      codeField = await xVisibleCodeField(page);
++      const codeRequired = Boolean(codeField) || X_CODE_CHALLENGE_RE.test(body);
++      const rejection = xCodeRejection(body);
++      if (!rejection) rejectionCleared = true;
++      // The old error can stay visible while a later code is accepted. Only a
++      // changed rejection or one observed after clearing settles this submission.
++      const freshRejection = Boolean(rejection) && (rejectionCleared || rejection !== previousRejection);
++      const challengeSettled = codeRequired && (!verificationCode || freshRejection);
++      const cookies = await context.cookies(["https://x.com"]);
++      const map = Object.fromEntries(cookies.map((c) => [c.name, c.value]));
++      // Stale auth cookies on a challenge/login page never establish success.
++      const ok = !rateLimited && !codeRequired && !/\/i\/(?:flow|jf)\/|\/login/.test(page.url()) && Boolean(map.auth_token && map.ct0);
++      if (ok || rateLimited || challengeSettled || Date.now() >= deadline) {
++        parked = !ok && !rateLimited && codeRequired;
++        return {
++          ok, rateLimited, finalUrl: page.url(), cookies: ok ? map : {},
++          session: ok ? { auth_token: map.auth_token, ct0: map.ct0, user_agent: await page.evaluate(() => navigator.userAgent) } : {},
++          hints: parked ? ["verification_code_required"] : rateLimited ? ["rate_limited"] : ["login_failed"],
++          challengeMethod: parked ? "verification_code" : "",
++          maskedDestination: parked ? extractMaskedDestination(body) : "",
++          ...(parked ? { browserHold: Object.assign(session, { proxyUrl }) } : {}),
++        };
++      }
++      await loginSleep(250);
++    }
+   } finally {
+-    await close();
++    if (!parked) await close();
+   }
+ }
+ 
+@@ -2259,6 +2418,11 @@
+   Math.max(1, parseInt(process.env.REDDIT_CAPSOLVER_ATTEMPTS || "3", 10) || 3),
+ );
+ 
++function normalizeRedditUsername(value) {
++  // Spreadsheet exports often prefix usernames with an Excel text marker.
++  return String(value || "").trim().replace(/^'+/, "");
++}
++
+ function redditCookieMap(cookies) {
+   const map = {};
+   for (const c of cookies) {
+@@ -2281,12 +2445,81 @@
+   };
+ }
+ 
+-async function capsolverSolveRedditEnterprise() {
++function redditPreloginCaptchaForm({ expectedSitekey, expectedWebsiteURL, expectedFormAction, expectedBinding, matchResponse, nativeFence, token, inspect = false } = {}) {
++  const reject = reason => inspect ? { form: null, diagnostic: { reason } } : null;
++  if (location.origin !== "https://www.reddit.com" || !["/login/", "/register/"].includes(location.pathname)) return reject("location_unsupported");
++  if (document.forms.length !== 1) return reject("form_count_unsupported");
++  if (expectedWebsiteURL && location.href !== expectedWebsiteURL) return reject("page_changed");
++  const websiteURL = location.href;
++  const form = document.forms[0];
++  const widgets = form.querySelectorAll("[data-sitekey]");
++  const widget = widgets[0];
++  const action = new URL(form.action, location.href);
++  if (expectedFormAction && action.href !== expectedFormAction) return reject("action_changed");
++  const response = form.querySelector('textarea[name="g-recaptcha-response"]');
++  const sitekey = widget?.getAttribute("data-sitekey") || "";
++  if (form.method !== "post" || action.origin !== "https://www.reddit.com" || !["/login/", "/register/"].includes(action.pathname) ||
++    form.onsubmit || form.hasAttribute("onsubmit") || widgets.length !== 1 || widget?.getAttribute("data-callback") !== "submit" ||
++    widget?.hasAttribute("data-s") || !/^[A-Za-z0-9_-]{20,100}$/.test(sitekey) || expectedSitekey && sitekey !== expectedSitekey) return reject("form_unsupported");
++  const captured = { sitekey, websiteURL, formAction: action.href };
++  if (!response) return inspect ? { form: null, pendingForm: captured, diagnostic: { reason: "response_missing" } } : null;
++  if (form.elements.length !== 1 || form.elements[0] !== response) return reject("controls_unsupported");
++  if (expectedBinding && (expectedBinding.form !== form || expectedBinding.response !== response || expectedBinding.widget !== widget)) return reject("form_changed");
++  if (matchResponse !== undefined && (typeof matchResponse !== "string" || response.value !== matchResponse)) return reject("response_changed");
++  const currentMatches = value => location.href === websiteURL && document.forms.length === 1 && document.forms[0] === form &&
++    form.method === "post" && new URL(form.action, location.href).href === action.href && !form.onsubmit && !form.hasAttribute("onsubmit") &&
++    form.elements.length === 1 && form.elements[0] === response && response.form === form && response.name === "g-recaptcha-response" &&
++    response.value === value && form.querySelectorAll("[data-sitekey]").length === 1 && form.querySelector("[data-sitekey]") === widget &&
++    widget.getAttribute("data-sitekey") === sitekey && widget.getAttribute("data-callback") === "submit" && !widget.hasAttribute("data-s");
++  if (nativeFence) {
++    if (!/^[A-Za-z0-9_]{20,100}$/.test(nativeFence.name) || typeof nativeFence.nonce !== "string" ||
++      typeof window[nativeFence.name] !== "function" || Object.hasOwn(form, "submit")) return reject("fence_unsupported");
++    const nativeSubmit = HTMLFormElement.prototype.submit;
++    const notify = window[nativeFence.name];
++    let attempts = 0;
++    const fencedSubmit = function () {
++      attempts++;
++      const value = response.value;
++      const accepted = this === form && attempts === 1 && /^[A-Za-z0-9_.-]{20,16384}$/.test(value) && currentMatches(value);
++      void notify({ nonce: nativeFence.nonce, accepted, token: accepted ? value : "" }).catch(() => {});
++      if (accepted) nativeSubmit.call(form);
++    };
++    Object.defineProperty(form, "submit", { value: fencedSubmit });
++    form.addEventListener("submit", event => {
++      event.preventDefault();
++      event.stopImmediatePropagation();
++      fencedSubmit.call(form);
++    }, { capture: true });
++  }
++  if (token) {
++    response.value = token;
++    response.dispatchEvent(new Event("input", { bubbles: true }));
++    response.dispatchEvent(new Event("change", { bubbles: true }));
++    if (!currentMatches(token)) {
++      response.value = "";
++      return reject("form_changed");
++    }
++    HTMLFormElement.prototype.submit.call(form);
++  }
++  return inspect ? { form: captured, diagnostic: { reason: "form_matched" } } : captured;
++}
++
++async function clearRedditPreloginCaptcha(context, page) {
++  const challenge = await page.evaluate(redditPreloginCaptchaForm, { inspect: true });
++  if (!challenge?.form) return false;
++  return clearRedditNativeCaptcha(context, page, challenge.form, {
++    formGuard: redditPreloginCaptchaForm,
++    apiKey: CAPSOLVER_API_KEY,
++    timeoutMs: CAPSOLVER_SOLVE_TIMEOUT_MS,
++  });
++}
++
++async function capsolverSolveRedditEnterprise({ websiteURL = "https://www.reddit.com/login", pageAction = "login" } = {}) {
+   const task = {
+     type: "ReCaptchaV3EnterpriseTaskProxyLess",
+-    websiteURL: "https://www.reddit.com/login",
++    websiteURL,
+     websiteKey: REDDIT_RECAPTCHA_SITE_KEY,
+-    pageAction: "login",
++    pageAction,
+     isEnterprise: true,
+     minScore: 0.9,
+     isSession: true,
+@@ -2502,6 +2735,7 @@
+ // CapSolver, fall back to the warmed-profile in-page click path.
+ // Returns the reddit_session + token_v2 cookies the Go client reuses.
+ async function loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
++  username = normalizeRedditUsername(username);
+   const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey });
+   try {
+     const bodyText = () => page.locator("body").innerText().catch(() => "");
+@@ -2664,8 +2898,8 @@
+       loginLinkedIn({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey),
+   },
+   x: {
+-    run: ({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) =>
+-      loginX({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey),
++    run: ({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey) =>
++      loginX({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey),
+   },
+   tiktok: {
+     run: ({ username, password, verificationCode }, proxyUrl, profileKey) =>
+@@ -2679,6 +2913,28 @@
+ 
+ export { classifyLinkedInScreen, isHardProxyTunnelError, shouldReuseLinkedInSession };
+ export const hasBrowserLoginRecipe = (platform) => Boolean(BROWSER_LOGIN_RECIPES[platform]);
++export const hasBrowserSignupRecipe = (platform) => platform === "x" || platform === "reddit";
++
++async function runBrowserSignup(platform, input, proxyUrl, profileKey, signal) {
++  if (!hasBrowserSignupRecipe(platform)) throw new Error("unknown signup platform " + platform);
++  const cancelled = () => Boolean(signal?.aborted);
++  const release = await acquireAdmission(cancelled, signal);
++  try {
++    if (cancelled()) throw new AdmissionError("request_cancelled", "request cancelled before browser signup");
++    return await withProfileLock(profileKey, () => {
++      currentLoginBudget()?.check();
++      const signup = new AccountSignup({
++        openSession: openLoginSession,
++        solveRedditCaptcha: CAPSOLVER_API_KEY ? capsolverSolveRedditEnterprise : undefined,
++        clearPreloginCaptcha: CAPSOLVER_API_KEY ? clearRedditPreloginCaptcha : undefined,
++        applySolverCookies: applyCapsolverSessionCookies,
++      });
++      return signup.signup(platform, input, proxyUrl, profileKey, signal);
++    });
++  } finally {
++    release();
++  }
++}
+ 
+ async function runBrowserLogin(platform, input, proxyUrl, profileKey, signal) {
+   const recipe = BROWSER_LOGIN_RECIPES[platform];
+@@ -2710,7 +2966,7 @@
+     };
+   }
+   const cancelled = () => Boolean(signal?.aborted);
+-  const admission = await acquireChallengeAdmission(platform, profileKey, code, cancelled, signal);
++  const admission = await acquireChallengeAdmission(platform, profileKey, code, cancelled, signal, input.challengeHold);
+   if (cancelled()) {
+     admission.release();
+     throw new AdmissionError("request_cancelled", "request cancelled before browser login");
+@@ -2719,7 +2975,22 @@
+   const recipeFlight = withProfileLock(profileKey, () => {
+     currentLoginBudget()?.check();
+     if (input.challengeHold) currentLoginBudget()?.bind(() => input.challengeHold.close("cancelled"));
+-    return recipe.run(input, proxyUrl, profileKey);
++    return recipe.run(input, proxyUrl, profileKey).then((result) => {
++      if (result.browserHold) {
++        const hold = result.browserHold;
++        if (!hold.capacityClose) {
++          const close = hold.close;
++          hold.capacityClose = true;
++          hold.close = async (reason) => {
++            try { await close(reason); }
++            finally { serviceHolds.delete(hold); dispatchAdmissions(); }
++          };
++          hold.context?.once("close", () => { hold.closed = true; trackedSessions.delete(hold); serviceHolds.delete(hold); dispatchAdmissions(); });
++        }
++        serviceHolds.add(hold);
++      }
++      return result;
++    });
+   })
+     .finally(admission.release);
+   const flight = recipeFlight;
+@@ -2736,15 +3007,15 @@
+   const reasons = [];
+   let processCount = -1;
+   if (!accepting) reasons.push("admission_closed");
+-  if (!process.env.DISPLAY && !HEADLESS) reasons.push("display_unset");
+-  if (!HEADLESS) {
++  if (process.platform === "linux" && !process.env.DISPLAY && !HEADLESS) reasons.push("display_unset");
++  if (process.platform === "linux" && !HEADLESS) {
+     try {
+       await execFileAsync("xdpyinfo", [], { timeout: 1500, env: process.env });
+     } catch {
+       reasons.push("xvfb_unreachable");
+     }
+   }
+-  try {
++  if (process.platform !== "win32") try {
+     const { stdout } = await execFileAsync("ps", ["-e", "-o", "pid="], { timeout: 1500 });
+     processCount = stdout.trim() ? stdout.trim().split(/\n/).length : 0;
+     if (processCount >= MAX_PROCESSES) reasons.push("process_threshold");
+@@ -2794,11 +3065,21 @@
+   discoverLinkedInVoyagerQueryIDs,
+   linkedinQueryIDCache,
+   runBrowserLogin,
++  runBrowserSignup,
+   loginLinkedIn,
+   prewarmX,
+   harvestX,
+   runProfileHarvest,
+   openLoginSession,
++  openPlaywrightLoginSession,
++  cdpBrowserExecutable,
++  cdpSessionEnvironmentArgs,
++  normalizeRedditUsername,
++  setCDPSessionOpener(opener) {
++    const previous = cdpSessionOpener;
++    cdpSessionOpener = opener;
++    return () => { cdpSessionOpener = previous; };
++  },
+   loginRedditViaCapSolver,
+   xClick,
+   launchPersistentContextWithRecovery,
+@@ -2818,10 +3099,12 @@
+     return () => { BROWSER_LOGIN_RECIPES[platform] = previous; };
+   },
+   reset() {
++    accepting = true;
++    shuttingDown = false;
+     draining = false;
+     activeRequests = 0;
+     drainPromise = null;
+     freshLoginFlights.clear();
+   },
+-  state: () => ({ draining, activeRequests, holds: challengeHolds.size }),
++  state: () => ({ draining, activeRequests, holds: challengeHolds.size + serviceHolds.size, activeAdmissions }),
+ };
+--- a/src/runtime/login-budget.js
++++ b/src/runtime/login-budget.js
+@@ -16,7 +16,7 @@
+   #limits;
+   attempts = { browser: 0, credential: 0, solver: 0, complete: true };
+ 
+-  constructor(input = {}, signals = [], expiresAt = Infinity) {
++  constructor(input = {}, signals = [], expiresAt = Infinity, maximums = {}) {
+     if (!input || typeof input !== "object" || Array.isArray(input)) {
+       throw new ServiceError("invalid_budget", "budget must be an object", 400);
+     }
+@@ -24,8 +24,8 @@
+     this.#limits = {};
+     for (const [kind, fallback] of Object.entries(defaults)) {
+       const value = input[`max_${kind}_attempts`] ?? fallback;
+-      if (!Number.isSafeInteger(value) || value < 0 || value > 10) {
+-        throw new ServiceError("invalid_budget", "attempt limits must be integers from 0 to 10", 400);
++      if (!Number.isSafeInteger(value) || value < 0 || value > (maximums[kind] ?? 10)) {
++        throw new ServiceError("invalid_budget", `attempt limits must be integers from 0 to ${maximums[kind] ?? 10}`, 400);
+       }
+       this.#limits[kind] = value;
+     }
+@@ -40,6 +40,19 @@
+     this.#timer.unref?.();
+   }
+ 
++  snapshot() {
++    return { limits: { ...this.#limits }, attempts: { ...this.attempts }, deadline: this.deadline };
++  }
++  restore(state) {
++    if (!state) return;
++    // The original operation owns aggregate limits. A continuation can request
++    // zero new launches/submissions; it cannot erase previous attempts.
++    for (const kind of Object.keys(state.limits)) {
++      this.#limits[kind] = Math.min(state.limits[kind], state.attempts[kind] + this.#limits[kind]);
++    }
++    this.attempts = { ...state.attempts };
++    this.capDeadline(state.deadline);
++  }
+   get signal() { return this.#controller.signal; }
+   markIncomplete() { this.attempts.complete = false; }
+   follow(signal) {
+--- a/src/server.js
++++ b/src/server.js
+@@ -86,6 +86,15 @@
+         const { status, result } = await activeService.login(request, controller.signal);
+         return json(res, status, success(result));
+       }
++      if (req.method === "POST" && (req.url === "/v1/signup" || req.url === "/v1/signup/bounded")) {
++        authorize(req, token);
++        const request = await readJSON(req);
++        if (req.url === "/v1/signup/bounded" && !request.budget) {
++          throw new ServiceError("invalid_budget", "bounded signup requires a budget", 400);
++        }
++        const { status, result } = await activeService.signup(request, controller.signal);
++        return json(res, status, success(result));
++      }
+       if (req.method === "POST" && req.url === "/v1/profiles/prewarm") {
+         authorize(req, token);
+         return json(res, 200, success(await activeService.prewarm(await readJSON(req), controller.signal)));
+@@ -96,7 +105,7 @@
+       }
+       if (req.method === "POST" && req.url === "/v1/challenges/cancel") {
+         authorize(req, token);
+-        return json(res, 200, success(activeService.cancelChallenge(await readJSON(req))));
++        return json(res, 200, success(await activeService.cancelChallenge(await readJSON(req))));
+       }
+       const profile = req.method === "DELETE" ? profileDeleteParameters(req.url) : undefined;
+       if (profile) {
+@@ -115,7 +124,6 @@
+         console.error(JSON.stringify({
+           event: "unhandled_login_error",
+           name: error?.name,
+-          message: error instanceof Error ? error.message : String(error),
+           code: error?.code,
+         }));
+       }
+@@ -148,7 +156,11 @@
+ }
+ 
+ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
++  if (process.env.SOCIAL_LOGIN_MANAGED === "1") {
++    process.stdin.resume();
++    process.stdin.once("end", () => void shutdown());
++  }
+   process.once("SIGTERM", () => void shutdown());
+   process.once("SIGINT", () => void shutdown());
+-  server.listen(PORT, () => console.log(JSON.stringify({ event: "listening", port: PORT })));
++  server.listen(PORT, process.env.HOST || "0.0.0.0", () => console.log(JSON.stringify({ event: "listening", port: PORT })));
+ }
+--- a/src/service.js
++++ b/src/service.js
+@@ -1,4 +1,4 @@
+-import { __test as defaultRuntime, hasBrowserLoginRecipe } from "./runtime/legacy.js";
++import { __test as defaultRuntime, hasBrowserLoginRecipe, hasBrowserSignupRecipe } from "./runtime/legacy.js";
+ import { ServiceError, statusForLogin } from "./http/errors.js";
+ import { ProfileLocks, ProfileStore } from "./runtime/profiles.js";
+ import { parseProxyURL } from "./proxy/parse.js";
+@@ -35,7 +35,7 @@
+   }
+ 
+   capabilities() {
+-    return { recovery_budget: 1, profile_harvest: ["x", "reddit"] };
++    return { recovery_budget: 1, profile_harvest: ["x", "reddit"], interactive_x: 1, account_signup: 1, signup_platforms: ["x", "reddit"] };
+   }
+ 
+   health() {
+@@ -82,6 +82,71 @@
+     }
+   }
+ 
++  async signup(request, signal) {
++    const budget = new LoginBudget({ ...request.budget, max_solver_attempts: request.budget?.max_solver_attempts ?? 20 }, [signal], Infinity, { solver: 20 });
++    this.#budgets.add(budget);
++    try {
++      const response = await loginBudgetScope.run(budget, () => this.#signup(request, budget));
++      response.result.attempts = { ...budget.attempts };
++      response.result.deadline_at = new Date(budget.deadline).toISOString();
++      return response;
++    } catch (error) {
++      if (error instanceof ServiceError || error?.name === "AdmissionError") {
++        error.details = { attempts: { ...budget.attempts }, deadline_at: new Date(budget.deadline).toISOString() };
++        throw error;
++      }
++      const result = {
++        ok: false,
++        failureType: isHardProxyTunnelError(error?.message) ? "proxy_error" : "signup_failed",
++        retryable: true,
++        attempts: { ...budget.attempts },
++        deadline_at: new Date(budget.deadline).toISOString(),
++      };
++      this.#runtime.attachLoginMeta(result, { proxyUrl: request.proxy_url, status: 503 });
++      return { status: 503, result };
++    } finally {
++      await budget.dispose();
++      this.#budgets.delete(budget);
++    }
++  }
++
++  async #signup(request, budget) {
++    const signal = budget.signal;
++    budget.check();
++    if (this.#draining) throw new ServiceError("shutting_down", "service is shutting down", 503);
++    const platform = String(request.platform || "");
++    const profileKey = String(request.profile_key || "");
++    if (!hasBrowserSignupRecipe(platform)) {
++      throw new ServiceError("unsupported_platform", `unsupported signup platform: ${platform}`, 400);
++    }
++    if (!profileKey) throw new ServiceError("invalid_request", "profile_key is required for signup", 400);
++    const proxy = parseProxyURL(request.proxy_url);
++    if (!proxy) throw new ServiceError("invalid_request", "a sticky proxy_url is required for signup", 400);
++    if (!String(request.proxy_lease || "")) {
++      throw new ServiceError("invalid_request", "proxy_lease is required for signup", 400);
++    }
++    if (this.#challenges.hasProfile(platform, profileKey) || this.#browserHolds.hasProfile(platform, profileKey)) {
++      throw new ServiceError("profile_busy", "profile is awaiting challenge continuation", 409);
++    }
++    let releaseProfile;
++    const session = Symbol("signup");
++    try {
++      releaseProfile = this.#locks.acquire(platform, profileKey);
++      await this.#profiles.admit(platform, profileKey);
++      budget.check();
++      const operation = this.#runtime.runBrowserSignup(platform, { phoneNumber: String(request.phone_number || "") }, proxy.url, profileID(platform, profileKey), signal);
++      this.#sessions.set(session, operation);
++      const result = await operation;
++      budget.check();
++      this.#runtime.attachLoginMeta(result, { proxyUrl: request.proxy_url, status: statusForLogin(result) });
++      if (result.ok) this.#profiles.touch(platform, profileKey);
++      return { status: statusForLogin(result), result };
++    } finally {
++      this.#sessions.delete(session);
++      releaseProfile?.();
++    }
++  }
++
+   async #login(request, budget) {
+     const signal = budget.signal;
+     budget.check();
+@@ -123,19 +188,34 @@
+     if (challengeID && !verificationCode) {
+       throw new ServiceError("invalid_request", "verification_code is required for continuation", 400);
+     }
+-    const held = challengeID
+-      ? this.#challenges.claimContinuation(challengeID, { platform, profileKey, proxyLease, proxyURL, ...owner })
+-      : undefined;
++    let held;
++    if (challengeID) {
++      try {
++        held = this.#challenges.claimContinuation(challengeID, { platform, profileKey, proxyLease, proxyURL, ...owner });
++      } catch (error) {
++        if (error.code === "attempts_exhausted") await this.#browserHolds.release(owner.ownerToken, "attempts_exhausted");
++        throw error;
++      }
++    }
++    if (!held && (this.#challenges.hasProfile(platform, profileKey) || this.#browserHolds.hasProfile(platform, profileKey))) {
++      throw new ServiceError("profile_busy", "profile is awaiting challenge continuation", 409);
++    }
+     let releaseProfile;
++    let browserHold;
+     const session = Symbol("login");
+     try {
+       releaseProfile = this.#locks.acquire(platform, profileKey);
+       await this.#profiles.admit(platform, profileKey);
+       if (held) {
++        budget.restore(held.budgetState);
+         budget.follow(this.#challenges.signal(held.ownerToken));
+         budget.capDeadline(held.expiresAt);
+       }
+       budget.check();
++      if (held) {
++        browserHold = this.#browserHolds.take(held.ownerToken);
++        if (platform === "x" && !browserHold) throw new ServiceError("challenge_not_found", "challenge browser is missing or closed", 404);
++      }
+       const operation = harvest
+         ? this.#runtime.runProfileHarvest(platform, proxyURL, profileID(platform, profileKey), signal)
+         : recipe.login({
+@@ -143,7 +223,7 @@
+           password: held?.credentials.password || password,
+           totpSecret: held?.credentials.totpSecret || request.totp_secret,
+           verificationCode,
+-          challengeHold: held ? this.#browserHolds.take(held.ownerToken) : undefined,
++          challengeHold: browserHold,
+         }, proxyURL, profileID(platform, profileKey), signal);
+       this.#sessions.set(session, operation);
+       const result = await operation;
+@@ -156,11 +236,21 @@
+             held?.credentials || { username, password },
+             result,
+             budget.deadline,
++            budget.snapshot(),
+           );
+           if (result.browserHold) {
++            const browser = result.browserHold;
+             await this.#browserHolds.park(owner.ownerToken,
+-              { platform, profileKey }, result.browserHold,
++              { platform, profileKey }, browser,
+               Math.max(1, Date.parse(result.challenge.expires_at) - Date.now()));
++            if (!browser.serviceCloseBound && browser.context?.once) {
++              browser.serviceCloseBound = true;
++              browser.context.once("close", () => {
++                if (!this.#browserHolds.hasOwner(owner.ownerToken)) return;
++                this.#challenges.cancel(owner.ownerToken, { platform, profileKey, proxyLease, proxyURL, ...owner });
++                void this.#browserHolds.release(owner.ownerToken, "browser_closed").catch(() => {});
++              });
++            }
+             delete result.browserHold;
+           }
+         } catch (error) {
+@@ -176,7 +266,12 @@
+       if (result.ok || challengeID || result.reused) this.#profiles.touch(platform, profileKey);
+       return { status: statusForLogin(result), result };
+     } catch (error) {
+-      if (challengeID) this.#challenges.settle(owner.ownerToken, signal?.aborted ? "cancelled" : "failed");
++      if (challengeID) {
++        this.#challenges.consume(challengeID);
++        this.#challenges.settle(owner.ownerToken, signal?.aborted ? "cancelled" : "failed");
++        await Promise.resolve(browserHold?.close("continuation_failed")).catch(() => {});
++        await this.#browserHolds.release(owner.ownerToken, "continuation_failed").catch(() => {});
++      }
+       budget.check();
+       if (error instanceof ServiceError) throw error;
+       if (error?.name === "AdmissionError") {
+@@ -213,6 +308,9 @@
+       if (Date.parse(value.expires_at) > Date.now()) return { ...value, reused: true };
+       if (this.#prewarms.get(key) === existing) this.#prewarms.delete(key);
+       else return { ...(await this.#prewarms.get(key)), reused: true };
++    }
++    if (this.#challenges.hasProfile(platform, profileKey) || this.#browserHolds.hasProfile(platform, profileKey)) {
++      throw new ServiceError("profile_busy", "profile is awaiting challenge continuation", 409);
+     }
+     const operation = (async () => {
+       await this.#profiles.admit(platform, profileKey);
+@@ -246,10 +344,10 @@
+     return this.#challenges.status(String(request.operation_owner || ""), this.#challengeIdentity(request));
+   }
+ 
+-  cancelChallenge(request) {
++  async cancelChallenge(request) {
+     const ownerToken = String(request.operation_owner || "");
+     const result = this.#challenges.cancel(ownerToken, this.#challengeIdentity(request));
+-    void this.#browserHolds.release(ownerToken, "cancelled").catch(() => {});
++    await this.#browserHolds.release(ownerToken, "cancelled");
+     return result;
+   }
+ 
 --- /dev/null
 +++ b/src/signup/signup.js
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,264 @@
 +import { MailTmMailbox } from "../email/mailtm.js";
++import { createTextVerifiedPhone } from "../phone/textverified.js";
 +import { credentialSubmission, currentLoginBudget, loginSleep } from "../runtime/login-budget.js";
 +import { advanceSignupState, randomSignupDetails, redditSignupCookies, SIGNUP_SELECTORS, xSignupCookies } from "./state.js";
 +
@@ -2565,13 +2629,14 @@
 +  return platform === "x" ? xSignupCookies(all) : redditSignupCookies(all);
 +}
 +
-+async function success(page, context, platform) {
++async function success(page, context, platform, metadata = {}) {
 +  const map = await cookies(context, platform);
 +  if (!map) return null;
 +  const userAgent = await page.evaluate(() => navigator.userAgent).catch(() => "");
 +  return {
 +    ok: true,
 +    finalUrl: page.url(),
++    ...metadata,
 +    cookies: map,
 +    session: platform === "x"
 +      ? { auth_token: map.auth_token, ct0: map.ct0, user_agent: userAgent }
@@ -2619,9 +2684,10 @@
 +}
 +
 +export class AccountSignup {
-+  constructor({ openSession, mailFactory = MailTmMailbox.create, solveRedditCaptcha, clearPreloginCaptcha, applySolverCookies }) {
++  constructor({ openSession, mailFactory = MailTmMailbox.create, phoneFactory = createTextVerifiedPhone, solveRedditCaptcha, clearPreloginCaptcha, applySolverCookies }) {
 +    this.openSession = openSession;
 +    this.mailFactory = mailFactory;
++    this.phoneFactory = phoneFactory;
 +    this.solveRedditCaptcha = solveRedditCaptcha;
 +    this.clearPreloginCaptcha = clearPreloginCaptcha;
 +    this.applySolverCookies = applySolverCookies;
@@ -2630,97 +2696,61 @@
 +  async signup(platform, input, proxyUrl, profileKey, signal) {
 +    if (!proxyUrl) throw new Error("sticky proxy is required for signup");
 +    const details = randomSignupDetails();
++    if (platform === "x") return this.#x({ details, input, proxyUrl, profileKey });
 +    const mailbox = await this.mailFactory({
 +      proxyUrl,
 +      signal: currentLoginBudget()?.signal || signal,
 +      sleep: loginSleep,
 +    });
-+    if (platform === "x") return this.#x({ details, mailbox, proxyUrl, profileKey });
 +    if (platform === "reddit") return this.#reddit({ details, mailbox, proxyUrl, profileKey });
 +    throw new Error("unsupported signup platform");
 +  }
 +
-+  async #x({ details, mailbox, proxyUrl, profileKey }) {
++  async #x({ details, input, proxyUrl, profileKey }) {
 +    let state = advanceSignupState("start", "form");
 +    const session = await this.openSession({ proxyUrl, profileKey, stealth: true });
 +    const { context, page, close } = session;
 +    try {
++      await page.goto("https://api.ipify.org", { waitUntil: "domcontentloaded", timeout: timeout(30_000) });
++      const signupEgressIP = (await page.locator("body").innerText().catch(() => "")).trim();
++      if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(signupEgressIP)) throw new Error("signup public egress check failed");
++      const phone = await this.phoneFactory({ context, input });
 +      await page.goto("https://x.com/i/flow/signup", { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
-+      await button(page, [/^accept all cookies$/i, /^accept all$/i]);
-+      await button(page, [/^use email instead$/i, /^sign up with email$/i, /^create account$/i]);
-+      let name;
-+      let email;
-+      let emailEntered = false;
-+      for (let load = 0; load < 2; load++) {
-+        name = await field(page, SIGNUP_SELECTORS.x.name, 1000);
-+        email = await field(page, SIGNUP_SELECTORS.x.email, 30_000);
-+        if (email) {
-+          if (!name && !emailEntered) {
-+            await type(email, mailbox.address);
-+            emailEntered = true;
-+            await button(page, NEXT, { required: true });
-+            name = await field(page, SIGNUP_SELECTORS.x.name, 30_000);
-+          }
-+          if (name) break;
-+          if (emailEntered) return failure(page, "x", "signup_form_unavailable");
-+        }
-+        if (load === 0) {
-+          await page.reload({ waitUntil: "domcontentloaded", timeout: timeout(30_000) }).catch(() => {});
-+          await button(page, [/^use email instead$/i, /^sign up with email$/i, /^create account$/i]);
-+        }
-+      }
-+      if (!name) return failure(page, "x", "signup_form_unavailable");
++      if (!await button(page, [/^continue with phone$/i], { required: true })) return failure(page, "x", "signup_form_unavailable");
++      const phoneField = await field(page, 'input[type="tel"], input[name="phone"], input[name="phone_number"]', 30_000);
++      if (!phoneField) return failure(page, "x", "signup_form_unavailable");
++      await type(phoneField, phone.phoneNumber);
++      await button(page, NEXT, { required: true, charge: true });
++      state = advanceSignupState(state, "submitted");
++
++      const otp = await field(page, SIGNUP_SELECTORS.x.otp, 30_000);
++      if (!otp) return failure(page, "x", "verification_failed");
++      const verification = await phone.waitForVerification("x", { timeoutMs: timeout(90_000) });
++      await type(otp, verification.code);
++      await button(page, NEXT);
++      state = advanceSignupState(state, "submitted");
++      await button(page, [/^create a new account$/i]);
++
++      const name = await field(page, SIGNUP_SELECTORS.x.name, 30_000);
++      const username = await field(page, 'input[name="username"], input[autocomplete="username"]', 1000);
++      const password = await field(page, SIGNUP_SELECTORS.x.password, 1000);
++      if (!name || !username || !password) return failure(page, "x", "signup_form_unavailable");
 +      await type(name, details.name);
-+      if (!emailEntered) {
-+        email = await field(page, SIGNUP_SELECTORS.x.email, 1000);
-+        if (!email) return failure(page, "x", "signup_form_unavailable");
-+        await type(email, mailbox.address);
-+      }
-+      if (!await selectDOB(page, details)) return failure(page, "x", "signup_form_unavailable");
++      await type(username, details.username);
++      await type(password, details.password);
++      await page.locator("form").evaluate(form => form.requestSubmit());
++      state = advanceSignupState(state, "submitted");
 +
-+      let created = false;
-+      for (let attempt = 0; attempt < 3 && !created; attempt++) {
-+        if (await button(page, SIGN_UP, { charge: true })) {
-+          created = true;
-+          state = advanceSignupState(state, "submitted");
-+          break;
-+        }
-+        if (!await button(page, NEXT)) break;
-+        await loginSleep(700);
-+        if (await field(page, SIGNUP_SELECTORS.x.otp, 1)) break;
-+      }
-+      if (!created && !await field(page, SIGNUP_SELECTORS.x.otp, 1)) {
-+        if (!await button(page, SIGN_UP, { required: true, charge: true })) return failure(page, "x");
-+        created = true;
-+        state = advanceSignupState(state, "submitted");
-+      }
-+
-+      let password = await field(page, SIGNUP_SELECTORS.x.password, 1500);
-+      if (!password) {
-+        const otp = await field(page, SIGNUP_SELECTORS.x.otp, 30_000);
-+        if (otp || state === "verification") {
-+          const verification = await mailbox.waitForVerification("x", { timeoutMs: timeout(90_000) });
-+          if (verification.url) {
-+            await page.goto(verification.url, { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
-+          } else {
-+            const codeField = await field(page, SIGNUP_SELECTORS.x.otp, 5000);
-+            if (!codeField) return failure(page, "x", "verification_failed");
-+            await type(codeField, verification.code);
-+            await button(page, VERIFY, { required: true, charge: true });
-+            state = advanceSignupState(state, "submitted");
-+          }
-+        }
-+        password = await field(page, SIGNUP_SELECTORS.x.password, 30_000);
-+      }
-+      if (password) {
-+        await type(password, details.password);
-+        await button(page, NEXT, { required: true, charge: true });
-+        state = advanceSignupState(state, "submitted");
-+      }
++      await button(page, [/^Technology$/i]);
++      await button(page, [/^Science$/i]);
++      await button(page, [/^Business & Finance$/i]);
++      await button(page, NEXT, { required: true });
++      await button(page, NEXT);
++      await button(page, NEXT);
 +
 +      const deadline = Date.now() + timeout(45_000);
 +      for (;;) {
-+        const result = await success(page, context, "x");
++        const result = await success(page, context, "x", { signup_egress_ip: signupEgressIP });
 +        if (result) return result;
 +        if (Date.now() >= deadline) break;
 +        await button(page, [/^skip for now$/i, /^skip$/i, /^not now$/i]);
@@ -3166,9 +3196,40 @@
 +  assert.equal(polls, 2);
 +  assert.equal(calls.filter(call => call.url.endsWith("/accounts")).length, 1);
 +});
+--- a/test/recovery-contract.test.js
++++ b/test/recovery-contract.test.js
+@@ -11,10 +11,28 @@
+ const { chromium } = await import("playwright");
+ const { SocialLoginService } = await import("../src/service.js");
+ const { __test: runtime } = await import("../src/runtime/legacy.js");
++runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...params, stealth: true }));
+ const { LoginBudget, loginBudgetScope, currentLoginBudget } = await import("../src/runtime/login-budget.js");
+ const { ChallengeStore } = await import("../src/runtime/challenges.js");
+ const { FakeClock } = await import("./fake-clock.js");
+ const originalLaunch = chromium.launchPersistentContext.bind(chromium);
++
++test("Reddit usernames strip spreadsheet text markers", () => {
++ assert.equal(runtime.normalizeRedditUsername("'Annual-Monitor6423"), "Annual-Monitor6423");
++ assert.equal(runtime.normalizeRedditUsername("  ''Ok-Bar-9165  "), "Ok-Bar-9165");
++});
++
++test("CDP browser falls back to Playwright Chromium when system Chrome is absent", (t) => {
++ t.mock.method(fs, "existsSync", () => false);
++ assert.equal(runtime.cdpBrowserExecutable(), chromium.executablePath());
++});
++
++test("CDP browser receives headless and platform sandbox flags", () => {
++ const args = runtime.cdpSessionEnvironmentArgs();
++ assert.ok(args.includes("--headless=new"));
++ assert.equal(args.includes("--no-sandbox"), process.platform === "linux" && process.env.CAP_NO_SANDBOX !== "false");
++});
++
+ 
+ const request = (platform, key, limits = {}) => ({
+   platform, profile_key: key, username: "", password: "",
 --- /dev/null
 +++ b/test/signup-browser.test.js
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,129 @@
 +import assert from "node:assert/strict";
 +import fs from "node:fs";
 +import os from "node:os";
@@ -3176,6 +3237,7 @@
 +import test from "node:test";
 +import { chromium } from "playwright";
 +import { AccountSignup } from "../src/signup/signup.js";
++import { TextVerifiedPhone } from "../src/phone/textverified.js";
 +
 +const base = fs.mkdtempSync(path.join(os.tmpdir(), "native-browser-onboarding-"));
 +const launch = chromium.launchPersistentContext.bind(chromium);
@@ -3186,16 +3248,14 @@
 +
 +function xPage() {
 +  return `<html><body><main>
-+    <input name="name"><input name="email" type="email">
-+    <select aria-label="Month"><option label="January" value="0"></option></select>
-+    <select aria-label="Day">${Array.from({length:28},(_,i)=>`<option label="${i+1}" value="${i+1}"></option>`).join("")}</select>
-+    <select aria-label="Year">${Array.from({length:18},(_,i)=>`<option label="${1985+i}" value="${1985+i}"></option>`).join("")}</select>
-+    <button onclick="review()">Next</button>
++    <button onclick="showPhone()">Continue with phone</button>
 +  </main><script>
-+    function review(){document.querySelector('main').innerHTML='<p>Review your details</p><button onclick="confirmDetails()">Next</button>'}
-+    function confirmDetails(){document.querySelector('main').innerHTML='<button onclick="createAccount()">Sign up</button>'}
-+    function createAccount(){document.querySelector('main').innerHTML='<p>Enter your confirmation code</p><input name="verfication_code"><button onclick="verifyCode()">Next</button>'}
-+    function verifyCode(){if(document.querySelector('input').value==='7K2P9Q')document.querySelector('main').innerHTML='<input name="password" type="password"><button onclick="finishSignup()">Next</button>'}
++    function showPhone(){document.querySelector('main').innerHTML='<input name="phone" type="tel"><button onclick="showOTP()">Continue</button>'}
++    function showOTP(){document.querySelector('main').innerHTML='<input name="code"><button onclick="showIdentity()">Create a new account</button>'}
++    function showIdentity(){document.querySelector('main').innerHTML='<form onsubmit="showInterests(event)"><input name="name"><input name="username"><input name="password" type="password"><button>Continue</button></form>'}
++    function showInterests(event){event.preventDefault();document.querySelector('main').innerHTML='<button>Technology</button><button>Science</button><button>Business & Finance</button><button onclick="showFollows()">Continue</button>'}
++    function showFollows(){document.querySelector('main').innerHTML='<button onclick="showFollowsTwo()">Continue</button>'}
++    function showFollowsTwo(){document.querySelector('main').innerHTML='<button onclick="finishSignup()">Continue</button>'}
 +    async function finishSignup(){await window.finishX();document.querySelector('main').innerHTML='Done'}
 +  </script></body></html>`;
 +}
@@ -3210,14 +3270,13 @@
 +  </script></body></html>`;
 +}
 +
-+async function fixture(t, platform, { xReload = false } = {}) {
++async function fixture(t, platform) {
 +  const observed = { closes: 0, launches: 0, navigations: [], solver: 0 };
 +  const dir = path.join(base, `${platform}-${sequence++}`);
 +  const openSession = async () => {
 +    observed.launches++;
 +    const context = await launch(dir, { headless: true });
 +    context.once("close", () => observed.closes++);
-+    let xLoads = 0;
 +    await context.exposeFunction("finishX", () => context.addCookies([
 +      { name: "auth_token", value: "auth", domain: ".x.com", path: "/", secure: true },
 +      { name: "ct0", value: "csrf", domain: ".x.com", path: "/", secure: true },
@@ -3230,10 +3289,9 @@
 +      const url = route.request().url();
 +      if (route.request().isNavigationRequest()) observed.navigations.push(url);
 +      let body = "<html><body>Home</body></html>";
-+      if (platform === "x") {
-+        xLoads++;
-+        body = xReload && xLoads === 1 ? "<html><body>Something went wrong</body></html>" : xPage();
-+      } else if (url.includes("/register")) body = redditPage();
++      if (url === "https://api.ipify.org/") body = "<html><body>192.0.2.1</body></html>";
++      else if (platform === "x") body = xPage();
++      else if (url.includes("/register")) body = redditPage();
 +      await route.fulfill({ contentType: "text/html", body });
 +    });
 +    const page = context.pages()[0];
@@ -3241,6 +3299,10 @@
 +  };
 +  const signup = new AccountSignup({
 +    openSession,
++    phoneFactory: async () => ({
++      phoneNumber: "7402160620",
++      waitForVerification: async requested => ({ code: requested === "x" ? "7K2P9Q" : "482901" }),
++    }),
 +    mailFactory: async () => ({
 +      address: `fixture@euploading.com`,
 +      waitForVerification: async requested => ({ code: requested === "x" ? "7K2P9Q" : "482901", url: "" }),
@@ -3258,17 +3320,16 @@
 +  return { signup, observed };
 +}
 +
-+for (const xReload of [false, true]) {
-+  test(`X native browser onboarding completes email verification and password${xReload ? " after one form reload" : ""}`, async t => {
-+    const { signup, observed } = await fixture(t, "x", { xReload });
-+    const result = await signup.signup("x", {}, "http://proxy.invalid:8080", "x-profile");
-+    assert.equal(result.ok, true);
-+    assert.equal(result.session.auth_token, "auth");
-+    assert.equal(result.session.ct0, "csrf");
-+    assert.equal(observed.launches, 1);
-+    if (xReload) assert.ok(observed.navigations.length >= 2);
-+  });
-+}
++test("X native browser onboarding completes TextVerified phone signup", async t => {
++  const { signup, observed } = await fixture(t, "x");
++  const result = await signup.signup("x", { phoneNumber: "7402160620" }, "http://proxy.invalid:8080", "x-profile");
++  assert.equal(result.ok, true);
++  assert.equal(result.session.auth_token, "auth");
++  assert.equal(result.session.ct0, "csrf");
++  assert.equal(result.signup_egress_ip, "192.0.2.1");
++  assert.ok(observed.navigations.includes("https://api.ipify.org/"));
++  assert.equal(observed.launches, 1);
++});
 +
 +test("Reddit native browser onboarding uses the registration CAPTCHA hook and email verification", async t => {
 +  const { signup, observed } = await fixture(t, "reddit");
@@ -3279,9 +3340,28 @@
 +  assert.equal(observed.solver, 1);
 +  assert.equal(observed.launches, 1);
 +});
++
++test("TextVerified provider logs in and reads the X SMS code", async t => {
++  const context = await launch(path.join(base, `textverified-${sequence++}`), { headless: true });
++  t.after(async () => context.close());
++  let authenticated = false;
++  await context.exposeFunction("loginTextVerified", () => { authenticated = true; });
++  await context.route("https://app.textverified.com/**", async route => {
++    const url = route.request().url();
++    let body = `<html><body>${authenticated ? '<h2>+1 (740) 216-0620</h2><button onclick="messages()">Messages</button>' : '<a href="/login">Sign in</a>'}</body></html>`;
++    if (url.includes("/login")) body = `<html><body><script>
++      function password(){document.body.innerHTML='<input aria-label="Password" type="password"><button onclick="login()">Login with Password</button>'}
++      async function login(){await window.loginTextVerified();document.body.innerHTML='Logged in'}
++    </script><input aria-label="Email address"><button onclick="password()">Next</button></body></html>`;
++    await route.fulfill({ contentType: "text/html", body: `${body}<script>function messages(){document.body.innerHTML='X login code: 123456'}</script>` });
++  });
++  const phone = new TextVerifiedPhone({ context, phoneNumber: "7402160620", email: "fixture@euploading.com", password: "secret" });
++  const result = await phone.waitForVerification("x");
++  assert.equal(result.code, "123456");
++});
 --- /dev/null
 +++ b/test/signup-service.test.js
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,75 @@
 +import assert from "node:assert/strict";
 +import test from "node:test";
 +import { SocialLoginService } from "../src/service.js";
@@ -3293,6 +3373,7 @@
 +  profile_key: "signup-fixture",
 +  proxy_url: "http://user:pass@proxy.invalid:8080",
 +  proxy_lease: "sticky-endpoint-1",
++  phone_number: "7402160620",
 +};
 +
 +test("signup capability and dispatch preserve per-account network affinity and attempts", async () => {
@@ -3302,7 +3383,7 @@
 +    runBrowserSignup: async (platform, details, proxy, profile, signal) => {
 +      calls++;
 +      assert.equal(platform, "x");
-+      assert.deepEqual(details, {});
++      assert.deepEqual(details, { phoneNumber: "7402160620" });
 +      assert.equal(proxy, "http://user:pass@proxy.invalid:8080/");
 +      assert.match(profile, /^[a-f0-9]{64}$/);
 +      assert.equal(signal.aborted, false);

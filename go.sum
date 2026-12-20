@@ -66,6 +66,9 @@ github.com/teslashibe/open-agent-api v0.1.32 h1:mlJKms7JWjCv1rc85kJdhlWUVF1tBZ9K
 github.com/teslashibe/open-agent-api v0.1.32/go.mod h1:fW0n/FkwEGmxmkBztXn/qis3gyY58gJZeP6Zxo5ZClI=
 github.com/teslashibe/reddit-go v1.11.2-0.20261219220519-38d878b14056 h1:28u/XFC4q38ftq9Qp9aqmaI2i/GITgw6V4zE//jCREc=
 github.com/teslashibe/reddit-go v1.11.2-0.20261219220519-38d878b14056/go.mod h1:T+9OCekVCiVQZvlxHWegLpkc3FuDRjRmAImsvcHleYg=
+github.com/teslashibe/reddit-go v1.11.2-0.20261219231815-b6cf7f1c693c h1:GquLz7Z5GJjM9RrN/VubLtVn5M5//Yb04lTEkgFmGik=
+github.com/teslashibe/reddit-go v1.11.2-0.20261219231815-b6cf7f1c693c/go.mod h1:T+9OCekVCiVQZvlxHWegLpkc3FuDRjRmAImsvcHleYg=
+
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
 github.com/xyproto/randomstring v1.0.5/go.mod h1:rgmS5DeNXLivK7YprL0pY+lTuhNQW3iGxZ18UQApw/E=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
