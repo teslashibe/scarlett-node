@@ -32,3 +32,11 @@ test("Native X account input acknowledgments follow the visible import form tab 
     assert.ok(acceptance.includes(`Set-Text 'Local X account ID' '${nickname}' 'Browser profile'`));
   }
 });
+
+test("Windows preferences and upgrade checks use the visible account job limit label", () => {
+  const label = layout.match(/<label>([^<]+)<input id="x-concurrency" type="number"/)?.[1];
+  assert.ok(label);
+  for (const value of [3, 4]) {
+    assert.ok(acceptance.includes(`Set-Number '${label}' ${value}`));
+  }
+});
