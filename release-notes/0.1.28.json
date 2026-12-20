@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.28",
+  "date": "2026-12-20",
+  "title": "Steady Reddit readiness without background polling",
+  "highlights": [
+    "Report stamp-verified Reddit accounts as ready immediately on startup and after transient rest windows without background polling",
+    "Stop labeling configured Reddit accounts as warming up in the desktop app",
+    "Keep expired or revoked Reddit sessions pinned to auth_required until reconnected"
+  ]
+}

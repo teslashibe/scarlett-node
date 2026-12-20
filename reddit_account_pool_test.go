@@ -200,3 +200,55 @@ func TestRedditReadBoundToLogin(t *testing.T) {
 		t.Fatal("late result overwrote replacement")
 	}
 }
+
+func TestRedditVerifiedAccountsStartReadyAndRecoverFromRest(t *testing.T) {
+	p, _ := redditPoolFixture(t)
+	if h := healthKind(t, p, "reddit_read"); h.State != "ready" || h.Capacity != 2 {
+		t.Fatalf("verified Reddit service should start ready without polling, got %+v", h)
+	}
+	for _, row := range p.accountStatus() {
+		if row.State != "ready" {
+			t.Fatalf("verified Reddit account %s should start ready, got %+v", row.ID, row)
+		}
+	}
+
+	lease, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("Reddit account unavailable")
+	}
+	p.finishAccount(lease, "reddit_request_failed")
+	states := map[string]accountStatus{}
+	for _, row := range p.accountStatus() {
+		states[row.ID] = row
+	}
+	if got := states[lease.id]; got.State != "unreachable" || got.RestUntil.IsZero() {
+		t.Fatalf("expected unreachable with rest window, got %+v", got)
+	}
+
+	// Expire the rest window; the next refresh should restore ready without
+	// falling back to configured or polling Reddit.
+	p.mu.Lock()
+	lease.account.entry.restUntil = time.Now().Add(-time.Second)
+	p.mu.Unlock()
+	states = map[string]accountStatus{}
+	for _, row := range p.accountStatus() {
+		states[row.ID] = row
+	}
+	if got := states[lease.id]; got.State != "ready" || !got.RestUntil.IsZero() {
+		t.Fatalf("expected account to return to ready after rest expiry, got %+v", got)
+	}
+
+	// An expired session must stay auth_required across refreshes.
+	lease2, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("second Reddit account unavailable")
+	}
+	p.finishAccount(lease2, "auth_required")
+	states = map[string]accountStatus{}
+	for _, row := range p.accountStatus() {
+		states[row.ID] = row
+	}
+	if got := states[lease2.id]; got.State != "auth_required" {
+		t.Fatalf("expected auth_required to persist across refreshes, got %+v", got)
+	}
+}
