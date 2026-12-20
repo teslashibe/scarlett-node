@@ -283,7 +283,11 @@ func verifyRegisteredXIdentities(ctx context.Context, dir string, registry accou
 		if validXIdentity(identity) && identity.Stamp == stamp {
 			continue
 		}
-		identity, err = verifyXCredential(ctx, account.Path, verify)
+		accountVerify := verify
+		if accountVerify == nil {
+			accountVerify = verifyXAccountSession(dir, account.ID)
+		}
+		identity, err = verifyXCredential(ctx, account.Path, accountVerify)
 		if err != nil {
 			return errXIdentityUnverified
 		}

@@ -12,13 +12,18 @@ func (p *servicePool) xReadyAt(a *pooledAccount, now time.Time, operation ...str
 	if a.entry.restUntil.After(at) {
 		at = a.entry.restUntil
 	}
+	op := ""
+	if len(operation) == 1 {
+		op = operation[0]
+	}
 	if p.xEligibility != nil && a.identity.ID != "" {
-		op := ""
-		if len(operation) == 1 {
-			op = operation[0]
-		}
 		if observed := p.xEligibility(a.identity.ID, op, now); observed.After(at) {
 			at = observed
+		}
+	}
+	if a.identity.ID != "" {
+		if warmup := p.xWarmupReadyAt(a.identity.ID, op, now); warmup.After(at) {
+			at = warmup
 		}
 	}
 	return at

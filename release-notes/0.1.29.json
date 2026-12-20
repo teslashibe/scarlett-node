@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.29",
+  "date": "2026-12-20",
+  "title": "X anti-suspension hardening and new-account warm-up ramp",
+  "highlights": [
+    "Pin every Webshare X account to a sticky global or country session and route CLI verification through the configured X egress proxy",
+    "Add a 4-stage X new-account warm-up ramp with per-operation gating, durable search circuit breakers, and a Pre-aged X account toggle",
+    "Stop 30-minute idle X background polling, strip cookies from transaction-ID bootstrap fetches, and align Chrome client-hint headers"
+  ]
+}

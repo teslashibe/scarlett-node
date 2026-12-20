@@ -329,9 +329,45 @@ func (c *Client) restFormPOST(ctx context.Context, path string, form url.Values)
 	return body, nil
 }
 
+// DefaultUserAgent returns the default browser User-Agent string used by Client.
+func DefaultUserAgent() string { return defaultUserAgent }
+
+func chromeMajorVersion(ua string) string {
+	idx := strings.Index(ua, "Chrome/")
+	if idx < 0 {
+		return ""
+	}
+	rest := ua[idx+len("Chrome/"):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	return rest[:end]
+}
+
+func secChUaPlatform(ua string) string {
+	switch {
+	case strings.Contains(ua, "Macintosh"):
+		return `"macOS"`
+	case strings.Contains(ua, "Windows"):
+		return `"Windows"`
+	case strings.Contains(ua, "Linux"):
+		return `"Linux"`
+	default:
+		return ""
+	}
+}
+
 // setHeaders sets all required auth and fingerprint headers on the request.
 func (c *Client) setHeaders(req *http.Request) {
 	req.Header.Set("User-Agent", c.userAgent)
+	if major := chromeMajorVersion(c.userAgent); major != "" {
+		req.Header.Set("Sec-Ch-Ua", fmt.Sprintf("\"Chromium\";v=%q, \"Google Chrome\";v=%q, \"Not-A.Brand\";v=\"99\"", major, major))
+		req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
+		if platform := secChUaPlatform(c.userAgent); platform != "" {
+			req.Header.Set("Sec-Ch-Ua-Platform", platform)
+		}
+	}
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 	req.Header.Set("Authorization", "Bearer "+bearerToken)

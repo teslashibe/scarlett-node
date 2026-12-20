@@ -27,20 +27,20 @@ export const api = {
   pair: (code: string) => invoke<void>("pair_node", { code }),
   control: (action: "start" | "pause" | "resume" | "stop") =>
     invoke<void>("control_node", { action }),
-  connectX: (id: string, concurrency: number, authToken: string, ct0: string) =>
-    invoke<void>("connect_x", { id, concurrency, authToken, ct0 }),
+  connectX: (id: string, concurrency: number, authToken: string, ct0: string, aged?: boolean) =>
+    invoke<void>("connect_x", { id, concurrency, authToken, ct0, aged }),
   connectReddit: (id: string, concurrency: number, session: string) =>
     invoke<void>("connect_reddit", { id, concurrency, session }),
   reconnectReddit: (id: string, session: string) =>
     invoke<void>("reconnect_reddit", { id, session }),
-  startXLogin: (id: string, concurrency: number, reconnect: boolean, username: string, password: string) =>
-    invoke<XLoginStatus>("start_x_login", { id, concurrency, reconnect, username, password }),
+  startXLogin: (id: string, concurrency: number, reconnect: boolean, username: string, password: string, aged?: boolean) =>
+    invoke<XLoginStatus>("start_x_login", { id, concurrency, reconnect, username, password, aged }),
   continueXLogin: (id: string, challengeId: string, code: string) =>
     invoke<XLoginStatus>("continue_x_login", { id, challengeId, code }),
   cancelXLogin: () => invoke<void>("cancel_x_login"),
   browserProfiles: () => invoke<BrowserProfile[]>("browser_profiles"),
-  importX: (profile: string, id: string, concurrency: number, consent: boolean) =>
-    invoke<void>("import_x_profile", { profile, id, concurrency, consent }),
+  importX: (profile: string, id: string, concurrency: number, consent: boolean, aged?: boolean) =>
+    invoke<void>("import_x_profile", { profile, id, concurrency, consent, aged }),
   // Re-import replaces only the saved session of an existing X account ID.
   reconnectX: (id: string, authToken: string, ct0: string) =>
     invoke<void>("reconnect_x", { id, authToken, ct0 }),

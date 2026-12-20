@@ -19,7 +19,13 @@ const xOperations = ["search", "profile", "post", "thread"] as const;
 const redditOperations = ["search", "subreddit_search", "subreddit_listing", "post_info", "post_comments"] as const;
 type Operation = typeof xOperations[number] | typeof redditOperations[number];
 export type AccountHealth = {
-  reads?: Partial<Record<Operation, ReadResult>> & { search_rest_until?: number };
+  reads?: Partial<Record<Operation, ReadResult>> & {
+    search_rest_until?: number;
+    warmup_stage?: "cooloff" | "light_reads" | "graduated_search" | "seasoned";
+    warmup_day?: number;
+    day_reads?: number;
+    day_limit?: number;
+  };
   id: string;
   service: string;
   state?: string;
@@ -551,6 +557,20 @@ export function readHealth(s: Snapshot, a: Account) {
   const searchUntil = (h.reads?.search_rest_until ?? 0) * 1000;
   if (a.service === "x_read" && searchUntil > Date.now())
     rows.push({ label: "Search paused", detail: "Until " + new Date(searchUntil).toLocaleString(), tone: "warn" });
+  if (a.service === "x_read" && h.reads?.warmup_stage) {
+    const stage = h.reads.warmup_stage;
+    const day = h.reads.warmup_day ?? 1;
+    const used = h.reads.day_reads ?? 0;
+    const limit = h.reads.day_limit ?? 0;
+    if (stage === "cooloff")
+      rows.push({ label: "Warm-up", detail: "Settling after login · starts light reads after 4 hours", tone: "muted" });
+    else if (stage === "light_reads")
+      rows.push({ label: "Warm-up", detail: `Day ${day} · profiles, posts and threads only · ${used}/${limit} today`, tone: "muted" });
+    else if (stage === "graduated_search")
+      rows.push({ label: "Warm-up", detail: `Day ${day} · graduated search · ${used}/${limit} today`, tone: "muted" });
+    else if (stage === "seasoned" && limit > 0)
+      rows.push({ label: "Daily budget", detail: `${used}/${limit} reads today`, tone: "muted" });
+  }
   if (a.service === "reddit_read" && !latestRedditRead(h.reads)) {
     rows.push({label: "Reads", detail: "No response recorded this session", tone: "muted"});
     return rows;

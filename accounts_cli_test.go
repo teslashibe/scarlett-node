@@ -123,7 +123,7 @@ func TestAccountCLIReconnectReplacesOnlyAnExistingNodeSavedXSession(t *testing.T
 		out.Reset()
 		return fixtureAccountsCommand(args, strings.NewReader(input), &out)
 	}
-	if e := call([]string{"connect", "x_read", "first", "2"}, `{"auth_token":"synthetic-expired-auth","ct0":"synthetic-expired-csrf"}`); e != nil {
+	if e := call([]string{"connect", "x_read", "first", "2", "--aged"}, `{"auth_token":"synthetic-expired-auth","ct0":"synthetic-expired-csrf"}`); e != nil {
 		t.Fatal(e)
 	}
 	session := filepath.Join(dir, "accounts", "x_read-first", "session.json")

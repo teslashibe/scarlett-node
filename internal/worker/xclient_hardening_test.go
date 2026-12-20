@@ -15,6 +15,7 @@ import (
 
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 	"github.com/teslashibe/scarlett-node/internal/localfs"
+	x "github.com/teslashibe/x-go"
 )
 
 // xObserved records what a cache reports to its observer.
@@ -732,5 +733,185 @@ func TestXNotFoundValidationIsNotReportedAsRefused(t *testing.T) {
 	xBuildDone(account)
 	if v, _ := fake.counts(); v != asked || seen.count() != 3 || seen.seen() != "x_request_failed,," {
 		t.Fatalf("warm account not confirmed without a request: %d then %d validation reads, observer %q", asked, v, seen.seen())
+	}
+}
+
+// Bootstrap fetches to x.com HTML and cross-domain abs.twimg.com scripts must
+// never carry session cookies, while authenticated GraphQL reads still do.
+func TestXBootstrapFetchesOmitCookieHeader(t *testing.T) {
+	c, l, clients, fake := xWarmFixture(t, "fixture")
+	var mu sync.Mutex
+	var bootstrapCookies []string
+	var apiCookies []string
+	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		if r.URL.Host == "x.com" && strings.Contains(r.URL.Path, "/i/api/graphql/") {
+			apiCookies = append(apiCookies, r.Header.Get("Cookie"))
+		} else {
+			bootstrapCookies = append(bootstrapCookies, r.Header.Get("Cookie"))
+		}
+		mu.Unlock()
+		return fake.RoundTrip(r)
+	})
+	if code := (X{Config: c, Base: base, Proof: &xProfileProof{}, Clients: clients}).Run(context.Background(), l); code != "" {
+		t.Fatal(code)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bootstrapCookies) != 2 {
+		t.Fatalf("expected 2 bootstrap fetches (x.com + abs.twimg.com), got %d", len(bootstrapCookies))
+	}
+	for i, cookie := range bootstrapCookies {
+		if cookie != "" {
+			t.Fatalf("bootstrap fetch %d leaked Cookie header: %q", i, cookie)
+		}
+	}
+	if len(apiCookies) != 2 || !strings.Contains(apiCookies[0], "auth_token=") {
+		t.Fatalf("authenticated validation reads missing Cookie header: %v", apiCookies)
+	}
+}
+
+// Authenticated requests emit Sec-Ch-Ua* headers matching Chrome/<major> and
+// platform, and omit them for non-Chrome user agents.
+func TestXSecChUaHeadersMatchUserAgent(t *testing.T) {
+	if !strings.Contains(x.DefaultUserAgent(), "Chrome/") {
+		t.Fatalf("DefaultUserAgent() = %q, expected Chrome/", x.DefaultUserAgent())
+	}
+	cases := []struct {
+		name         string
+		ua           string
+		wantChUa     string
+		wantMobile   string
+		wantPlatform string
+	}{
+		{
+			name:         "default macOS Chrome",
+			ua:           "",
+			wantChUa:     `"Chromium";v="134", "Google Chrome";v="134", "Not-A.Brand";v="99"`,
+			wantMobile:   "?0",
+			wantPlatform: `"macOS"`,
+		},
+		{
+			name:         "Windows Chrome",
+			ua:           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+			wantChUa:     `"Chromium";v="135", "Google Chrome";v="135", "Not-A.Brand";v="99"`,
+			wantMobile:   "?0",
+			wantPlatform: `"Windows"`,
+		},
+		{
+			name:         "Linux Chrome",
+			ua:           "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+			wantChUa:     `"Chromium";v="136", "Google Chrome";v="136", "Not-A.Brand";v="99"`,
+			wantMobile:   "?0",
+			wantPlatform: `"Linux"`,
+		},
+		{
+			name:         "Chrome unknown platform",
+			ua:           "Mozilla/5.0 (FreeBSD) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+			wantChUa:     `"Chromium";v="137", "Google Chrome";v="137", "Not-A.Brand";v="99"`,
+			wantMobile:   "?0",
+			wantPlatform: "",
+		},
+		{
+			name:         "non-Chrome Firefox",
+			ua:           "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:134.0) Gecko/20100101 Firefox/134.0",
+			wantChUa:     "",
+			wantMobile:   "",
+			wantPlatform: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, l, clients, fake := xWarmFixture(t, "fixture")
+			sess := map[string]string{"auth_token": "synthetic-auth", "ct0": "synthetic-csrf"}
+			if tc.ua != "" {
+				sess["user_agent"] = tc.ua
+			}
+			raw, _ := json.Marshal(sess)
+			if err := localfs.WriteAtomic(c.XSession, raw, true); err != nil {
+				t.Fatal(err)
+			}
+			var gotChUa, gotMobile, gotPlatform string
+			proof := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				gotChUa = r.Header.Get("Sec-Ch-Ua")
+				gotMobile = r.Header.Get("Sec-Ch-Ua-Mobile")
+				gotPlatform = r.Header.Get("Sec-Ch-Ua-Platform")
+				return xBootstrap(r)
+			})
+			if code := xRun(c, l, clients, fake, proof); code != "" {
+				t.Fatal(code)
+			}
+			if gotChUa != tc.wantChUa || gotMobile != tc.wantMobile || gotPlatform != tc.wantPlatform {
+				t.Fatalf("Sec-Ch-Ua* = (%q, %q, %q), want (%q, %q, %q)", gotChUa, gotMobile, gotPlatform, tc.wantChUa, tc.wantMobile, tc.wantPlatform)
+			}
+		})
+	}
+}
+
+// An idle account with no explicit refresh interval sends zero refresh
+// requests when its refresh timer expires.
+func TestXIdleAccountSkipsBackgroundRefresh(t *testing.T) {
+	c, _, clients, fake := xWarmFixture(t, "fixture")
+	account := &xAccount{
+		clients:         clients,
+		id:              "idle",
+		path:            c.XSession,
+		board:           &xSwitchboard{base: fake},
+		timeout:         xBuildTimeout,
+		refresh:         20 * time.Millisecond,
+		explicitRefresh: false,
+		stop:            make(chan struct{}),
+		kick:            make(chan struct{}, 1),
+	}
+	if _, err := account.acquire(context.Background(), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	vBefore, bBefore := fake.counts()
+	genBefore := account.generation()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		account.refresher()
+	}()
+	time.Sleep(100 * time.Millisecond)
+	genAfter := account.generation()
+	account.close()
+	<-done
+	vAfter, bAfter := fake.counts()
+	if vAfter != vBefore || bAfter != bBefore || genAfter != genBefore {
+		t.Fatalf("idle account polled X on refresh timer: validation %d->%d, bootstrap %d->%d, gen %d->%d", vBefore, vAfter, bBefore, bAfter, genBefore, genAfter)
+	}
+}
+
+func TestXStageGapAndObserveXOutcome(t *testing.T) {
+	c, l, clients, fake := xWarmFixture(t, "fixture")
+	c.XMinGap = 80 * time.Millisecond
+	var gotOp, gotVerdict string
+	var gotPages int
+	c.ObserveXOutcome = func(operation, verdict string, pages int) {
+		gotOp, gotVerdict, gotPages = operation, verdict, pages
+	}
+	// Warm first so the second job measures stageGap cleanly from lastReq.
+	if code := xRun(c, l, clients, fake, &xProfileProof{}); code != "" {
+		t.Fatal(code)
+	}
+	if gotOp != "profile" || gotVerdict != "served" || gotPages != 1 {
+		t.Fatalf("ObserveXOutcome = (%q, %q, %d), want (profile, served, 1)", gotOp, gotVerdict, gotPages)
+	}
+	started := time.Now()
+	if code := xRun(c, l, clients, fake, &xProfileProof{}); code != "" {
+		t.Fatal(code)
+	}
+	if took := time.Since(started); took < 75*time.Millisecond {
+		t.Fatalf("stageGap did not pace second read: took %v, want >= 80ms", took)
+	}
+	if got := xJitterWait(30 * time.Second); got != 30*time.Second {
+		t.Fatalf("xJitterWait(<1m) mutated duration: %v", got)
+	}
+	for range 20 {
+		got := xJitterWait(6 * time.Hour)
+		if got < (6*time.Hour*4)/5 || got >= (6*time.Hour*6)/5 {
+			t.Fatalf("xJitterWait(6h) out of [0.8d, 1.2d): %v", got)
+		}
 	}
 }

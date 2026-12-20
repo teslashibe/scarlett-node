@@ -657,6 +657,7 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 		return w.failure(ctx, e)
 	}
 	defer releaseIdentity()
+	account.noteJob()
 	if !w.expectedIdentity(warm) {
 		return "auth_required"
 	}
@@ -682,14 +683,25 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 			}
 		}
 	}
+	var stageGap time.Duration
+	if w.Config.XMinGap > clients.gap() {
+		stageGap = w.Config.XMinGap
+	}
 	for attempt := 0; ; attempt++ {
-		binding := &xBinding{specs: plan.Exchanges, proof: proof, warm: warm}
+		binding := &xBinding{specs: plan.Exchanges, proof: proof, warm: warm, stageGap: stageGap}
 		code, e = w.read(withXBinding(ctx, binding), warm.client, *l.XRequest)
 		if e == nil && code == "" && binding.proven() != len(plan.Exchanges) {
 			code = "x_incomplete"
 		}
 		account.observeRead(warm, l.XRequest.Operation, binding, e == nil && code == "")
 		noteXRefusal(clients, account, warm, l.XRequest.Operation, binding.lastVerdict(), e == nil && code == "")
+		if w.Config.ObserveXOutcome != nil {
+			outcomeCode := code
+			if outcomeCode == "" && errors.Is(e, x.ErrRateLimited) {
+				outcomeCode = "x_rate_limited"
+			}
+			w.Config.ObserveXOutcome(l.XRequest.Operation, xOutcomeVerdict(binding.lastVerdict(), e == nil && code == "", outcomeCode), binding.proven())
+		}
 		if e == nil {
 			return code
 		}
@@ -729,6 +741,26 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 		}
 		return w.failure(ctx, e)
 	}
+}
+
+func xOutcomeVerdict(verdict xVerdict, served bool, code string) string {
+	switch verdict {
+	case xVerdictAccountSuspended:
+		return "suspended_64"
+	case xVerdictLocked:
+		return "locked_326"
+	case xVerdictSuspended:
+		return "search_gate_suspended"
+	case xVerdictSearchNotFound:
+		return "search_404"
+	}
+	if code == "x_rate_limited" {
+		return "rate_limited"
+	}
+	if served {
+		return "served"
+	}
+	return "failed"
 }
 
 // noteXRefusal applies what the job's last proven answer said about its

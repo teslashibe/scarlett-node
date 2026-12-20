@@ -438,6 +438,7 @@ func TestXRefreshNeitherBlocksNorRebindsInFlightJob(t *testing.T) {
 	c.XRefresh = 30 * time.Millisecond
 	timed := NewXClients()
 	timed.log = io.Discard
+	timed.minGap = 5 * time.Millisecond
 	t.Cleanup(timed.Stop)
 	tickFake := &xFakeX{}
 	if code := xRun(c, l, timed, tickFake, &xProfileProof{}); code != "" {
@@ -564,7 +565,10 @@ func TestXWarmClientMeasurement(t *testing.T) {
 			}
 			v0, b0 := fake.counts()
 			started := time.Now()
-			if code := xRun(c, l, clientsFor(i), fake, &xProfileProof{}); code != "" {
+			job := l
+			job.LeaseDeadline = time.Now().Add(time.Minute)
+			job.SettlementDeadline = job.LeaseDeadline
+			if code := xRun(c, job, clientsFor(i), fake, &xProfileProof{}); code != "" {
 				t.Fatal(name, "job failed", code)
 			}
 			took := time.Since(started)

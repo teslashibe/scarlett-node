@@ -426,9 +426,10 @@ async fn connect_x(
     concurrency: u8,
     auth_token: String,
     ct0: String,
+    aged: Option<bool>,
 ) -> node::Result<()> {
     local_window(&window)?;
-    node.connect_x(id, concurrency, auth_token, ct0).await
+    node.connect_x(id, concurrency, auth_token, ct0, aged).await
 }
 #[tauri::command]
 async fn connect_reddit(
@@ -460,9 +461,10 @@ async fn start_x_login(
     reconnect: bool,
     username: String,
     password: String,
+    aged: Option<bool>,
 ) -> node::Result<node::XLoginStatus> {
     local_window(&window)?;
-    node.start_x_login(id, concurrency, reconnect, username, password)
+    node.start_x_login(id, concurrency, reconnect, username, password, aged)
         .await
 }
 #[tauri::command]
@@ -523,12 +525,13 @@ async fn import_x_profile(
     id: String,
     concurrency: u8,
     consent: bool,
+    aged: Option<bool>,
 ) -> node::Result<()> {
     local_window(&window)?;
     if !consent {
         return Err(Error::InvalidInput);
     }
-    node.import_x(profile, id, concurrency).await
+    node.import_x(profile, id, concurrency, aged).await
 }
 #[tauri::command]
 async fn reconnect_x(

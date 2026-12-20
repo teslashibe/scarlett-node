@@ -126,6 +126,7 @@ func (p *servicePool) recordXCooldown(id string, until time.Time, blocked bool) 
 // Caller holds p.mu and has refreshed credential-local health first.
 func (p *servicePool) refreshXIdentities(now time.Time) {
 	p.loadXCooldowns(now)
+	p.loadXWarmup(now)
 	p.xIdentityError = p.xIdentityHealthError
 	if _, err := loadXIdentities(p.config.StateDir); err != nil && !os.IsNotExist(err) {
 		p.xIdentityError = true

@@ -682,3 +682,46 @@ test("Search totals count the last result once per provider, excluding pending l
   s.observation!.state = "offline";
   assert.equal(searchSummary(s, new Map()), "");
 });
+
+test("X warm-up stages and daily budget render clear status rows and layout exposes #x-aged", () => {
+  const s = withX("ready");
+  const h = s.observation!.accounts![1];
+
+  h.reads = { warmup_stage: "cooloff" };
+  assert.deepEqual(readHealth(s, xAccount)[0], {
+    label: "Warm-up",
+    detail: "Settling after login · starts light reads after 4 hours",
+    tone: "muted",
+  });
+
+  h.reads = { warmup_stage: "light_reads", warmup_day: 2, day_reads: 7, day_limit: 40 };
+  assert.deepEqual(readHealth(s, xAccount)[0], {
+    label: "Warm-up",
+    detail: "Day 2 · profiles, posts and threads only · 7/40 today",
+    tone: "muted",
+  });
+
+  h.reads = { warmup_stage: "graduated_search", warmup_day: 6, day_reads: 35, day_limit: 120 };
+  assert.deepEqual(readHealth(s, xAccount)[0], {
+    label: "Warm-up",
+    detail: "Day 6 · graduated search · 35/120 today",
+    tone: "muted",
+  });
+
+  h.reads = { warmup_stage: "seasoned", day_reads: 42, day_limit: 500 };
+  assert.deepEqual(readHealth(s, xAccount)[0], {
+    label: "Daily budget",
+    detail: "42/500 reads today",
+    tone: "muted",
+  });
+
+  // Seasoned without a positive daily limit omits the daily budget row.
+  h.reads = { warmup_stage: "seasoned", day_reads: 0, day_limit: 0 };
+  assert.equal(readHealth(s, xAccount)[0].label, "Search");
+
+  // Layout exposes #x-aged after #x-ct0 and before the Connect X submit button.
+  assert.match(
+    layout,
+    /<input id="x-ct0"[^>]*><\/label>\s*<label id="x-aged-row" class="check"><input id="x-aged" type="checkbox">Pre-aged X account · skip new-account warm-up<\/label>\s*<button type="submit">Connect X<\/button>/,
+  );
+});

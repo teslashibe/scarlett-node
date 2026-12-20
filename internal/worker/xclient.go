@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"reflect"
@@ -21,11 +22,11 @@ import (
 
 // xMinGap is the pause x-go keeps between two requests of one account. It
 // lives on the shared client, so concurrent jobs on one account share it.
-const xMinGap = time.Second
+const xMinGap = 2500 * time.Millisecond
 
 // DefaultXRefresh is how often a warm client's transaction-ID material is
 // rebuilt in the background when SCARLETT_X_REFRESH_SECONDS is not set.
-const DefaultXRefresh = 30 * time.Minute
+const DefaultXRefresh = 6 * time.Hour
 
 // xBuildTimeout bounds one client construction when the configuration
 // carries no inference timeout (tests and warm-ups without a full config).
@@ -243,7 +244,7 @@ func (c *XClients) account(cfg config.Config, id, path string, base http.RoundTr
 	if id == "" {
 		id = "x_read"
 	}
-	a := &xAccount{clients: c, id: id, path: path, board: &xSwitchboard{base: base}, timeout: cfg.InferenceTimeout, refresh: cfg.XRefresh, quotaBudget: cfg.XPacingMode == "quota_budget", stop: make(chan struct{}), kick: make(chan struct{}, 1)}
+	a := &xAccount{clients: c, id: id, path: path, board: &xSwitchboard{base: base}, timeout: cfg.InferenceTimeout, refresh: cfg.XRefresh, explicitRefresh: cfg.XRefresh > 0, quotaBudget: cfg.XPacingMode == "quota_budget", stop: make(chan struct{}), kick: make(chan struct{}, 1)}
 	if a.timeout <= 0 {
 		a.timeout = xBuildTimeout
 	}
@@ -257,14 +258,16 @@ func (c *XClients) account(cfg config.Config, id, path string, base http.RoundTr
 
 // xAccount is one account's warm client and the build that may be replacing it.
 type xAccount struct {
-	reads        ProviderReads
-	readIdentity VerifiedXIdentity
-	clients      *XClients
-	id, path     string
-	board        *xSwitchboard
-	timeout      time.Duration
-	refresh      time.Duration
-	quotaBudget  bool
+	reads              ProviderReads
+	readIdentity       VerifiedXIdentity
+	clients            *XClients
+	id, path           string
+	board              *xSwitchboard
+	timeout            time.Duration
+	refresh            time.Duration
+	explicitRefresh    bool
+	idleBootstrapTries int
+	quotaBudget        bool
 
 	mu      sync.Mutex
 	current *xWarm
@@ -301,6 +304,8 @@ type xWarm struct {
 	// lastReq is when this client last sent a request, in Unix nanoseconds:
 	// the end of its construction, then each read handed to a proof transport.
 	lastReq atomic.Int64
+	// servedReads counts proven reads handed to the proof transport on this client.
+	servedReads atomic.Int64
 }
 
 // pacingWait is the least time x-go would hold this client's next request
@@ -685,10 +690,15 @@ func (a *xAccount) construct(ctx context.Context, prior *xWarm, ids map[string]s
 	}
 	defer con.done.Store(true)
 	hc := &http.Client{Transport: a.board, Timeout: a.timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	// Each shared identity reserves up to a quarter of the minimum gap as extra
-	// delay (250 ms in production), including requests after an idle interval.
+	// Each shared identity reserves up to half of the minimum gap as extra
+	// delay, including requests after an idle interval. When an explicit
+	// sub-second refresh interval is configured (tests), keep the request gap
+	// within that refresh window so refreshes do not stall behind the default.
 	gap := a.clients.gap()
-	client, err := session.NewClient(withXConstruction(ctx, con), x.WithHTTPClient(hc), x.WithRetry(1, time.Millisecond), x.WithQueryIDs(ids), x.WithMinRequestGap(gap), x.WithRequestJitter(gap/4), x.WithQuotaBurst(a.quotaBudget), x.WithIdentityPacing(a.pacingFor))
+	if a.explicitRefresh && a.refresh > 0 && a.refresh < gap {
+		gap = a.refresh
+	}
+	client, err := session.NewClient(withXConstruction(ctx, con), x.WithHTTPClient(hc), x.WithRetry(1, time.Millisecond), x.WithQueryIDs(ids), x.WithMinRequestGap(gap), x.WithRequestJitter(gap/2), x.WithQuotaBurst(a.quotaBudget), x.WithIdentityPacing(a.pacingFor))
 	if err != nil {
 		return nil, stamp, con.asked.Load(), err
 	}
@@ -758,13 +768,33 @@ func (a *xAccount) degraded() bool {
 	return a.current != nil && a.current.client.TransactionInitErr() != nil
 }
 
+// xJitterWait returns d unchanged for short test durations (< 1 min) and
+// uniform random in [0.8*d, 1.2*d) for production durations (>= 1 min).
+func xJitterWait(d time.Duration) time.Duration {
+	if d < time.Minute {
+		return d
+	}
+	fifth := d / 5
+	span := fifth + fifth
+	if span <= 0 {
+		return d
+	}
+	return (d - fifth) + time.Duration(rand.Int64N(int64(span)))
+}
+
+func (a *xAccount) noteJob() {
+	a.mu.Lock()
+	a.idleBootstrapTries = 0
+	a.mu.Unlock()
+}
+
 // refresher refreshes the client every refresh interval. While the current
 // client has no transaction-ID material it retries the bootstrap sooner, from
 // xRetryBase and doubling up to the interval; those retries replay the
 // validation, so each costs only the two bootstrap fetches.
 func (a *xAccount) refresher() {
 	wait, next := a.refresh, a.clients.retryBase()
-	timer := time.NewTimer(wait)
+	timer := time.NewTimer(xJitterWait(wait))
 	defer timer.Stop()
 	for {
 		select {
@@ -774,24 +804,46 @@ func (a *xAccount) refresher() {
 			next = a.clients.retryBase()
 		case <-timer.C:
 			if !a.clients.canRefresh(a.path) {
-				timer.Reset(wait)
+				timer.Reset(xJitterWait(wait))
 				continue
 			}
+			idle := false
+			if !a.explicitRefresh {
+				a.mu.Lock()
+				idle = a.current != nil && a.current.servedReads.Load() == 0
+				degraded := a.current != nil && a.current.client.TransactionInitErr() != nil
+				capped := idle && degraded && a.idleBootstrapTries >= 3
+				if idle && degraded && !capped {
+					a.idleBootstrapTries++
+				}
+				a.mu.Unlock()
+				if idle && !degraded {
+					next = a.clients.retryBase()
+					wait = a.refresh
+					timer.Reset(xJitterWait(wait))
+					continue
+				}
+				if capped {
+					wait = a.refresh
+					timer.Reset(xJitterWait(wait))
+					continue
+				}
+			}
 			kind := "refresh"
-			if wait < a.refresh && a.degraded() {
+			if (wait < a.refresh || !a.explicitRefresh && idle) && a.degraded() {
 				kind = "replay"
 			}
 			_ = a.swap(kind)
 			if !a.degraded() {
 				next = a.clients.retryBase()
 				wait = a.refresh
-				timer.Reset(wait)
+				timer.Reset(xJitterWait(wait))
 				continue
 			}
 		}
 		wait = min(next, a.refresh)
 		next = min(next*2, a.refresh)
-		timer.Reset(wait)
+		timer.Reset(xJitterWait(wait))
 	}
 }
 
@@ -851,8 +903,11 @@ type xBinding struct {
 	proof http.RoundTripper
 	// warm is the client the job reads on; it learns when a read was sent.
 	warm *xWarm
-	mu   sync.Mutex
-	next int
+	// stageGap, when larger than the account's base gap, enforces extra per-stage
+	// spacing plus 0..50% jitter before sending each proven read.
+	stageGap time.Duration
+	mu       sync.Mutex
+	next     int
 	// sent counts the reads handed to the proof transport, proven or not.
 	sent int
 	// stale is set when the first request used another query ID for the
@@ -929,8 +984,26 @@ func (b *xBinding) roundTrip(r *http.Request) (*http.Response, error) {
 	}
 	bound = true
 	endBinding("success")
+	if b.stageGap > 0 && b.warm != nil {
+		if last := b.warm.lastReq.Load(); last > 0 {
+			target := b.stageGap
+			if half := b.stageGap / 2; half > 0 {
+				target += time.Duration(rand.Int64N(int64(half) + 1))
+			}
+			if wait := target - time.Since(time.Unix(0, last)); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-r.Context().Done():
+					timer.Stop()
+					return nil, r.Context().Err()
+				case <-timer.C:
+				}
+			}
+		}
+	}
 	b.sent++
 	if b.warm != nil {
+		b.warm.servedReads.Add(1)
 		b.warm.lastReq.Store(time.Now().UnixNano())
 	}
 	r = r.WithContext(withXExchange(r.Context(), exchange))

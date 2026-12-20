@@ -26,6 +26,7 @@ type pooledAccount struct {
 	redditReadIdentity worker.VerifiedRedditIdentity
 	redditReads        worker.ProviderReads
 	duplicate          bool
+	lastUsed           time.Time
 	xLeases            map[*accountLease]struct{}
 }
 type accountLease struct {
@@ -457,6 +458,13 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 		if kind == "x_read" {
 			c.ExpectedXStamp = stamp
 			c.ExpectedXIdentity = identity
+			c.XMinGap = p.xWarmupStageGap(identity, now)
+			if identity != "" {
+				id := identity
+				c.ObserveXOutcome = func(operation, verdict string, pages int) {
+					p.observeXOutcome(id, operation, verdict, pages)
+				}
+			}
 		} else if kind == "reddit_read" {
 			c.ExpectedRedditStamp = redditStamp
 			c.ExpectedRedditIdentity = redditIdentity
@@ -481,6 +489,9 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 	if len(keys) == 0 {
 		return nil, false
 	}
+	chosenIdx := -1
+	chosenStamp := ""
+	chosenRedditStamp := ""
 	for offset := 0; offset < len(keys); offset++ {
 		idx := (p.next[kind] + offset) % len(keys)
 		a := p.accounts[keys[idx]]
@@ -498,37 +509,58 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 			if stamp == "" || stamp != a.identity.Stamp || p.xGroupAvailable(a) == 0 {
 				continue
 			}
+			if chosenIdx == -1 || a.lastUsed.Before(p.accounts[keys[chosenIdx]].lastUsed) {
+				chosenIdx = idx
+				chosenStamp = stamp
+			}
+			continue
 		} else if kind == "reddit_read" {
 			redditStamp = worker.RedditSessionStamp(a.spec.Path)
 			if redditStamp == "" || redditStamp != a.redditIdentity.Stamp || a.redditIdentity.ID == "" || a.duplicate || p.redditIdentityError {
 				continue
 			}
 		}
-		e.inFlight++
-		s.inFlight++
-		p.next[kind] = (idx + 1) % len(keys)
-		c := p.config
-		c.LocalAccountID = a.spec.ID
-		if kind == "codex" {
-			c.CodexHome = a.spec.Path
-		} else if kind == "x_read" {
-			c.XSession = a.spec.Path
-			c.ExpectedXStamp, c.ExpectedXIdentity = stamp, a.identity.ID
-		} else if kind == "reddit_read" {
-			c.RedditSession = a.spec.Path
-			c.ExpectedRedditStamp, c.ExpectedRedditIdentity = redditStamp, a.redditIdentity.ID
-		}
-		lease := &accountLease{id: a.spec.ID, kind: kind, config: c, account: a, xStamp: stamp, xIdentity: a.identity.ID, redditStamp: redditStamp, redditIdentity: a.redditIdentity.ID}
-		p.trackXLease(lease)
-		lease.config.AccountCooldown = p.cooldown(lease)
-		lease.config.AccountQuotaReset = p.quotaReset(lease)
-		lease.config.AccountReady = p.accountReady(lease)
-		if kind == "reddit_read" {
-			lease.config.ObserveRedditRead = p.redditObserver(a, a.redditIdentity)
-		}
-		return lease, true
+		chosenIdx = idx
+		chosenStamp = stamp
+		chosenRedditStamp = redditStamp
+		break
 	}
-	return nil, false
+	if chosenIdx == -1 {
+		return nil, false
+	}
+	a := p.accounts[keys[chosenIdx]]
+	e := a.entry
+	e.inFlight++
+	s.inFlight++
+	a.lastUsed = now
+	p.next[kind] = (chosenIdx + 1) % len(keys)
+	c := p.config
+	c.LocalAccountID = a.spec.ID
+	if kind == "codex" {
+		c.CodexHome = a.spec.Path
+	} else if kind == "x_read" {
+		c.XSession = a.spec.Path
+		c.ExpectedXStamp, c.ExpectedXIdentity = chosenStamp, a.identity.ID
+		c.XMinGap = p.xWarmupStageGap(a.identity.ID, now)
+		if a.identity.ID != "" {
+			id := a.identity.ID
+			c.ObserveXOutcome = func(operation, verdict string, pages int) {
+				p.observeXOutcome(id, operation, verdict, pages)
+			}
+		}
+	} else if kind == "reddit_read" {
+		c.RedditSession = a.spec.Path
+		c.ExpectedRedditStamp, c.ExpectedRedditIdentity = chosenRedditStamp, a.redditIdentity.ID
+	}
+	lease := &accountLease{id: a.spec.ID, kind: kind, config: c, account: a, xStamp: chosenStamp, xIdentity: a.identity.ID, redditStamp: chosenRedditStamp, redditIdentity: a.redditIdentity.ID}
+	p.trackXLease(lease)
+	lease.config.AccountCooldown = p.cooldown(lease)
+	lease.config.AccountQuotaReset = p.quotaReset(lease)
+	lease.config.AccountReady = p.accountReady(lease)
+	if kind == "reddit_read" {
+		lease.config.ObserveRedditRead = p.redditObserver(a, a.redditIdentity)
+	}
+	return lease, true
 }
 
 // bindCoordinatorLease attaches public coordinator identifiers to the selected
@@ -833,6 +865,12 @@ func (p *servicePool) accountStatus() []accountStatus {
 			// A search-only hold can coexist with available profiles and posts.
 			if next := p.xReadyAt(a, now, "search"); a.identity.ID != "" && next.After(now) && next.After(restUntil) {
 				reads.SearchRestUntil = next.UTC().Unix()
+			}
+			if stage, day, dayReads, dayLimit := p.xWarmupTelemetry(a.identity.ID, now); stage != "" {
+				reads.WarmupStage = stage
+				reads.WarmupDay = day
+				reads.DayReads = dayReads
+				reads.DayLimit = dayLimit
 			}
 			if reads != (worker.ProviderReads{}) {
 				out[len(out)-1].Reads = &reads

@@ -207,8 +207,9 @@ func TestXPacingModeRequiresExplicitBoundedOptIn(t *testing.T) {
 	}
 }
 
-// The warm X client's background refresh interval defaults to 30 minutes and
-// takes 60 s to a day; anything else is a configuration error.
+// The warm X client's background refresh interval defaults to zero (letting
+// worker.DefaultXRefresh apply) and takes 60 s to a day when set; anything
+// else is a configuration error.
 func TestXRefreshIntervalDefaultsAndBounds(t *testing.T) {
 	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
 	t.Setenv("SCARLETT_PROFILE", "synthetic")
@@ -218,16 +219,17 @@ func TestXRefreshIntervalDefaultsAndBounds(t *testing.T) {
 	t.Setenv("SCARLETT_PROVER", "scarlett-prover")
 	t.Setenv("SCARLETT_X_SESSION", filepath.Join(t.TempDir(), "synthetic-x.json"))
 	for _, tc := range []struct {
-		value string
-		want  time.Duration
-	}{{"", 30 * time.Minute}, {"60", time.Minute}, {"1800", 30 * time.Minute}, {"86400", 24 * time.Hour}, {"59", 0}, {"86401", 0}, {"soon", 0}} {
+		value   string
+		want    time.Duration
+		wantErr bool
+	}{{"", 0, false}, {"60", time.Minute, false}, {"1800", 30 * time.Minute, false}, {"86400", 24 * time.Hour, false}, {"59", 0, true}, {"86401", 0, true}, {"soon", 0, true}} {
 		if tc.value == "" {
 			os.Unsetenv("SCARLETT_X_REFRESH_SECONDS")
 		} else {
 			t.Setenv("SCARLETT_X_REFRESH_SECONDS", tc.value)
 		}
 		c, err := Load()
-		if tc.want == 0 {
+		if tc.wantErr {
 			if err == nil {
 				t.Fatalf("SCARLETT_X_REFRESH_SECONDS=%q accepted", tc.value)
 			}
@@ -380,6 +382,82 @@ func TestRedditProxySOCKS5AssignsStickyAccounts(t *testing.T) {
 	parsed, _ := url.Parse(proxy.ForAccount("r02").URL())
 	if parsed.User.Username() == "qvxmslta-us-994527" {
 		t.Fatal("X routing consumed Reddit's numbered lane")
+	}
+}
+
+func TestWebshareGlobalNumberedAndRotatingStickyPinning(t *testing.T) {
+	// Global numbered SOCKS5.
+	globalSOCKS, err := parseXProxy("socks5://user-1:pass@p.webshare.io:1080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for account, want := range map[string]string{"x01": "user-1", "x02": "user-2", "x100": "user-100"} {
+		u, err := url.Parse(globalSOCKS.ForAccount(account).URL())
+		if err != nil || u.Scheme != "socks5" || u.User.Username() != want {
+			t.Fatalf("global numbered SOCKS5 %s: got %v (%v), want %s", account, u, err, want)
+		}
+	}
+	customGlobal := globalSOCKS.ForAccount("alpha").URL()
+	if customGlobal != globalSOCKS.ForAccount("alpha").URL() || customGlobal == globalSOCKS.ForAccount("bravo").URL() {
+		t.Fatal("global numbered SOCKS5 custom account assignment not stable and distinct")
+	}
+
+	// Global -rotate on HTTP.
+	httpRotate, err := parseXProxy("http://user-rotate:pass@p.webshare.io:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for account, want := range map[string]string{"x01": "user-1", "x02": "user-2", "x100": "user-100"} {
+		u, err := url.Parse(httpRotate.ForAccount(account).URL())
+		if err != nil || u.Scheme != "http" || u.User.Username() != want {
+			t.Fatalf("HTTP global -rotate %s: got %v (%v), want %s", account, u, err, want)
+		}
+	}
+	customHTTPRotate := httpRotate.ForAccount("alpha").URL()
+	if strings.Contains(customHTTPRotate, "-rotate") || customHTTPRotate != httpRotate.ForAccount("alpha").URL() || customHTTPRotate == httpRotate.ForAccount("bravo").URL() {
+		t.Fatalf("HTTP global -rotate custom account not pinned deterministically: %s", customHTTPRotate)
+	}
+
+	// Country -rotate on SOCKS5 (and case-insensitive suffix).
+	socksCountryRotate, err := parseXProxy("socks5://user-us-rotate:pass@p.webshare.io:1080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for account, want := range map[string]string{"x01": "user-us-1", "x02": "user-us-2", "x100": "user-us-100"} {
+		u, err := url.Parse(socksCountryRotate.ForAccount(account).URL())
+		if err != nil || u.Scheme != "socks5" || u.User.Username() != want {
+			t.Fatalf("SOCKS5 country -rotate %s: got %v (%v), want %s", account, u, err, want)
+		}
+	}
+	upperRotate, err := parseXProxy("socks5://user-us-ROTATE:pass@p.webshare.io:1080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := url.Parse(upperRotate.ForAccount("x03").URL()); u.User.Username() != "user-us-3" {
+		t.Fatalf("case-insensitive -ROTATE not pinned: %v", u)
+	}
+	// Reddit -rotate uses distinct prefix hashing for custom IDs and r01..r100 for numbered IDs.
+	if u, _ := url.Parse(socksCountryRotate.ForRedditAccount("r05").URL()); u.User.Username() != "user-us-5" {
+		t.Fatalf("Reddit country -rotate r05: got %v", u)
+	}
+	if socksCountryRotate.ForAccount("shared-id").URL() == socksCountryRotate.ForRedditAccount("shared-id").URL() {
+		t.Fatal("X and Reddit -rotate custom hash collided for identical account ID")
+	}
+
+	// Non-Webshare proxies with -rotate or numbered suffixes stay unchanged.
+	nonWebshare, err := parseXProxy("http://user-rotate:pass@proxy.example:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nonWebshare.ForAccount("x01") != nonWebshare {
+		t.Fatal("non-Webshare HTTP -rotate proxy was modified")
+	}
+	nonWebshareSOCKS, err := parseXProxy("socks5://user-1:pass@proxy.example:1080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nonWebshareSOCKS.ForAccount("x02") != nonWebshareSOCKS {
+		t.Fatal("non-Webshare SOCKS5 proxy was modified")
 	}
 }
 

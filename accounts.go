@@ -114,9 +114,40 @@ func accountFilePath(dir string) string {
 // Account mutations are serialized independently of the running node's attempt
 // lock. No CLI operation cancels or reassigns a provider attempt.
 func accountsCommand(args []string, input io.Reader, output io.Writer) error {
-	return accountsCommandWithVerifiers(args, input, output, func(ctx context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
-		return worker.VerifyXSession(ctx, session)
-	}, verifyRedditAccountSession)
+	return accountsCommandWithVerifiers(args, input, output, nil, verifyRedditAccountSession)
+}
+
+// verifyXAccountSession routes X account verification through the node's
+// configured X egress proxy for accountID, never dialling session.Proxy from disk.
+func verifyXAccountSession(dir, accountID string) xSessionVerifier {
+	return func(ctx context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
+		proxyURL := config.XEgressProxyURL(dir, accountID)
+		forwardURL, closer, err := startXLoginForwardProxy(proxyURL)
+		if err != nil {
+			return worker.VerifiedXIdentity{}, err
+		}
+		if closer != nil {
+			defer closer.Close()
+		}
+		session.Proxy = ""
+		var opts []x.Option
+		if forwardURL != "" {
+			opts = append(opts, x.WithProxy(forwardURL))
+		}
+		return worker.VerifyXSession(ctx, session, opts...)
+	}
+}
+
+func normalizeOwnedXSession(raw []byte) ([]byte, error) {
+	var session x.Session
+	if err := json.Unmarshal(raw, &session); err != nil {
+		return nil, err
+	}
+	session.Proxy = ""
+	if strings.TrimSpace(session.UserAgent) == "" {
+		session.UserAgent = defaultXChromeUA
+	}
+	return json.Marshal(session)
 }
 
 // verifyRedditAccountSession adapts a saved sticky SOCKS5 proxy to the HTTP
@@ -190,17 +221,19 @@ func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writ
 	if err != nil && !os.IsNotExist(err) {
 		return errors.New("cannot read private account configuration")
 	}
-	if (args[0] == "reconnect" && len(args) == 3 && sessionAccountService(args[1])) || (args[0] == "reimport-x" && len(args) == 3) {
+	if (args[0] == "reconnect" && (len(args) == 3 || (len(args) == 4 && args[1] == "x_read" && args[3] == "--aged")) && sessionAccountService(args[1])) ||
+		(args[0] == "reimport-x" && (len(args) == 3 || (len(args) == 4 && args[3] == "--aged"))) {
 		profile := ""
 		if args[0] == "reimport-x" {
 			profile = args[1]
 		}
+		aged := len(args) == 4 && args[3] == "--aged"
 		lock.Close()
 		lock = nil
 		if args[1] == "reddit_read" {
 			return replaceRedditSession(dir, registry, args[2], input, output, verifyReddit)
 		}
-		return replaceXSession(dir, registry, args[2], profile, input, output, verify)
+		return replaceXSession(dir, registry, args[2], profile, aged, input, output, verify)
 	}
 	if args[0] == "list" && len(args) == 1 {
 		type item struct {
@@ -244,8 +277,16 @@ func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writ
 		}
 		return json.NewEncoder(output).Encode(map[string]string{"status": "updated"})
 	}
+	aged := false
+	if len(args) > 1 && args[len(args)-1] == "--aged" &&
+		((args[0] == "add" && len(args) == 6 && args[1] == "x_read") ||
+			(args[0] == "connect" && len(args) == 5 && args[1] == "x_read") ||
+			(args[0] == "import-x" && len(args) == 5)) {
+		aged = true
+		args = args[:len(args)-1]
+	}
 	if !((args[0] == "add" && len(args) == 5) || (args[0] == "connect" && len(args) == 4) || (args[0] == "import-x" && len(args) == 4)) {
-		return errors.New("usage: accounts list | browser-profiles | import-x PROFILE_ID ID CONCURRENCY | reimport-x PROFILE_ID ID | add SERVICE ID ABSOLUTE_PATH CONCURRENCY | connect SERVICE ID CONCURRENCY (credential JSON on protected stdin) | reconnect x_read|reddit_read ID (credential JSON on protected stdin) | remove SERVICE ID")
+		return errors.New("usage: accounts list | browser-profiles | import-x PROFILE_ID ID CONCURRENCY [--aged] | reimport-x PROFILE_ID ID [--aged] | add SERVICE ID ABSOLUTE_PATH CONCURRENCY [--aged] | connect SERVICE ID CONCURRENCY [--aged] (credential JSON on protected stdin) | reconnect x_read|reddit_read ID [--aged] (credential JSON on protected stdin) | remove SERVICE ID")
 	}
 	n, err := strconv.Atoi(args[len(args)-1])
 	if err != nil {
@@ -305,6 +346,14 @@ func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writ
 		if err != nil {
 			return err
 		}
+		if account.Service == "x_read" {
+			cleaned, cleanErr := normalizeOwnedXSession(raw)
+			clear(raw)
+			if cleanErr != nil {
+				return xAccountError(output, errors.New("invalid X session"))
+			}
+			raw = cleaned
+		}
 		defer clear(raw)
 		if err := localfs.WriteAtomic(credentialPath, raw, false); err != nil {
 			return errors.New("cannot save private account credentials")
@@ -324,7 +373,11 @@ func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writ
 		defer cancel()
 	}
 	if account.Service == "x_read" {
-		identity, err = verifyXCredential(verificationCtx, account.Path, verify)
+		verifier := verify
+		if verifier == nil {
+			verifier = verifyXAccountSession(dir, account.ID)
+		}
+		identity, err = verifyXCredential(verificationCtx, account.Path, verifier)
 		if err == nil {
 			err = verifyRegisteredXIdentities(verificationCtx, dir, registry, "", verify)
 		}
@@ -413,6 +466,11 @@ func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writ
 		return errors.New("cannot save private account configuration")
 	}
 	committed = true
+	if account.Service == "x_read" {
+		if err := enrollXAccountWarmup(dir, identity.ID, time.Now().UTC(), aged); err != nil {
+			return errors.New("cannot save private X warm-up state")
+		}
+	}
 	return json.NewEncoder(output).Encode(map[string]string{"status": "updated"})
 }
 
@@ -456,7 +514,7 @@ func readCredential(profile string, input io.Reader, output io.Writer) ([]byte, 
 
 // replaceXSession validates outside registry locks. The final commit compares
 // both registration and prior bytes; removal or another reconnect wins safely.
-func replaceXSession(dir string, registry accountFile, id, profile string, input io.Reader, output io.Writer, verify xSessionVerifier) error {
+func replaceXSession(dir string, registry accountFile, id, profile string, aged bool, input io.Reader, output io.Writer, verify xSessionVerifier) error {
 	var account *providerAccount
 	for i := range registry.Accounts {
 		if registry.Accounts[i].Service == "x_read" && registry.Accounts[i].ID == id {
@@ -484,6 +542,12 @@ func replaceXSession(dir string, registry accountFile, id, profile string, input
 	if err != nil {
 		return err
 	}
+	cleaned, cleanErr := normalizeOwnedXSession(raw)
+	clear(raw)
+	if cleanErr != nil {
+		return xAccountError(output, errors.New("invalid X session"))
+	}
+	raw = cleaned
 	defer clear(raw)
 	owner := opaqueLoginID()
 	if owner == "" {
@@ -496,7 +560,11 @@ func replaceXSession(dir string, registry accountFile, id, profile string, input
 	defer os.Remove(staging)
 	verificationCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	identity, err := verifyXCredential(verificationCtx, staging, verify)
+	verifier := verify
+	if verifier == nil {
+		verifier = verifyXAccountSession(dir, account.ID)
+	}
+	identity, err := verifyXCredential(verificationCtx, staging, verifier)
 	if err == nil && validXIdentity(previousIdentity) && identity.ID != previousIdentity.ID {
 		err = errXIdentityMismatch
 	}
@@ -559,6 +627,11 @@ func replaceXSession(dir string, registry accountFile, id, profile string, input
 	}
 	if err := localfs.WriteAtomic(account.Path, raw, true); err != nil {
 		return errors.New("cannot save private account credentials")
+	}
+	if aged {
+		if err := enrollXAccountWarmup(dir, identity.ID, time.Now().UTC(), true); err != nil {
+			return errors.New("cannot save private X warm-up state")
+		}
 	}
 	return json.NewEncoder(output).Encode(map[string]string{"status": "updated"})
 }

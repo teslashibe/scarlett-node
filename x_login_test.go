@@ -253,8 +253,8 @@ func TestInteractiveXReconnectKeepsPreviousSession(t *testing.T) {
 			saved, _ := readLocalFile(account.Path, 65536)
 			if mode == "verified_replacement" {
 				var session x.Session
-				if json.Unmarshal(saved, &session) != nil || session.Twid != "u%3D123" || session.Proxy != "http://localhost:8888" || session.UserAgent != "fixture Chrome" {
-					t.Fatal("verified browser affinity lost")
+				if json.Unmarshal(saved, &session) != nil || session.Twid != "u%3D123" || session.Proxy != "" || session.UserAgent != "fixture Chrome" {
+					t.Fatal("verified replacement session malformed or retained proxy on disk")
 				}
 				registry, _ := loadAccounts(accountFilePath(o.dir))
 				if len(registry.Accounts) != 1 || registry.Accounts[0].Concurrency != 2 {
