@@ -120,6 +120,10 @@ async fn run_with_policy(request: Request, trace: &Trace, read_policy: ReadPolic
     let max_recv = request.max_recv.unwrap_or(recv_limit).min(recv_limit);
     let started = Instant::now();
 
+    // Reach the provider first: presenting the token spends one attempt.
+    let tcp = trace.measure(Phase::XTcpConnect, async { dial::hostname(&host, 443, request.proxy.as_ref()).await.map_err(dial::Error::into_inner).context("public read host unreachable") }).await?;
+    tcp.set_nodelay(true)?;
+
     let (mut socket, traffic) = crate::control::connect_observed(&request.verifier, request.verifier_ca_file.as_deref(), request.plaintext_fixture, Some(trace)).await?;
     socket.write_all(format!("{}\n", request.token).as_bytes()).await?;
     let (driver, mut handle) = Session::new(socket.compat()).split();
@@ -127,8 +131,6 @@ async fn run_with_policy(request: Request, trace: &Trace, read_policy: ReadPolic
     let work = async {
         // TLSNotary commit includes its MPC preprocessing and verifier admission.
         let prover = trace.measure(Phase::OtReady, async { Ok::<_, anyhow::Error>(handle.new_prover(ProverConfig::builder().build()?)?.commit(MpcTlsConfig::builder().max_sent_data(raw.len()).max_recv_data(max_recv).build()?).await?) }).await?;
-        let tcp = trace.measure(Phase::XTcpConnect, async { dial::hostname(&host, 443, request.proxy.as_ref()).await.map_err(dial::Error::into_inner).context("public read host unreachable") }).await?;
-        tcp.set_nodelay(true)?;
         let end = Arc::new(End::default());
         let (mut tls, prover) = prover.connect(TlsClientConfig::builder().server_name(ServerName::Dns(host.clone().try_into()?)).root_store(RootCertStore::mozilla()).build()?, Server { tcp, end: end.clone() }.compat())?;
         let prover_task = tokio::spawn(prover.into_future());

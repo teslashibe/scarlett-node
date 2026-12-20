@@ -17,21 +17,23 @@ use crate::{
 
 pub const WWW_HOST: &str = "www.reddit.com";
 pub const OAUTH_HOST: &str = "oauth.reddit.com";
-pub const MAX_RECV: usize = 2 << 20;
+pub const MAX_RECV: usize = 5 << 20;
 // Count serialized bytes too. Control characters and quotes can make the
 // durable representation much larger than a decoded response.
-const MAX_ENCODED_EXCHANGE: usize = 5 << 19;
+const MAX_ENCODED_EXCHANGE: usize = 6 << 20;
 
-/// Even unsuccessful exchanges can be retained. Reserve space for the
-/// payload, every attempt, and the bounded receipt envelope (128-byte IDs,
-/// token, expiry, status, indices, counts and timings for at most 20 attempts).
+/// Reserve space for the payload, at most MAX_EXCHANGES fulfilled 200 bodies,
+/// any extra unfulfilled attempts (whose non-200 bodies are cleared), and the
+/// bounded receipt envelope.
 #[cfg(unix)]
 pub fn receipt_bound(payload_bytes: usize, attempts: usize) -> u64 {
-    (payload_bytes + attempts * MAX_ENCODED_EXCHANGE + (64 << 10)) as u64
+    let fulfilled = attempts.min(MAX_EXCHANGES);
+    let unfulfilled = attempts.saturating_sub(fulfilled);
+    (payload_bytes + fulfilled * MAX_ENCODED_EXCHANGE + unfulfilled * 1024 + (64 << 10)) as u64
 }
 const MAX_RECV_BODY: usize = MAX_RECV;
 const MAX_EXCHANGES: usize = 10;
-const MAX_ATTEMPTS: usize = 20;
+const MAX_ATTEMPTS: usize = 30;
 const MAX_SECRET: usize = 4096;
 const SECRET_COOKIES: [(&str, usize); 6] = [("token_v2", MAX_SECRET), ("reddit_session", MAX_SECRET), ("csrf_token", MAX_SECRET), ("loid", MAX_SECRET), ("session", MAX_SECRET), ("session_tracker", MAX_SECRET)];
 const FORBIDDEN_HEADERS: &[&str] = &["content-length", "transfer-encoding", "te", "trailer", "expect", "upgrade", "x-http-method-override", "x-http-method", "x-method-override", "x-original-url", "x-rewrite-url"];
@@ -294,10 +296,11 @@ fn matches(spec: &Spec, cursors: Option<&[String]>, got: &ReadRequest) -> Result
         return Ok(false);
     }
     let alternatives = html_alternatives(spec)?;
-    if spec.operation != got.operation && !(spec.operation == POST_INFO && got.operation == POST_COMMENTS && alternatives.contains(&got.target)) {
+    let comment_redirect = canonical_comment_html_matches(spec, &got.target)?;
+    if spec.operation != got.operation && !(spec.operation == POST_INFO && got.operation == POST_COMMENTS && (alternatives.contains(&got.target) || comment_redirect)) {
         return Ok(false);
     }
-    if spec.target == got.target {
+    if spec.target == got.target || comment_redirect {
         return Ok(true);
     }
     let Some(cursors) = cursors else {
@@ -305,6 +308,43 @@ fn matches(spec: &Spec, cursors: Option<&[String]>, got: &ReadRequest) -> Result
     };
     let (base, cursor) = strip_cursor(&got.target)?;
     Ok((base == spec.target || alternatives.contains(&base)) && cursor.is_some_and(|cursor| cursors.iter().any(|known| known == &cursor)))
+}
+
+fn canonical_comment_html_matches(spec: &Spec, got_target: &str) -> Result<bool> {
+    if spec.host != WWW_HOST || spec.cursor_from.is_some() {
+        return Ok(false);
+    }
+    let (spec_path, _) = spec.target.split_once('?').unwrap_or((spec.target.as_str(), ""));
+    let (want_post, want_query) = match spec.operation.as_str() {
+        POST_INFO if spec_path == "/api/info" => {
+            let id = required_param(&spec.target, "id").context("post_info has no id")?;
+            (id.trim_start_matches("t3_").to_owned(), BTreeMap::new())
+        }
+        POST_COMMENTS if valid_comments_path(spec_path) && !spec_path.contains("/_/") => {
+            let post = spec_path.strip_prefix("/comments/").and_then(|rest| rest.strip_suffix(".json")).expect("comments JSON path");
+            let mut q = query_map(&spec.target)?;
+            q.remove("raw_json");
+            (post.to_owned(), q)
+        }
+        _ => return Ok(false),
+    };
+    let (got_path, _) = got_target.split_once('?').unwrap_or((got_target, ""));
+    let Some(post) = canonical_post_permalink_id(got_path) else {
+        return Ok(false);
+    };
+    if post != want_post {
+        return Ok(false);
+    }
+    Ok(format_target(got_path, &want_query) == got_target)
+}
+
+fn canonical_post_permalink_id(path: &str) -> Option<&str> {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.as_slice() {
+        ["", "r", sub, "comments", post, ""] if valid_path_segment(sub) && valid_id(post) => Some(post),
+        ["", "r", sub, "comments", post, slug, ""] if valid_path_segment(sub) && valid_id(post) && slug != &"comment" && valid_path_segment(slug) => Some(post),
+        _ => None,
+    }
 }
 
 /// Exact HTML fallbacks reddit-go derives from a pinned JSON read. A listing's
@@ -402,7 +442,13 @@ pub fn check(server_name: &str, sent: &[u8], sent_hidden: &[Range<usize>], recei
         bail!("Reddit response is too large");
     }
     // Persist only the decoded body. Response headers can carry session cookies.
-    let (status, body) = xpolicy::response_body_limit(received, MAX_RECV_BODY)?;
+    // Non-200 responses (such as 301 permalink redirects or 403 refusals before
+    // HTML fallback) never contribute fulfilled data or cursors, so omit their
+    // HTML bodies from the durable receipt.
+    let (status, mut body) = xpolicy::response_body_limit(received, MAX_RECV_BODY)?;
+    if status != 200 {
+        body.clear();
+    }
     let exchange = exchange_for(request, status, body);
     if serde_json::to_vec(&exchange)?.len() > MAX_ENCODED_EXCHANGE {
         bail!("Reddit exchange exceeds its receipt budget");
@@ -516,6 +562,9 @@ fn valid_comments_path(path: &str) -> bool {
 fn valid_comments_html_path(path: &str) -> bool {
     if let Some(post) = path.strip_prefix("/comments/").and_then(|rest| rest.strip_suffix('/')) {
         return valid_id(post);
+    }
+    if canonical_post_permalink_id(path).is_some() {
+        return true;
     }
     // A comment continuation keeps the post id and ends in /comment/<id>/.
     let parts: Vec<&str> = path.split('/').collect();
@@ -842,10 +891,14 @@ mod tests {
 
         let post = spec(WWW_HOST, "/api/info?id=t3_post&raw_json=1", None);
         let html_post = exchange_for(check_request(&raw(WWW_HOST, "/comments/post/"), &[]).unwrap(), 200, "<shreddit-post id=\"t3_post\">".into());
-        assert_eq!(assign(&[post], &[], &html_post).unwrap(), 0);
+        assert_eq!(assign(&[post.clone()], &[], &html_post).unwrap(), 0);
+        let canonical_post = exchange_for(check_request(&raw(WWW_HOST, "/r/ChatGPT/comments/post/some_slug/"), &[]).unwrap(), 200, "<shreddit-post id=\"t3_post\">".into());
+        assert_eq!(assign(&[post], &[], &canonical_post).unwrap(), 0);
         let comments = spec(WWW_HOST, "/comments/post.json?limit=2&raw_json=1&sort=old", None);
         let html_comments = exchange_for(check_request(&raw(WWW_HOST, "/comments/post/?limit=2&sort=old"), &[]).unwrap(), 200, "<html>comments</html>".into());
-        assert_eq!(assign(&[comments], &[], &html_comments).unwrap(), 0);
+        assert_eq!(assign(&[comments.clone()], &[], &html_comments).unwrap(), 0);
+        let canonical_comments = exchange_for(check_request(&raw(WWW_HOST, "/r/ChatGPT/comments/post/some_slug/?limit=2&sort=old"), &[]).unwrap(), 200, "<html>comments</html>".into());
+        assert_eq!(assign(&[comments], &[], &canonical_comments).unwrap(), 0);
 
         let listing = spec(WWW_HOST, "/r/rust/hot.json?limit=2&raw_json=1", None);
         let chained = spec(WWW_HOST, &listing.target, Some(0));
@@ -885,7 +938,7 @@ mod tests {
     fn bounds_wire_bytes_and_escaped_exchange_bytes() {
         let sent = raw(WWW_HOST, "/search.json?q=x&raw_json=1");
         assert!(check(WWW_HOST, &sent, &[], &response(&"x".repeat(MAX_RECV)), &[]).is_err());
-        let escaped = response(&"\x01".repeat(512 << 10));
+        let escaped = response(&"\x01".repeat(1200 << 10));
         assert!(escaped.len() < MAX_RECV);
         assert!(check(WWW_HOST, &sent, &[], &escaped, &[]).is_err());
         assert!(check(WWW_HOST, &sent, &[], &response(&"x".repeat(MAX_RECV - 256)), &[]).is_ok());

@@ -28,6 +28,6 @@
   },
   "policy_reference": "reddit-public-v1",
   "source_module": "github.com/teslashibe/reddit-go",
-  "source_version": "b6cf7f1c693c5ad929ff5cd7c26acbabe28ce534",
+  "source_version": "bf601314fccf29f7d359e8afb5dfb0aef3709d62",
   "version": "node-v2"
 }

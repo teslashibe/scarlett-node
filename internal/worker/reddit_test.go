@@ -91,7 +91,7 @@ func TestRedditPublicOperations(t *testing.T) {
 			var calls atomic.Int32
 			proof := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls.Add(1)
-				if req.URL.Host != "www.reddit.com" || req.Method != http.MethodGet || req.Header.Get("Authorization") != "Bearer synthetic-token" || !strings.Contains(req.Header.Get("Cookie"), "synthetic-cookie") {
+				if req.URL.Host != "www.reddit.com" || req.Method != http.MethodGet || req.Header.Get("Authorization") != "" || !strings.Contains(req.Header.Get("Cookie"), "synthetic-cookie") {
 					t.Error("wrong Reddit request or missing pinned session", req.URL.String(), req.Header)
 				}
 				return redditSuccess(request, req), nil
@@ -181,7 +181,7 @@ func TestRedditCursorChains(t *testing.T) {
 	}
 }
 
-func TestRedditRefusalStopsEveryOperation(t *testing.T) {
+func TestRedditHTMLFallbackAndDoubleRefusal(t *testing.T) {
 	for _, request := range []coordinator.RedditRequest{
 		{Operation: "search", Query: "bitcoin", Limit: 25},
 		{Operation: "subreddit_search", Subreddit: "golang", Query: "proof", Limit: 25},
@@ -190,30 +190,77 @@ func TestRedditRefusalStopsEveryOperation(t *testing.T) {
 		{Operation: "post_comments", PostID: "abc", Sort: "old", Limit: 2, Depth: 4},
 	} {
 		t.Run(request.Operation, func(t *testing.T) {
+			// 1. JSON 403 falls back to HTML (including 301 canonical permalink redirect on post/comments).
 			c, l, plan := redditFixture(t, request)
+			plan.MaxAttempts = 3
+			l.RedditPayload, _ = json.Marshal(plan)
 			var calls atomic.Int32
 			proof := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if calls.Add(1) != 1 || req.URL.RequestURI() != plan.Exchanges[0].Target {
-					t.Error("unexpected request after refusal")
+				n := calls.Add(1)
+				if n == 1 {
+					if req.URL.RequestURI() != plan.Exchanges[0].Target {
+						t.Errorf("unexpected initial target %s", req.URL.RequestURI())
+					}
+					return xResponse(req, 403, "forbidden"), nil
+				}
+				if (request.Operation == "post_info" || request.Operation == "post_comments") && n == 2 {
+					resp := xResponse(req, 301, "")
+					q := ""
+					if req.URL.RawQuery != "" {
+						q = "?" + req.URL.RawQuery
+					}
+					resp.Header.Set("Location", "https://www.reddit.com/r/golang/comments/abc/synthetic_post/"+q)
+					return resp, nil
+				}
+				return redditSuccess(request, req), nil
+			})
+			wantCalls := int32(2)
+			if request.Operation == "post_info" || request.Operation == "post_comments" {
+				wantCalls = 3
+			}
+			if code := redditRun(c, l, proof); code != "" || calls.Load() != wantCalls {
+				t.Fatal("HTML fallback failed", code, calls.Load(), "want", wantCalls)
+			}
+
+			// 2. Refusal on both JSON and HTML stops cleanly without extra requests.
+			calls.Store(0)
+			proof = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if calls.Add(1) > 2 {
+					t.Error("unexpected request after HTML refusal")
 				}
 				return xResponse(req, 403, "forbidden"), nil
 			})
-			if code := redditRun(c, l, proof); code == "" || calls.Load() != 1 {
-				t.Fatal("provider refusal must stop this read", code, calls.Load())
+			if code := redditRun(c, l, proof); code != "reddit_request_failed" || calls.Load() != 2 {
+				t.Fatal("double provider refusal must stop this read", code, calls.Load())
 			}
 		})
 	}
 }
 
-func TestRedditJSONRetryAndCursorTerminationFailClosed(t *testing.T) {
+func TestReddit502RetryAndCursorTermination(t *testing.T) {
+	// 1. Transient 502 auto-retries and succeeds within the plan's attempt budget.
 	c, l, plan := redditFixture(t, coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 2})
+	plan.MaxAttempts = 3
+	l.RedditPayload, _ = json.Marshal(plan)
 	var calls atomic.Int32
 	proof := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		calls.Add(1)
-		return xResponse(req, 500, `temporary`), nil
+		if calls.Add(1) == 1 {
+			return xResponse(req, 502, `Bad Gateway`), nil
+		}
+		return redditSuccess(*l.RedditRequest, req), nil
 	})
-	if code := redditRun(c, l, proof); code != "invalid_lease" || calls.Load() != 1 {
-		t.Fatal("JSON retry escaped the proof plan", code, calls.Load())
+	if code := redditRun(c, l, proof); code != "" || calls.Load() != 2 {
+		t.Fatal("502 auto-retry failed", code, calls.Load())
+	}
+
+	// 2. Persistent 5xx stops at max_attempts as reddit_request_failed, never invalid_lease.
+	calls.Store(0)
+	proof = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return xResponse(req, 502, `Bad Gateway`), nil
+	})
+	if code := redditRun(c, l, proof); code != "reddit_request_failed" || calls.Load() != 3 {
+		t.Fatal("persistent 502 misclassified", code, calls.Load())
 	}
 
 	c, l, plan = redditFixture(t, coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 2})
@@ -477,13 +524,13 @@ func TestRedditCommentHealthMatchesFocalPost(t *testing.T) {
 	body := redditComments(`{"kind":"t1","data":{"id":"top","link_id":"t3_abc","replies":{"kind":"Listing","data":{"children":[{"kind":"t1","data":{"id":"reply","link_id":"t3_abc","parent_id":"t1_top"}}]}}}}`)
 	for _, tc := range []struct {
 		name, body, code string
-		status           int
+		status, calls    int
 	}{
-		{"replies", body, "", 200},
-		{"empty", redditComments(""), "", 200},
-		{"wrong post", strings.Replace(body, `"id":"abc"`, `"id":"other"`, 1), "reddit_incomplete", 200},
-		{"unrelated reply", strings.Replace(body, `"id":"reply","link_id":"t3_abc"`, `"id":"reply","link_id":"t3_other"`, 1), "reddit_incomplete", 200},
-		{"denied", "Forbidden", "reddit_request_failed", 403},
+		{"replies", body, "", 200, 1},
+		{"empty", redditComments(""), "", 200, 1},
+		{"wrong post", strings.Replace(body, `"id":"abc"`, `"id":"other"`, 1), "reddit_incomplete", 200, 1},
+		{"unrelated reply", strings.Replace(body, `"id":"reply","link_id":"t3_abc"`, `"id":"reply","link_id":"t3_other"`, 1), "reddit_incomplete", 200, 1},
+		{"denied", "Forbidden", "reddit_request_failed", 403, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, l, _ := redditFixture(t, request)
@@ -504,7 +551,7 @@ func TestRedditCommentHealthMatchesFocalPost(t *testing.T) {
 				}
 				return res, nil
 			}))
-			if calls != 1 || observations != 1 || code != tc.code {
+			if calls != tc.calls || observations != 1 || code != tc.code {
 				t.Fatalf("calls %d observations %d code %q", calls, observations, code)
 			}
 			if tc.status == 403 && wait != 30*time.Minute || tc.status != 403 && wait != 0 {
@@ -521,4 +568,46 @@ func TestRedditRetryAfter(t *testing.T) {
 			t.Errorf("got %v want %v", got, want)
 		}
 	}
+}
+
+func TestRedditHTMLFallbackAndProxy502Classification(t *testing.T) {
+	t.Run("post_info_json_403_falls_back_to_canonical_html", func(t *testing.T) {
+		request := coordinator.RedditRequest{Operation: "post_info", PostID: "abc"}
+		c, l, plan := redditFixture(t, request)
+		plan.MaxAttempts = 3
+		l.RedditPayload, _ = json.Marshal(plan)
+		var paths []string
+		proof := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			paths = append(paths, req.URL.RequestURI())
+			switch req.URL.Path {
+			case "/api/info":
+				return xResponse(req, 403, "Blocked"), nil
+			case "/comments/abc/":
+				res := xResponse(req, 301, "")
+				res.Header.Set("Location", "https://www.reddit.com/r/golang/comments/abc/post/")
+				return res, nil
+			case "/r/golang/comments/abc/post/":
+				return xResponse(req, 200, redditHTMLPost()), nil
+			default:
+				t.Fatalf("unexpected path %s", req.URL.Path)
+				return nil, nil
+			}
+		})
+		if code := redditRun(c, l, proof); code != "" || len(paths) != 3 {
+			t.Fatalf("code=%q paths=%v", code, paths)
+		}
+	})
+
+	t.Run("proxy_502_exhausted_reports_reddit_request_failed_without_spending_verifier_budget", func(t *testing.T) {
+		request := coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 25}
+		c, l, _ := redditFixture(t, request) // MaxAttempts == 2, yet pre-verifier proxy 502 gets all 3 retries
+		var calls atomic.Int32
+		proof := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return nil, errors.New("reddit prover failed: egress proxy returned HTTP/1.1 502 Bad Gateway")
+		})
+		if code := redditRun(c, l, proof); code != "reddit_request_failed" || calls.Load() != 3 {
+			t.Fatalf("code=%q calls=%d", code, calls.Load())
+		}
+	})
 }

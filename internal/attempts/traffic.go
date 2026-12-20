@@ -9,11 +9,10 @@ import (
 
 const MaxProofBytes uint64 = 1 << 40
 
-// MaxProofSamples bounds the helper runs one attempt records: ten Reddit
-// logical reads with a JSON and derived HTML attempt each (20), ten X pages,
-// or a web page with up to five redirects (six hops). A plan with more helper
-// runs than this fails its first reservation, and so never runs.
-const MaxProofSamples = 20
+// MaxProofSamples bounds the helper runs one attempt records: up to ten Reddit
+// logical reads with JSON, HTML fallback, redirect or gateway retry attempts
+// (30), ten X pages, or a web page with up to five redirects (six hops).
+const MaxProofSamples = 30
 
 // ProofTraffic is private operational telemetry, never proof or billing evidence.
 // The enclosing immutable journal identity binds it to one accepted node attempt.

@@ -272,14 +272,17 @@ func (m *Client) doRequestAcceptClient(ctx context.Context, method, rawURL strin
 	}
 
 	req.Header.Set("User-Agent", m.userAgent)
-	// www.reddit.com endpoints (poststats, signed-out feeds) reject
-	// bearer-only requests with a login redirect — they need the
-	// real cookie set instead. OAuth + matrix endpoints accept the
-	// bearer alone, so we attach both opportunistically and let the
-	// server pick. Stripping the bearer for www.reddit.com isn't
-	// required (it just gets ignored), so we keep the code simple.
-	if m.token != "" {
-		req.Header.Set("Authorization", "Bearer "+m.token)
+	// www.reddit.com uses session cookies and its Fastly WAF blocks JSON reads
+	// that carry an Authorization: Bearer header. Only attach the bearer token
+	// on OAuth and Matrix API hosts.
+	token := m.token
+	m.nativeTokenMu.RLock()
+	if m.nativeToken != "" {
+		token = m.nativeToken
+	}
+	m.nativeTokenMu.RUnlock()
+	if token != "" && !strings.HasPrefix(rawURL, wwwBaseURL) {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	// Send session cookies to both www.reddit.com AND oauth.reddit.com.
 	// Reddit's web-session token (minted via /svc/shreddit/token) is
@@ -406,6 +409,9 @@ func transientReadError(err error) bool {
 	for _, marker := range []string{
 		"connection refused", "connection reset", "broken pipe",
 		"server misbehaving", "tls handshake timeout",
+		"bad gateway", "service unavailable", "gateway timeout",
+		"proxyconnect", "socks connect", "general socks server failure",
+		"socks5 proxy refused the tunnel", "egress proxy",
 	} {
 		if strings.Contains(message, marker) {
 			return true
@@ -519,9 +525,6 @@ func (m *Client) webGet(path string) ([]byte, error) {
 	}
 	req.Header.Set("User-Agent", m.userAgent)
 	req.Header.Set("Cookie", m.cookieHeader)
-	if m.token != "" {
-		req.Header.Set("Authorization", "Bearer "+m.token)
-	}
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9")
 	// Match the rate-limit gap so we don't burst www.reddit.com — it
 	// shares quota in practice with oauth.reddit.com.
