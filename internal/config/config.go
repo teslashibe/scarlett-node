@@ -101,7 +101,7 @@ type Config struct {
 	// XEgressProxy, when set, is the rotating HTTP CONNECT or SOCKS5 proxy every
 	// X read uses: the node's own X API calls (validation, bootstrap, refresh)
 	// and the prover's connection to x.com both tunnel through it
-	// (SCARLETT_X_EGRESS_PROXY), such as a rotating US residential proxy so X
+	// (SCARLETT_X_EGRESS_PROXY), such as a rotating global residential proxy so X
 	// sees the proxy's addresses instead of this machine's. X accounts share
 	// this pool; only Reddit sessions receive per-account sticky endpoints.
 	// Credentials stay on this node and never enter a lease or report.
@@ -715,7 +715,7 @@ func (p *WebProxy) URL() string {
 }
 
 // ForAccount passes the configured X proxy through unchanged. X uses a
-// rotating US residential pool; unlike Reddit, accounts do not require one
+// rotating global residential pool; unlike Reddit, accounts do not require one
 // sticky exit endpoint. Reddit's ForRedditAccount remains per-account sticky.
 func (p *WebProxy) ForAccount(accountID string) *WebProxy {
 	return p

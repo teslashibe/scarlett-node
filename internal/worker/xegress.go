@@ -36,7 +36,7 @@ func xProxyFor(p *config.WebProxy, accountID string) *xProxyInput {
 }
 
 // xEgressTransport dials every unproven X request (session validation,
-// bootstrap pages, main.js) through the operator's rotating US X egress proxy.
+// bootstrap pages, main.js) through the operator's rotating global X egress proxy.
 // The proxy itself chooses each exit address.
 func xEgressTransport(p *config.WebProxy, accountID string) http.RoundTripper {
 	if p == nil {
