@@ -59,6 +59,7 @@ func (t RedditTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	r.Close = true
 	r.Header.Set("Accept-Encoding", "gzip")
+	deduplicateRedditCookies(r.Header)
 	exchange := xExchange(req.Context())
 	if exchange == 0 {
 		exchange = 1
@@ -278,4 +279,47 @@ func isHexByte(b byte) bool {
 func exactlyOneQuery(req *http.Request, name string, nonempty bool) bool {
 	values, ok := req.URL.Query()[name]
 	return ok && len(values) == 1 && (!nonempty || values[0] != "")
+}
+
+// deduplicateRedditCookies collapses multiple Cookie lines or duplicate cookie
+// names (for example when http.CookieJar appends a rotated session_tracker or
+// loid from an earlier page's Set-Cookie alongside the session's initial
+// Cookie header) into one Cookie header with each name appearing once, keeping
+// the latest value so secret_spans never sees duplicate secret cookies.
+func deduplicateRedditCookies(h http.Header) {
+	lines := h.Values("Cookie")
+	if len(lines) == 0 {
+		return
+	}
+	var order []string
+	values := make(map[string]string)
+	for _, line := range lines {
+		for _, part := range strings.Split(line, ";") {
+			pair := strings.TrimSpace(part)
+			if pair == "" {
+				continue
+			}
+			eq := strings.IndexByte(pair, '=')
+			if eq <= 0 {
+				continue
+			}
+			name, val := strings.TrimSpace(pair[:eq]), pair[eq+1:]
+			if name == "" {
+				continue
+			}
+			if _, seen := values[name]; !seen {
+				order = append(order, name)
+			}
+			values[name] = val
+		}
+	}
+	if len(order) == 0 {
+		h.Del("Cookie")
+		return
+	}
+	out := make([]string, 0, len(order))
+	for _, name := range order {
+		out = append(out, name+"="+values[name])
+	}
+	h.Set("Cookie", strings.Join(out, "; "))
 }

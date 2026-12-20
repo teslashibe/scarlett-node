@@ -476,6 +476,31 @@ class SmokeEvidenceGateTests(unittest.TestCase):
             with self.subTest(evidence=evidence):
                 self.assertIn('one pinned self-signed certificate', self.smoke(evidence))
 
+    def test_stage_disk_image_retries_transient_hdiutil_failure_with_explicit_hfs_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dmg = Path(folder) / 'retry.dmg'
+            attempts = []
+
+            def flaky(args, timeout=60):
+                if Path(args[0]).name == 'ditto':
+                    Path(args[2]).mkdir(parents=True)
+                    (Path(args[2]) / 'payload').write_bytes(b'x' * 4096)
+                    return '', ''
+                if Path(args[0]).name == 'hdiutil':
+                    attempts.append(list(args))
+                    if len(attempts) < 3:
+                        err = signing.NativeOperationError('Native release operation failed: hdiutil (exit 1)')
+                        raise err
+                    Path(args[-1]).write_bytes(b'synthetic dmg')
+                return '', ''
+
+            with patch.object(signing, 'run', side_effect=flaky), patch.object(signing.time, 'sleep'):
+                signing.stage_disk_image(Path(folder) / 'Scarlett Node.app', dmg, folder)
+            self.assertEqual(len(attempts), 3)
+            self.assertIn('HFS+', attempts[-1])
+            self.assertIn('-size', attempts[-1])
+            self.assertTrue(dmg.is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

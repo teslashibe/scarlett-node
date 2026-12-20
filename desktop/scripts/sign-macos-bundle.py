@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import signing_identities  # noqa: E402
@@ -303,6 +304,17 @@ def check_bundle(app):
     run([sys.executable, str(Path(__file__).with_name('check-complete-bundle.py')), str(app / 'Contents' / 'MacOS'), str(app / 'Contents' / 'Resources')], timeout=90)
 
 
+def staged_bytes(root):
+    total = 0
+    for dirpath, _, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in filenames:
+            candidate = base / name
+            if not candidate.is_symlink():
+                total += candidate.stat().st_size
+    return total
+
+
 @release_phase('dmg')
 def stage_disk_image(app, dmg, folder):
     stage = Path(folder) / 'disk'
@@ -311,7 +323,17 @@ def stage_disk_image(app, dmg, folder):
     # drag-to-Applications shortcut in the disk image, outside the app.
     run(['/usr/bin/ditto', str(app), str(stage / 'Scarlett Node.app')], timeout=180)
     (stage / 'Applications').symlink_to('/Applications')
-    run(['/usr/bin/hdiutil', 'create', '-srcfolder', str(stage), '-volname', 'Scarlett Node', '-format', 'UDZO', str(dmg)], timeout=180)
+    size_arg = '%dm' % max(256, staged_bytes(stage) // (1024 * 1024) + 256)
+    for attempt in range(5):
+        dmg.unlink(missing_ok=True)
+        try:
+            run(['/usr/bin/hdiutil', 'create', '-srcfolder', str(stage), '-volname', 'Scarlett Node',
+                 '-fs', 'HFS+', '-size', size_arg, '-format', 'UDZO', str(dmg)], timeout=240)
+            return
+        except NativeOperationError:
+            if attempt == 4:
+                raise
+            time.sleep(3)
 
 
 def developer_id_release(app, dmg):

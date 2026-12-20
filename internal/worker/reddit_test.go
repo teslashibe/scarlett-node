@@ -610,4 +610,14 @@ func TestRedditHTMLFallbackAndProxy502Classification(t *testing.T) {
 			t.Fatalf("code=%q calls=%d", code, calls.Load())
 		}
 	})
+
+	t.Run("deduplicate_reddit_cookies_collapses_rotated_cookiejar_duplicates", func(t *testing.T) {
+		h := http.Header{}
+		h.Add("Cookie", "token_v2=tok; reddit_session=sess; session_tracker=old_tracker; edgebucket=pub")
+		h.Add("Cookie", "session_tracker=new_tracker; loid=new_loid")
+		deduplicateRedditCookies(h)
+		if got := h.Values("Cookie"); len(got) != 1 || got[0] != "token_v2=tok; reddit_session=sess; session_tracker=new_tracker; edgebucket=pub; loid=new_loid" {
+			t.Fatalf("deduplicated Cookie = %q", got)
+		}
+	})
 }
