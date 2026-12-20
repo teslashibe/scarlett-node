@@ -1,4 +1,5 @@
 import { MailTmMailbox } from "../email/mailtm.js";
+import { createTextVerifiedPhone } from "../phone/textverified.js";
 import { credentialSubmission, currentLoginBudget, loginSleep } from "../runtime/login-budget.js";
 import { advanceSignupState, randomSignupDetails, redditSignupCookies, SIGNUP_SELECTORS, xSignupCookies } from "./state.js";
 
@@ -58,13 +59,14 @@ async function cookies(context, platform) {
   return platform === "x" ? xSignupCookies(all) : redditSignupCookies(all);
 }
 
-async function success(page, context, platform) {
+async function success(page, context, platform, metadata = {}) {
   const map = await cookies(context, platform);
   if (!map) return null;
   const userAgent = await page.evaluate(() => navigator.userAgent).catch(() => "");
   return {
     ok: true,
     finalUrl: page.url(),
+    ...metadata,
     cookies: map,
     session: platform === "x"
       ? { auth_token: map.auth_token, ct0: map.ct0, user_agent: userAgent }
@@ -112,9 +114,10 @@ async function injectCaptcha(page, token) {
 }
 
 export class AccountSignup {
-  constructor({ openSession, mailFactory = MailTmMailbox.create, solveRedditCaptcha, clearPreloginCaptcha, applySolverCookies }) {
+  constructor({ openSession, mailFactory = MailTmMailbox.create, phoneFactory = createTextVerifiedPhone, solveRedditCaptcha, clearPreloginCaptcha, applySolverCookies }) {
     this.openSession = openSession;
     this.mailFactory = mailFactory;
+    this.phoneFactory = phoneFactory;
     this.solveRedditCaptcha = solveRedditCaptcha;
     this.clearPreloginCaptcha = clearPreloginCaptcha;
     this.applySolverCookies = applySolverCookies;
@@ -123,97 +126,61 @@ export class AccountSignup {
   async signup(platform, input, proxyUrl, profileKey, signal) {
     if (!proxyUrl) throw new Error("sticky proxy is required for signup");
     const details = randomSignupDetails();
+    if (platform === "x") return this.#x({ details, input, proxyUrl, profileKey });
     const mailbox = await this.mailFactory({
       proxyUrl,
       signal: currentLoginBudget()?.signal || signal,
       sleep: loginSleep,
     });
-    if (platform === "x") return this.#x({ details, mailbox, proxyUrl, profileKey });
     if (platform === "reddit") return this.#reddit({ details, mailbox, proxyUrl, profileKey });
     throw new Error("unsupported signup platform");
   }
 
-  async #x({ details, mailbox, proxyUrl, profileKey }) {
+  async #x({ details, input, proxyUrl, profileKey }) {
     let state = advanceSignupState("start", "form");
     const session = await this.openSession({ proxyUrl, profileKey, stealth: true });
     const { context, page, close } = session;
     try {
+      await page.goto("https://api.ipify.org", { waitUntil: "domcontentloaded", timeout: timeout(30_000) });
+      const signupEgressIP = (await page.locator("body").innerText().catch(() => "")).trim();
+      if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(signupEgressIP)) throw new Error("signup public egress check failed");
+      const phone = await this.phoneFactory({ context, input });
       await page.goto("https://x.com/i/flow/signup", { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
-      await button(page, [/^accept all cookies$/i, /^accept all$/i]);
-      await button(page, [/^use email instead$/i, /^sign up with email$/i, /^create account$/i]);
-      let name;
-      let email;
-      let emailEntered = false;
-      for (let load = 0; load < 2; load++) {
-        name = await field(page, SIGNUP_SELECTORS.x.name, 1000);
-        email = await field(page, SIGNUP_SELECTORS.x.email, 30_000);
-        if (email) {
-          if (!name && !emailEntered) {
-            await type(email, mailbox.address);
-            emailEntered = true;
-            await button(page, NEXT, { required: true });
-            name = await field(page, SIGNUP_SELECTORS.x.name, 30_000);
-          }
-          if (name) break;
-          if (emailEntered) return failure(page, "x", "signup_form_unavailable");
-        }
-        if (load === 0) {
-          await page.reload({ waitUntil: "domcontentloaded", timeout: timeout(30_000) }).catch(() => {});
-          await button(page, [/^use email instead$/i, /^sign up with email$/i, /^create account$/i]);
-        }
-      }
-      if (!name) return failure(page, "x", "signup_form_unavailable");
+      if (!await button(page, [/^continue with phone$/i], { required: true })) return failure(page, "x", "signup_form_unavailable");
+      const phoneField = await field(page, 'input[type="tel"], input[name="phone"], input[name="phone_number"]', 30_000);
+      if (!phoneField) return failure(page, "x", "signup_form_unavailable");
+      await type(phoneField, phone.phoneNumber);
+      await button(page, NEXT, { required: true, charge: true });
+      state = advanceSignupState(state, "submitted");
+
+      const otp = await field(page, SIGNUP_SELECTORS.x.otp, 30_000);
+      if (!otp) return failure(page, "x", "verification_failed");
+      const verification = await phone.waitForVerification("x", { timeoutMs: timeout(90_000) });
+      await type(otp, verification.code);
+      await button(page, NEXT);
+      state = advanceSignupState(state, "submitted");
+      await button(page, [/^create a new account$/i]);
+
+      const name = await field(page, SIGNUP_SELECTORS.x.name, 30_000);
+      const username = await field(page, 'input[name="username"], input[autocomplete="username"]', 1000);
+      const password = await field(page, SIGNUP_SELECTORS.x.password, 1000);
+      if (!name || !username || !password) return failure(page, "x", "signup_form_unavailable");
       await type(name, details.name);
-      if (!emailEntered) {
-        email = await field(page, SIGNUP_SELECTORS.x.email, 1000);
-        if (!email) return failure(page, "x", "signup_form_unavailable");
-        await type(email, mailbox.address);
-      }
-      if (!await selectDOB(page, details)) return failure(page, "x", "signup_form_unavailable");
+      await type(username, details.username);
+      await type(password, details.password);
+      await page.locator("form").evaluate(form => form.requestSubmit());
+      state = advanceSignupState(state, "submitted");
 
-      let created = false;
-      for (let attempt = 0; attempt < 3 && !created; attempt++) {
-        if (await button(page, SIGN_UP, { charge: true })) {
-          created = true;
-          state = advanceSignupState(state, "submitted");
-          break;
-        }
-        if (!await button(page, NEXT)) break;
-        await loginSleep(700);
-        if (await field(page, SIGNUP_SELECTORS.x.otp, 1)) break;
-      }
-      if (!created && !await field(page, SIGNUP_SELECTORS.x.otp, 1)) {
-        if (!await button(page, SIGN_UP, { required: true, charge: true })) return failure(page, "x");
-        created = true;
-        state = advanceSignupState(state, "submitted");
-      }
-
-      let password = await field(page, SIGNUP_SELECTORS.x.password, 1500);
-      if (!password) {
-        const otp = await field(page, SIGNUP_SELECTORS.x.otp, 30_000);
-        if (otp || state === "verification") {
-          const verification = await mailbox.waitForVerification("x", { timeoutMs: timeout(90_000) });
-          if (verification.url) {
-            await page.goto(verification.url, { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
-          } else {
-            const codeField = await field(page, SIGNUP_SELECTORS.x.otp, 5000);
-            if (!codeField) return failure(page, "x", "verification_failed");
-            await type(codeField, verification.code);
-            await button(page, VERIFY, { required: true, charge: true });
-            state = advanceSignupState(state, "submitted");
-          }
-        }
-        password = await field(page, SIGNUP_SELECTORS.x.password, 30_000);
-      }
-      if (password) {
-        await type(password, details.password);
-        await button(page, NEXT, { required: true, charge: true });
-        state = advanceSignupState(state, "submitted");
-      }
+      await button(page, [/^Technology$/i]);
+      await button(page, [/^Science$/i]);
+      await button(page, [/^Business & Finance$/i]);
+      await button(page, NEXT, { required: true });
+      await button(page, NEXT);
+      await button(page, NEXT);
 
       const deadline = Date.now() + timeout(45_000);
       for (;;) {
-        const result = await success(page, context, "x");
+        const result = await success(page, context, "x", { signup_egress_ip: signupEgressIP });
         if (result) return result;
         if (Date.now() >= deadline) break;
         await button(page, [/^skip for now$/i, /^skip$/i, /^not now$/i]);

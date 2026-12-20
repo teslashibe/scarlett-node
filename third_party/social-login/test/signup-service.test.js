@@ -9,6 +9,7 @@ const input = {
   profile_key: "signup-fixture",
   proxy_url: "http://user:pass@proxy.invalid:8080",
   proxy_lease: "sticky-endpoint-1",
+  phone_number: "7402160620",
 };
 
 test("signup capability and dispatch preserve per-account network affinity and attempts", async () => {
@@ -18,7 +19,7 @@ test("signup capability and dispatch preserve per-account network affinity and a
     runBrowserSignup: async (platform, details, proxy, profile, signal) => {
       calls++;
       assert.equal(platform, "x");
-      assert.deepEqual(details, {});
+      assert.deepEqual(details, { phoneNumber: "7402160620" });
       assert.equal(proxy, "http://user:pass@proxy.invalid:8080/");
       assert.match(profile, /^[a-f0-9]{64}$/);
       assert.equal(signal.aborted, false);

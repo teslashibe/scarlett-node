@@ -134,7 +134,7 @@ export class SocialLoginService {
       releaseProfile = this.#locks.acquire(platform, profileKey);
       await this.#profiles.admit(platform, profileKey);
       budget.check();
-      const operation = this.#runtime.runBrowserSignup(platform, {}, proxy.url, profileID(platform, profileKey), signal);
+      const operation = this.#runtime.runBrowserSignup(platform, { phoneNumber: String(request.phone_number || "") }, proxy.url, profileID(platform, profileKey), signal);
       this.#sessions.set(session, operation);
       const result = await operation;
       budget.check();

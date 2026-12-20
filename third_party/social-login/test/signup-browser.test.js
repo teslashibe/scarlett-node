@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { chromium } from "playwright";
 import { AccountSignup } from "../src/signup/signup.js";
+import { TextVerifiedPhone } from "../src/phone/textverified.js";
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), "native-browser-onboarding-"));
 const launch = chromium.launchPersistentContext.bind(chromium);
@@ -15,16 +16,14 @@ test.after(() => fs.rmSync(base, { recursive: true, force: true }));
 
 function xPage() {
   return `<html><body><main>
-    <input name="name"><input name="email" type="email">
-    <select aria-label="Month"><option label="January" value="0"></option></select>
-    <select aria-label="Day">${Array.from({length:28},(_,i)=>`<option label="${i+1}" value="${i+1}"></option>`).join("")}</select>
-    <select aria-label="Year">${Array.from({length:18},(_,i)=>`<option label="${1985+i}" value="${1985+i}"></option>`).join("")}</select>
-    <button onclick="review()">Next</button>
+    <button onclick="showPhone()">Continue with phone</button>
   </main><script>
-    function review(){document.querySelector('main').innerHTML='<p>Review your details</p><button onclick="confirmDetails()">Next</button>'}
-    function confirmDetails(){document.querySelector('main').innerHTML='<button onclick="createAccount()">Sign up</button>'}
-    function createAccount(){document.querySelector('main').innerHTML='<p>Enter your confirmation code</p><input name="verfication_code"><button onclick="verifyCode()">Next</button>'}
-    function verifyCode(){if(document.querySelector('input').value==='7K2P9Q')document.querySelector('main').innerHTML='<input name="password" type="password"><button onclick="finishSignup()">Next</button>'}
+    function showPhone(){document.querySelector('main').innerHTML='<input name="phone" type="tel"><button onclick="showOTP()">Continue</button>'}
+    function showOTP(){document.querySelector('main').innerHTML='<input name="code"><button onclick="showIdentity()">Create a new account</button>'}
+    function showIdentity(){document.querySelector('main').innerHTML='<form onsubmit="showInterests(event)"><input name="name"><input name="username"><input name="password" type="password"><button>Continue</button></form>'}
+    function showInterests(event){event.preventDefault();document.querySelector('main').innerHTML='<button>Technology</button><button>Science</button><button>Business & Finance</button><button onclick="showFollows()">Continue</button>'}
+    function showFollows(){document.querySelector('main').innerHTML='<button onclick="showFollowsTwo()">Continue</button>'}
+    function showFollowsTwo(){document.querySelector('main').innerHTML='<button onclick="finishSignup()">Continue</button>'}
     async function finishSignup(){await window.finishX();document.querySelector('main').innerHTML='Done'}
   </script></body></html>`;
 }
@@ -39,14 +38,13 @@ function redditPage(emailOnly = true) {
   </script></body></html>`;
 }
 
-async function fixture(t, platform, { xReload = false } = {}) {
+async function fixture(t, platform) {
   const observed = { closes: 0, launches: 0, navigations: [], solver: 0 };
   const dir = path.join(base, `${platform}-${sequence++}`);
   const openSession = async () => {
     observed.launches++;
     const context = await launch(dir, { headless: true });
     context.once("close", () => observed.closes++);
-    let xLoads = 0;
     await context.exposeFunction("finishX", () => context.addCookies([
       { name: "auth_token", value: "auth", domain: ".x.com", path: "/", secure: true },
       { name: "ct0", value: "csrf", domain: ".x.com", path: "/", secure: true },
@@ -59,10 +57,9 @@ async function fixture(t, platform, { xReload = false } = {}) {
       const url = route.request().url();
       if (route.request().isNavigationRequest()) observed.navigations.push(url);
       let body = "<html><body>Home</body></html>";
-      if (platform === "x") {
-        xLoads++;
-        body = xReload && xLoads === 1 ? "<html><body>Something went wrong</body></html>" : xPage();
-      } else if (url.includes("/register")) body = redditPage();
+      if (url === "https://api.ipify.org/") body = "<html><body>192.0.2.1</body></html>";
+      else if (platform === "x") body = xPage();
+      else if (url.includes("/register")) body = redditPage();
       await route.fulfill({ contentType: "text/html", body });
     });
     const page = context.pages()[0];
@@ -70,6 +67,10 @@ async function fixture(t, platform, { xReload = false } = {}) {
   };
   const signup = new AccountSignup({
     openSession,
+    phoneFactory: async () => ({
+      phoneNumber: "7402160620",
+      waitForVerification: async requested => ({ code: requested === "x" ? "7K2P9Q" : "482901" }),
+    }),
     mailFactory: async () => ({
       address: `fixture@euploading.com`,
       waitForVerification: async requested => ({ code: requested === "x" ? "7K2P9Q" : "482901", url: "" }),
@@ -87,17 +88,16 @@ async function fixture(t, platform, { xReload = false } = {}) {
   return { signup, observed };
 }
 
-for (const xReload of [false, true]) {
-  test(`X native browser onboarding completes email verification and password${xReload ? " after one form reload" : ""}`, async t => {
-    const { signup, observed } = await fixture(t, "x", { xReload });
-    const result = await signup.signup("x", {}, "http://proxy.invalid:8080", "x-profile");
-    assert.equal(result.ok, true);
-    assert.equal(result.session.auth_token, "auth");
-    assert.equal(result.session.ct0, "csrf");
-    assert.equal(observed.launches, 1);
-    if (xReload) assert.ok(observed.navigations.length >= 2);
-  });
-}
+test("X native browser onboarding completes TextVerified phone signup", async t => {
+  const { signup, observed } = await fixture(t, "x");
+  const result = await signup.signup("x", { phoneNumber: "7402160620" }, "http://proxy.invalid:8080", "x-profile");
+  assert.equal(result.ok, true);
+  assert.equal(result.session.auth_token, "auth");
+  assert.equal(result.session.ct0, "csrf");
+  assert.equal(result.signup_egress_ip, "192.0.2.1");
+  assert.ok(observed.navigations.includes("https://api.ipify.org/"));
+  assert.equal(observed.launches, 1);
+});
 
 test("Reddit native browser onboarding uses the registration CAPTCHA hook and email verification", async t => {
   const { signup, observed } = await fixture(t, "reddit");
@@ -107,4 +107,23 @@ test("Reddit native browser onboarding uses the registration CAPTCHA hook and em
   assert.equal(result.session.token_v2, jwt);
   assert.equal(observed.solver, 1);
   assert.equal(observed.launches, 1);
+});
+
+test("TextVerified provider logs in and reads the X SMS code", async t => {
+  const context = await launch(path.join(base, `textverified-${sequence++}`), { headless: true });
+  t.after(async () => context.close());
+  let authenticated = false;
+  await context.exposeFunction("loginTextVerified", () => { authenticated = true; });
+  await context.route("https://app.textverified.com/**", async route => {
+    const url = route.request().url();
+    let body = `<html><body>${authenticated ? '<h2>+1 (740) 216-0620</h2><button onclick="messages()">Messages</button>' : '<a href="/login">Sign in</a>'}</body></html>`;
+    if (url.includes("/login")) body = `<html><body><script>
+      function password(){document.body.innerHTML='<input aria-label="Password" type="password"><button onclick="login()">Login with Password</button>'}
+      async function login(){await window.loginTextVerified();document.body.innerHTML='Logged in'}
+    </script><input aria-label="Email address"><button onclick="password()">Next</button></body></html>`;
+    await route.fulfill({ contentType: "text/html", body: `${body}<script>function messages(){document.body.innerHTML='X login code: 123456'}</script>` });
+  });
+  const phone = new TextVerifiedPhone({ context, phoneNumber: "7402160620", email: "fixture@euploading.com", password: "secret" });
+  const result = await phone.waitForVerification("x");
+  assert.equal(result.code, "123456");
 });
