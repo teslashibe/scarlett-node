@@ -1,6 +1,6 @@
 module github.com/teslashibe/scarlett-node
 
-go 1.26.11
+go 1.26.12
 
 require (
 	filippo.io/edwards25519 v1.1.0
@@ -8,13 +8,12 @@ require (
 	github.com/ncruces/go-sqlite3 v0.34.4
 	github.com/teslashibe/open-agent-api v0.1.32
 	github.com/teslashibe/reddit-go v1.11.2-0.20261219231815-b6cf7f1c693c
-
 	github.com/teslashibe/x-go v1.18.8
 	go.yaml.in/yaml/v2 v2.4.2
-	golang.org/x/crypto v0.56.0
-	golang.org/x/net v0.57.0
-	golang.org/x/sys v0.47.0
-	golang.org/x/term v0.45.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/term v0.48.0
 )
 
 require (
@@ -37,7 +36,7 @@ require (
 	github.com/prometheus/procfs v0.17.0 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/teslashibe/impersonate-go v0.2.1 // indirect
-	golang.org/x/text v0.41.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/protobuf v1.36.8 // indirect
 )
 

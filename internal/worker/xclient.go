@@ -257,7 +257,7 @@ func (c *XClients) account(cfg config.Config, id, path string, base http.RoundTr
 
 // xAccount is one account's warm client and the build that may be replacing it.
 type xAccount struct {
-	reads        XReads
+	reads        ProviderReads
 	readIdentity VerifiedXIdentity
 	clients      *XClients
 	id, path     string

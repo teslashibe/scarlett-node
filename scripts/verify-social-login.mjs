@@ -3,7 +3,7 @@ import {readFileSync,readdirSync,lstatSync} from 'node:fs';
 import {join,resolve,dirname,relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
-const root=resolve(dirname(fileURLToPath(import.meta.url)),'../third_party/social-login');
+const root=process.argv[2] ? resolve(process.argv[2]) : resolve(dirname(fileURLToPath(import.meta.url)),'../third_party/social-login');
 const upstream=JSON.parse(readFileSync(join(root,'UPSTREAM.json')));
 const patched=JSON.parse(readFileSync(join(root,'PATCHED.json')));
 if(upstream.revision!=='11e2ffafe3e7f32f531af7b08b677430af0bf7d4'||upstream.tag!=='v0.2.20'||patched.upstream_revision!==upstream.revision)throw Error('Unrecognized social-login source pin');

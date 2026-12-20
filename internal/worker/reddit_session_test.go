@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-
 	"path/filepath"
 	"reflect"
-
 	"strings"
 	"testing"
 
@@ -60,8 +58,7 @@ func TestVerifyRedditSessionBootstrapsAndUsesMeWithStickySession(t *testing.T) {
 	if !reflect.DeepEqual(calls, []string{"bootstrap", "me"}) {
 		t.Fatal("browser session was not bootstrapped before MeContext", calls)
 	}
-	if options == nil || options.Token != session.Token || options.ProxyURL != session.Proxy || !options.PublicHTMLFallback || !reflect.DeepEqual(options.Cookies, session.Cookies) {
-
+	if options == nil || options.Token != session.Token || options.ProxyURL != session.Proxy || options.PublicHTMLFallback || !reflect.DeepEqual(options.Cookies, session.Cookies) {
 		t.Fatal("token, cookies or sticky proxy were not preserved", options)
 	}
 }
@@ -145,5 +142,4 @@ func TestReadRedditSessionRejectsMalformedPublicAndIncompleteSessions(t *testing
 	if RedditConfigured(path) {
 		t.Fatal("shared Reddit session accepted")
 	}
-
 }

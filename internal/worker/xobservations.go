@@ -2,19 +2,26 @@ package worker
 
 import "time"
 
-// XRead is the last observed outcome of one operation, never the body or query.
-type XRead struct {
+// ProviderRead is the last observed outcome of one operation, never the body or query.
+type ProviderRead struct {
 	HTTP   int   `json:"http"`
 	Code   int   `json:"code,omitempty"`
 	Served bool  `json:"served"`
 	Gate   bool  `json:"gate,omitempty"`
 	At     int64 `json:"at"`
 }
-type XReads struct {
-	Search  *XRead `json:"search,omitempty"`
-	Profile *XRead `json:"profile,omitempty"`
-	Post    *XRead `json:"post,omitempty"`
-	Thread  *XRead `json:"thread,omitempty"`
+
+// ProviderReads is bounded by the provider's public operation catalog.
+type ProviderReads struct {
+	SearchRestUntil  int64         `json:"search_rest_until,omitempty"`
+	SubredditSearch  *ProviderRead `json:"subreddit_search,omitempty"`
+	SubredditListing *ProviderRead `json:"subreddit_listing,omitempty"`
+	PostInfo         *ProviderRead `json:"post_info,omitempty"`
+	PostComments     *ProviderRead `json:"post_comments,omitempty"`
+	Search           *ProviderRead `json:"search,omitempty"`
+	Profile          *ProviderRead `json:"profile,omitempty"`
+	Post             *ProviderRead `json:"post,omitempty"`
+	Thread           *ProviderRead `json:"thread,omitempty"`
 }
 
 func (a *xAccount) observeRead(w *xWarm, op string, b *xBinding, served bool) {
@@ -23,7 +30,7 @@ func (a *xAccount) observeRead(w *xWarm, op string, b *xBinding, served bool) {
 	if b.sent == 0 {
 		return
 	}
-	r := &XRead{At: time.Now().Unix(), Served: served}
+	r := &ProviderRead{At: time.Now().Unix(), Served: served}
 	if b.next == b.sent && b.answer != nil {
 		r.HTTP = b.answer.status
 		switch b.answer.verdict() {
@@ -35,13 +42,15 @@ func (a *xAccount) observeRead(w *xWarm, op string, b *xBinding, served bool) {
 			r.Gate = true
 		}
 	}
+	// A successful decode of a denial is not a successful read.
+	r.Served = r.Served && !r.Gate && r.Code == 0 && r.HTTP >= 200 && r.HTTP < 300
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.current == nil || a.current.identity != w.identity || w.identity.Stamp == "" {
 		return
 	}
 	if a.readIdentity != w.identity {
-		a.reads = XReads{}
+		a.reads = ProviderReads{}
 		a.readIdentity = w.identity
 	}
 	switch op {
@@ -57,17 +66,17 @@ func (a *xAccount) observeRead(w *xWarm, op string, b *xBinding, served bool) {
 }
 
 // ObservedReads returns immutable samples only for this login.
-func (c *XClients) ObservedReads(path string, id VerifiedXIdentity) XReads {
+func (c *XClients) ObservedReads(path string, id VerifiedXIdentity) ProviderReads {
 	c.mu.Lock()
 	a := c.accounts[path]
 	c.mu.Unlock()
 	if a == nil || id.Stamp == "" {
-		return XReads{}
+		return ProviderReads{}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.readIdentity != id {
-		return XReads{}
+		return ProviderReads{}
 	}
 	return a.reads
 }

@@ -22,7 +22,7 @@ func TestReadEvidenceByLoginAndOperation(t *testing.T) {
 		t.Fatal("attributed previous response to failing page")
 	}
 	id.Stamp = "replacement"
-	if c.ObservedReads("path", id) != (XReads{}) {
+	if c.ObservedReads("path", id) != (ProviderReads{}) {
 		t.Fatal("stale evidence after reimport")
 	}
 }

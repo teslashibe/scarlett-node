@@ -17,11 +17,26 @@ const pins={
 };
 const [platform,destination]=process.argv.slice(2);if(process.argv.length!==4 || !pins[platform] || platform!==`${process.platform}-${process.arch}` || !isAbsolute(destination))throw Error('Supply supported native platform and absolute output runtime directory');
 if(existsSync(destination))throw Error('Preserve or remove the existing generated runtime before preparing');
-const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),source=join(root,'third_party','social-login');
-// Snapshot validation checks original/modified source pins before any install.
-execFileSync(process.execPath,[join(root,'scripts','verify-social-login.mjs')],{stdio:'inherit'});
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
+// Release only the reviewed interactive login service. The development
+// snapshot also contains account creation code outside the desktop contract.
+const loginRevision='191c5e949f5de825068327e153146944beedd7d3';
+const loginArchiveSHA='aae3cf2d2040b83c8491e6888afb0fa8de5fe4ac0517e2849f4ab0b8cbd3a716';
+async function interactiveLogin(work) {
+ const res=await fetch(`https://codeload.github.com/teslashibe/scarlett-node/tar.gz/${loginRevision}`,{signal:AbortSignal.timeout(120000)});
+ if(!res.ok)throw Error('Interactive login snapshot unavailable');
+ const bytes=Buffer.from(await res.arrayBuffer());
+ if(createHash('sha256').update(bytes).digest('hex')!==loginArchiveSHA)throw Error('Interactive login archive checksum mismatch');
+ const dir=`scarlett-node-${loginRevision}/third_party/social-login`;
+ // GNU tar on Windows parses drive letters in an archive path as remote hosts.
+ execFileSync('tar',['-xzf','-',dir+'/'],{cwd:work,input:bytes});
+ const source=join(work,dir);
+ execFileSync(process.execPath,[join(root,'scripts','verify-social-login.mjs'),source],{stdio:'inherit'});
+ return source;
+}
 const work=mkdtempSync(join(tmpdir(),'scarlett-x-runtime-'));
 try {
+ const source=await interactiveLogin(work);
  const [archive,sha,goPlatform]=pins[platform],url=`https://nodejs.org/dist/v${version}/${archive}`;
  const response=await fetch(url,{signal:AbortSignal.timeout(120000)});if(!response.ok)throw Error('Pinned Node download failed');const bytes=Buffer.from(await response.arrayBuffer());if(createHash('sha256').update(bytes).digest('hex')!==sha)throw Error('Pinned Node archive checksum mismatch');
  mkdirSync(destination,{recursive:true});

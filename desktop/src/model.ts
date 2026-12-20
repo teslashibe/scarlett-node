@@ -13,9 +13,11 @@ export type Account = {
 };
 export type BrowserProfile = { id: string; browser: "chrome" | "firefox" | "safari"; label: string };
 type ReadResult = { http: number; at: number; served: boolean; code?: number | null; gate?: boolean };
-const operations = ["search", "profile", "post", "thread"] as const;
+const xOperations = ["search", "profile", "post", "thread"] as const;
+const redditOperations = ["search", "subreddit_search", "subreddit_listing", "post_info", "post_comments"] as const;
+type Operation = typeof xOperations[number] | typeof redditOperations[number];
 export type AccountHealth = {
-  reads?: Partial<Record<typeof operations[number], ReadResult>>;
+  reads?: Partial<Record<Operation, ReadResult>> & { search_rest_until?: number };
   id: string;
   service: string;
   state?: string;
@@ -358,7 +360,8 @@ export function statusText(s: Snapshot): string {
 }
 function observedHealth(s: Snapshot, a: Account): AccountHealth | undefined {
   return s.observation?.accounts?.find(
-    (h) => h.id === a.id && h.service === a.service,
+    (h) => h.id === a.id && h.service === a.service &&
+      (!a.username || !h.username || a.username.toLowerCase() === h.username.toLowerCase()),
   );
 }
 export const X_SESSION_EXPIRED =
@@ -388,9 +391,11 @@ export function accountTitle(s: Snapshot, a: Account): string {
 export function accountHealth(s: Snapshot, a: Account): string {
   const state = observedHealth(s, a)?.state;
   if (!state) return "Configured · access not verified";
-  // A stopped node or stale status is not checking anything.
-  if ((a.service === "x_read" || a.service === "reddit_read") && state === "configured" && !nodeLive(s))
-    return "Configured · access not verified";
+  if (a.service !== "codex") {
+    if (!nodeLive(s) && state !== "auth_required") return "Configured · access not verified";
+    if (state === "ready") return "Login verified";
+    if (state === "exhausted") return "Temporarily unavailable";
+  }
   if (a.service === "x_read") return X_STATES[state] || state.replaceAll("_", " ");
   if (a.service === "reddit_read") return REDDIT_STATES[state] || state.replaceAll("_", " ");
   return state.replaceAll("_", " ");
@@ -468,11 +473,37 @@ export function xLoginMessage(result: XLoginStatus): string {
  return ({restart_login:"This login expired or was restarted. Start a new login",cooldown:`X requested a cooldown${result.retry_after ? ` of ${result.retry_after} seconds` : ""}. Wait before starting another login`,verification_failed:"X could not verify the requested account. Your saved session was kept",account_changed:"The account changed during login. Your saved session was kept",duplicate_account:errorMessage("duplicate_account"),identity_mismatch:"This login belongs to a different X account. Add it as a new account",runtime_unavailable:"Browser login is unavailable in this build. Use browser import or cookie paste",login_busy:"Another X login is already running",invalid_input:"Check the local account ID, username and verification code"} as Record<string,string>)[result.code || ""] || "X login could not finish. Your saved session was kept";
 }
 
+function readSucceeded(r: ReadResult): boolean {
+  return r.served && !r.code && !r.gate && r.http >= 200 && r.http < 300;
+}
+
+// Each row contributes its latest search at most once. A past response
+// describes that read only, even if a cooldown has since started.
+export function searchSummary(s: Snapshot, waiting: ReadonlyMap<string, number>): string {
+  if (!s.accounts_available || !nodeLive(s)) return "";
+  const groups: string[] = [];
+  for (const service of ["x_read", "reddit_read"] as const) {
+    const accounts = s.accounts.filter(a => a.service === service);
+    if (!accounts.length) continue;
+    let succeeded = 0, failed = 0;
+    for (const account of accounts) {
+      if (waiting.has(`${service}:${account.id}`)) continue;
+      const result = observedHealth(s, account)?.reads?.search;
+      if (!result) continue;
+      if (readSucceeded(result)) succeeded++;
+      else failed++;
+    }
+    const unknown = accounts.length - succeeded - failed;
+    groups.push(`${service === "x_read" ? "X" : "Reddit"} last search this session · ${succeeded} succeeded · ${failed} failed · ${unknown} untested`);
+  }
+  return groups.join("\n");
+}
+
 function readReason(r: ReadResult): string {
   if (r.code === 64) return "X reported suspension (code 64)";
   if (r.code === 326) return "X locked the account (code 326)";
   if (r.gate) return "X denied search for a suspended account";
-  if (r.served) return "Succeeded";
+  if (readSucceeded(r)) return "Succeeded";
   if (!r.http) return "No verified response";
   if (r.http === 429) return "Rate limited";
   if (r.http === 401) return "Authentication failed";
@@ -482,18 +513,21 @@ function readReason(r: ReadResult): string {
   return "Read failed";
 }
 
-export function xReadHealth(s: Snapshot, a: Account) {
+export function readHealth(s: Snapshot, a: Account) {
   const rows: { label: string; detail: string; tone: string }[] = [];
   const h = observedHealth(s, a);
-  if (a.service !== "x_read" || !nodeLive(s) || !h || (a.username && h.username && a.username !== h.username)) return rows;
+  if (a.service === "codex" || !nodeLive(s) || !h) return rows;
   const until = Date.parse(h.rest_until ?? "");
   if (until > Date.now())
     rows.push({label: "Cooldown", detail: "Until " + new Date(until).toLocaleString(), tone: "warn"});
   if (h.last_error_code)
     rows.push({label: "Last error", detail: h.last_error_code.replaceAll("_", " "), tone: "warn"});
-  for (const op of operations) {
+  const searchUntil = (h.reads?.search_rest_until ?? 0) * 1000;
+  if (a.service === "x_read" && searchUntil > Date.now())
+    rows.push({ label: "Search paused", detail: "Until " + new Date(searchUntil).toLocaleString(), tone: "warn" });
+  for (const op of a.service === "x_read" ? xOperations : redditOperations) {
     const r = h.reads?.[op];
-    const label = op[0].toUpperCase() + op.slice(1);
+    const label = op[0].toUpperCase() + op.slice(1).replaceAll("_", " ");
     if (!r) {
       if (op === "search") rows.push({label, detail: "No response recorded this session", tone: "muted"});
       continue;
@@ -501,8 +535,7 @@ export function xReadHealth(s: Snapshot, a: Account) {
     const response = r.http ? " · HTTP " + r.http : "";
     const time = new Date(r.at * 1000).toLocaleString();
     rows.push({label, detail: readReason(r) + response + " · " + time,
-      tone: r.code || r.gate ? "down" : r.served ? "up" : "warn"});
+      tone: r.code || r.gate ? "down" : readSucceeded(r) ? "up" : "warn"});
   }
   return rows;
-
 }

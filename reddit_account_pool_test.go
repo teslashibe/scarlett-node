@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
-
 	"testing"
+	"time"
 
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
@@ -168,4 +168,35 @@ func TestRedditLeaseReadyFencesReconnect(t *testing.T) {
 		t.Fatal("reconnected Reddit session remained ready under old lease")
 	}
 	p.finishAccount(lease, "")
+}
+
+func TestRedditReadBoundToLogin(t *testing.T) {
+	p, _ := redditPoolFixture(t)
+	l, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("missing account")
+	}
+	observe := l.config.ObserveRedditRead
+	observe("search", 403, false)
+	observe("post_comments", 200, true)
+	for _, row := range p.accountStatus() {
+		if row.ID != l.id {
+			if row.Reads != nil {
+				t.Fatal("cross-account evidence")
+			}
+			continue
+		}
+		if row.Reads == nil || row.Reads.Search.HTTP != 403 || !row.Reads.PostComments.Served {
+			t.Fatal("missing results")
+		}
+	}
+	l.account.redditIdentity.Stamp = "replacement"
+	observe("search", 200, true)
+	l.config.AccountCooldown(30 * time.Minute)
+	if !l.account.entry.restUntil.IsZero() {
+		t.Fatal("late cooldown held the replacement login")
+	}
+	if l.account.redditReads.Search.Served {
+		t.Fatal("late result overwrote replacement")
+	}
 }

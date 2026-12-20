@@ -200,6 +200,7 @@ dialog .actions { justify-content: flex-end; }
 @media (prefers-reduced-motion: no-preference) {
   button { transition: color .12s, border-color .12s, background .12s; }
 }
+#search-summary { white-space: pre-line; line-height: 1.6; }
 .account-row .read-health { line-height: 1.5; }
 .read-health b { font-weight: 600; margin-right: 7px; }
 .read-health b[data-tone="up"] { color: var(--up); }

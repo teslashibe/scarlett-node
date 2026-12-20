@@ -553,6 +553,9 @@ mod tests {
         for code in [
             "service_unavailable",
             "x_request_failed",
+            "reddit_rate_limited",
+            "reddit_incomplete",
+            "reddit_request_failed",
             "execution_uncertain",
             "relay_misuse",
             "web_egress_denied",

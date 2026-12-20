@@ -11,15 +11,15 @@ import (
 // a separate private file and join only the exact same heartbeat.
 type readSnapshot struct {
 	At       time.Time
-	Accounts map[string]*worker.XReads
+	Accounts map[string]*worker.ProviderReads
 }
 
 func saveReads(dir string, s *runtimeStatus) {
-	snap := readSnapshot{s.UpdatedAt, map[string]*worker.XReads{}}
+	snap := readSnapshot{s.UpdatedAt, map[string]*worker.ProviderReads{}}
 	s.Accounts = append([]accountStatus(nil), s.Accounts...)
 	for i, a := range s.Accounts {
-		if a.Service == "x_read" && a.Reads != nil {
-			snap.Accounts[a.ID] = a.Reads
+		if (a.Service == "x_read" || a.Service == "reddit_read") && a.Reads != nil {
+			snap.Accounts[a.Service+":"+a.ID] = a.Reads
 		}
 		s.Accounts[i].Reads = nil
 	}
@@ -30,14 +30,14 @@ func saveReads(dir string, s *runtimeStatus) {
 	}
 }
 func loadReads(dir string, s *runtimeStatus) {
-	data, err := readLocalFile(filepath.Join(dir, "x-reads.json"), 16384)
+	data, err := readLocalFile(filepath.Join(dir, "x-reads.json"), 64<<10)
 	var snap readSnapshot
 	if err != nil || json.Unmarshal(data, &snap) != nil || !snap.At.Equal(s.UpdatedAt) {
 		return
 	}
 	for i, a := range s.Accounts {
-		if a.Service == "x_read" {
-			s.Accounts[i].Reads = snap.Accounts[a.ID]
+		if a.Service == "x_read" || a.Service == "reddit_read" {
+			s.Accounts[i].Reads = snap.Accounts[a.Service+":"+a.ID]
 		}
 	}
 }

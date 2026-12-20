@@ -197,7 +197,7 @@ func newHeadlessUpdater(bin string, out io.Writer) (*update.Headless, error) {
 		State: update.StateFile{Path: filepath.Join(layout.Root, "update-state.json")},
 		Status: func() (update.NodeStatus, error) {
 			var s update.NodeStatus
-			raw, err := readLocalFile(filepath.Join(dir, "status.json"), 16384)
+			raw, err := readLocalFile(filepath.Join(dir, "status.json"), maxStatusBytes)
 			if err == nil {
 				err = json.Unmarshal(raw, &s)
 			}

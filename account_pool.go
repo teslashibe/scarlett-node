@@ -16,15 +16,17 @@ import (
 )
 
 type pooledAccount struct {
-	spec           providerAccount
-	entry          *serviceEntry
-	removed        bool
-	renewing       *renewalAttempt
-	renewAfter     time.Time
-	identity       worker.VerifiedXIdentity
-	redditIdentity worker.VerifiedRedditIdentity
-	duplicate      bool
-	xLeases        map[*accountLease]struct{}
+	spec               providerAccount
+	entry              *serviceEntry
+	removed            bool
+	renewing           *renewalAttempt
+	renewAfter         time.Time
+	identity           worker.VerifiedXIdentity
+	redditIdentity     worker.VerifiedRedditIdentity
+	redditReadIdentity worker.VerifiedRedditIdentity
+	redditReads        worker.ProviderReads
+	duplicate          bool
+	xLeases            map[*accountLease]struct{}
 }
 type accountLease struct {
 	id, kind       string
@@ -39,15 +41,15 @@ type accountLease struct {
 	browser bool
 }
 type accountStatus struct {
-	Reads     *worker.XReads `json:"reads,omitempty"`
-	ID        string         `json:"id"`
-	Service   string         `json:"service"`
-	State     string         `json:"state"`
-	Capacity  int            `json:"capacity"`
-	InFlight  int            `json:"in_flight"`
-	LastError string         `json:"last_error_code,omitempty"`
-	RestUntil time.Time      `json:"rest_until,omitempty"`
-	Username  string         `json:"username,omitempty"`
+	Reads     *worker.ProviderReads `json:"reads,omitempty"`
+	ID        string                `json:"id"`
+	Service   string                `json:"service"`
+	State     string                `json:"state"`
+	Capacity  int                   `json:"capacity"`
+	InFlight  int                   `json:"in_flight"`
+	LastError string                `json:"last_error_code,omitempty"`
+	RestUntil time.Time             `json:"rest_until,omitempty"`
+	Username  string                `json:"username,omitempty"`
 }
 type savedAccountHealth struct {
 	// Older readers ignore this optional marker and conservatively quarantine.
@@ -464,6 +466,9 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 		lease.config.AccountCooldown = p.cooldown(lease)
 		lease.config.AccountQuotaReset = p.quotaReset(lease)
 		lease.config.AccountReady = p.accountReady(lease)
+		if kind == "reddit_read" {
+			lease.config.ObserveRedditRead = p.redditObserver(a, a.redditIdentity)
+		}
 		return lease, true
 	}
 	keys := []string{}
@@ -518,6 +523,9 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 		lease.config.AccountCooldown = p.cooldown(lease)
 		lease.config.AccountQuotaReset = p.quotaReset(lease)
 		lease.config.AccountReady = p.accountReady(lease)
+		if kind == "reddit_read" {
+			lease.config.ObserveRedditRead = p.redditObserver(a, a.redditIdentity)
+		}
 		return lease, true
 	}
 	return nil, false
@@ -599,7 +607,6 @@ func (p *servicePool) finishAccount(l *accountLease, code string) {
 		}
 	}
 	if l.kind == "reddit_read" && (code == "auth_required" || code == "reddit_rate_limited") {
-
 		p.refresh(time.Now())
 		if l.redditStamp == "" || l.account.spec.Path != l.config.RedditSession || worker.RedditSessionStamp(l.account.spec.Path) != l.redditStamp {
 			return
@@ -723,6 +730,36 @@ func (p *servicePool) settle(a *pooledAccount, code string, validation bool, kno
 	}
 	p.saveHealth()
 }
+
+// Bind each result to the exact login selected before acceptance. A late
+// completion from a removed or replaced session cannot update the new one.
+func (p *servicePool) redditObserver(a *pooledAccount, login worker.VerifiedRedditIdentity) func(string, int, bool) {
+	return func(operation string, status int, served bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if a.removed || login.Stamp == "" || login != a.redditIdentity {
+			return
+		}
+		if a.redditReadIdentity != login {
+			a.redditReads = worker.ProviderReads{}
+			a.redditReadIdentity = login
+		}
+		r := &worker.ProviderRead{HTTP: status, Served: served, At: time.Now().Unix()}
+		switch operation {
+		case "search":
+			a.redditReads.Search = r
+		case "subreddit_search":
+			a.redditReads.SubredditSearch = r
+		case "subreddit_listing":
+			a.redditReads.SubredditListing = r
+		case "post_info":
+			a.redditReads.PostInfo = r
+		case "post_comments":
+			a.redditReads.PostComments = r
+		}
+	}
+}
+
 func (p *servicePool) accountStatus() []accountStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -792,9 +829,17 @@ func (p *servicePool) accountStatus() []accountStatus {
 		}
 		out = append(out, accountStatus{ID: a.spec.ID, Service: a.spec.Service, State: state, Capacity: capacity, InFlight: a.entry.inFlight, LastError: lastError, RestUntil: restUntil, Username: username})
 		if a.spec.Service == "x_read" && !a.removed {
-			if reads := worker.DefaultXClients().ObservedReads(a.spec.Path, a.identity); reads != (worker.XReads{}) {
+			reads := worker.DefaultXClients().ObservedReads(a.spec.Path, a.identity)
+			// A search-only hold can coexist with available profiles and posts.
+			if next := p.xReadyAt(a, now, "search"); a.identity.ID != "" && next.After(now) && next.After(restUntil) {
+				reads.SearchRestUntil = next.UTC().Unix()
+			}
+			if reads != (worker.ProviderReads{}) {
 				out[len(out)-1].Reads = &reads
 			}
+		} else if a.spec.Service == "reddit_read" && !a.removed && a.redditIdentity == a.redditReadIdentity && a.redditReads != (worker.ProviderReads{}) {
+			reads := a.redditReads
+			out[len(out)-1].Reads = &reads
 		}
 	}
 	return out
@@ -806,6 +851,10 @@ func (p *servicePool) cooldown(lease *accountLease) func(time.Duration) {
 		defer p.mu.Unlock()
 		a, identity := lease.account, lease.xIdentity
 		if lease.kind == "x_read" && identity == "" && (lease.xStamp == "" || a.spec.Path != lease.config.XSession || worker.XSessionStamp(a.spec.Path) != lease.xStamp) {
+			return
+		}
+		if lease.kind == "reddit_read" && (a.removed || lease.redditStamp == "" || lease.redditStamp != a.redditIdentity.Stamp ||
+			lease.redditIdentity != a.redditIdentity.ID || a.spec.Path != lease.config.RedditSession || worker.RedditSessionStamp(a.spec.Path) != lease.redditStamp) {
 			return
 		}
 		if wait < 15*time.Minute {

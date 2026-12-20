@@ -5,6 +5,13 @@ for browser login. A verification code continues the retained browser page.
 No TOTP seed is required. Source, license and patch provenance live in
 `third_party/social-login`; `scripts/verify-social-login.mjs` validates the pins.
 
+Signed desktop and headless builds use the interactive helper at Scarlett Node
+revision `191c5e949f5de825068327e153146944beedd7d3`. Preparation verifies the
+archive checksum and source manifest before installing dependencies. A change
+to the development snapshot alone cannot add endpoints to installed helpers.
+
+## Development snapshot only
+
 Local X and Reddit native browser onboarding is available through `POST /v1/signup` and
 `POST /v1/signup/bounded` with the same profile, sticky-proxy and budget binding
 as browser login. The mailbox or phone provider and browser share the caller's

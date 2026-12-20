@@ -94,7 +94,6 @@ test("Network slots combine X and Reddit without confusing their health", () => 
   assert.match(localCapacity(reddit), /1 saved Reddit account · 1 verified Reddit account · 1 available Reddit slot/);
   const twenty = {...reddit, accounts:Array.from({length:20},(_,i)=>({id:`r${i+1}`,service:"reddit_read" as const,concurrency:1}))};
   assert.match(localCapacity(twenty), /20 saved Reddit accounts · 1 verified Reddit account · 1 available Reddit slot/);
-
   base.observation!.services![1].state = "auth_required";
   assert.equal(availableNetworkSlots(base), 1);
   base.observation!.services = [];
@@ -105,7 +104,7 @@ test("Verified X account counts stay unknown when a countable account has no han
   const snapshot = (accounts: AccountHealth[]): Snapshot => ({
     runtime_available: true, accounts_available: true, helper_available: true,
     codex_login_available: false, paired: true, supervised: true,
-    login_pending: false, accounts: [], observation: {accounts},
+    login_pending: false, accounts: [], observation: {state:"running", accounts},
   });
   for (const state of ["ready", "configured"]) {
     for (const username of [undefined, ""]) {
@@ -125,7 +124,7 @@ test("Verified X account counts stay unknown when a countable account has no han
     };
     assert.match(localCapacity(s), /Unknown verified X accounts · 1 available X slot ·/);
   });
-  for (const state of ["duplicate_account", "identity_unverified", "draining"]) {
+  for (const state of ["duplicate_account", "identity_unverified", "draining", "auth_required", "unreachable"]) {
     for (const username of [undefined, ""]) {
       await t.test(`${state} with ${username === undefined ? "a missing" : "an empty"} handle does not change a known total`, () => {
         const excluded: AccountHealth = {id: "excluded", service: "x_read", state};

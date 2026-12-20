@@ -16,7 +16,8 @@ import {
   errorMessage,
   validId,
   accountHealth,
-  xReadHealth,
+  readHealth,
+  searchSummary,
   accountTitle,
   drainingAccounts,
   needsXReimport,
@@ -188,7 +189,7 @@ test("A dead X session asks for a re-import of that account only", () => {
 });
 test("An X account that is checking its login reads as warming up, not an error", () => {
   assert.equal(accountHealth(withX("configured"), xAccount), "Warming up · checking login");
-  assert.equal(accountHealth(withX("ready"), xAccount), "ready");
+  assert.equal(accountHealth(withX("ready"), xAccount), "Login verified");
   assert.equal(accountHealth(withX("configured"), base.accounts[0]), "configured");
   // Without any node status, local configuration is still not verified access.
   assert.equal(accountHealth(withX(undefined), xAccount), "Configured · access not verified");
@@ -566,16 +567,72 @@ test("The connection tiles have the values and notes render fills", () => {
 test("X login, search and profile evidence remain independent", () => {
   const s = withX("ready");
   const h = s.observation!.accounts![1];
-  assert.match(xReadHealth(s,xAccount)[0].detail,/No response/);
+  assert.match(readHealth(s,xAccount)[0].detail,/No response/);
   h.reads = {
     profile: {http:403,code:64,served:false,at:1800000000},
     search: {http:200,served:true,at:1800000001}
   };
-  const rows = xReadHealth(s,xAccount);
+  const rows = readHealth(s,xAccount);
   assert.match(rows[0].detail,/Succeeded · HTTP 200/);
   assert.match(rows[1].detail,/suspension .*64.*HTTP 403/);
   h.reads.search = {http:404,served:false,at:1800000002};
-  assert.match(xReadHealth(s,xAccount)[0].detail,/cause unknown/);
+  assert.match(readHealth(s,xAccount)[0].detail,/cause unknown/);
   s.observation!.state = "offline";
-  assert.deepEqual(xReadHealth(s,xAccount),[]);
+  assert.deepEqual(readHealth(s,xAccount),[]);
+});
+
+test("Stale or replaced logins cannot show successful reads", () => {
+  const s = withX("ready");
+  const h = s.observation!.accounts![1];
+  h.username = "old";
+  h.reads = {search: {served: true, http: 200, at: 123}};
+  const replacement = {...xAccount, username: "new"};
+  assert.deepEqual(readHealth(s, replacement), []);
+  assert.match(accountHealth(s, replacement), /not verified/);
+  s.observation!.state = "offline";
+  assert.match(accountHealth(s, xAccount), /not verified/);
+});
+
+test("A 200 denial and a search hold take precedence over a successful decode", () => {
+  const s = withX("ready");
+  const h = s.observation!.accounts![1];
+  h.reads = {
+    search_rest_until: Math.floor(Date.now()/1000) + 3600,
+    search: {served: true, gate: true, http: 200, at: 123},
+    profile: {served: true, http: 200, at: 456},
+  };
+  const rows = readHealth(s, xAccount);
+  assert.equal(rows[0].label, "Search paused");
+  assert.match(rows[1].detail, /denied.*HTTP 200/);
+  assert.equal(rows[1].tone, "down");
+  assert.equal(rows[2].tone, "up");
+});
+
+test("Reddit reads are specific to the operation and provider", () => {
+  const account = {...xAccount, service:"reddit_read" as const};
+  const s = withX("ready");
+  assert.deepEqual(readHealth(s, account), []);
+  s.observation!.accounts!.push({...account, state:"ready", reads:{
+    search:{served:false, http:403, at:123},
+    subreddit_search:{served:true, http:200, at:124},
+    post_comments:{served:false, http:0, at:125},
+  }});
+  const rows = readHealth(s, account);
+  assert.equal(accountHealth(s, account), "Login verified");
+  assert.match(rows[0].detail, /Access denied.*403/);
+  assert.equal(rows[1].label, "Subreddit search");
+  assert.equal(rows[1].tone, "up");
+  assert.match(rows[2].detail, /No verified response/);
+});
+
+test("Search totals count the last result once per provider, excluding pending logins", () => {
+  const s = withX("ready");
+  s.accounts_available = true;
+  s.accounts.push({...xAccount, service:"reddit_read"}, {...xAccount,id:"unchecked"});
+  s.observation!.accounts![1].reads = {search:{http:200,served:true,at:123}};
+  s.observation!.accounts!.push({service:"reddit_read",id:xAccount.id,reads:{search:{http:403,served:false,at:123}}});
+  assert.match(searchSummary(s, new Map()), /X .*1 succeeded · 0 failed · 1 untested\nReddit .*0 succeeded · 1 failed/);
+  assert.match(searchSummary(s, new Map([["x_read:"+xAccount.id, 1]])), /0 succeeded · 0 failed · 2 untested/);
+  s.observation!.state = "offline";
+  assert.equal(searchSummary(s, new Map()), "");
 });

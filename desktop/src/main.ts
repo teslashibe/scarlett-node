@@ -9,7 +9,8 @@ import { failureNotice, updatedBanner, updateSummary, updateToast, validVersion,
 import { availableNetworkSlots, diagnosticsNote, localCapacity, renderDiagnostics, webPagesServed, xDiagnostics, type Diagnostics } from "./diagnostics.ts";
 import {
   accountHealth,
-  xReadHealth,
+  readHealth,
+  searchSummary,
   accountTitle,
   validWebConcurrency,
   validWebBrowserConcurrency,
@@ -229,6 +230,9 @@ function render(s: Snapshot) {
     endRedditReconnect();
   for (const [id, at] of reimported)
     if (!statusPredates(s, at)) reimported.delete(id);
+  const summary = searchSummary(s, reimported);
+  setText($("search-summary"), summary);
+  $("search-summary").hidden = !summary;
   // Rows are rebuilt off-screen and swapped in only when they changed, so the
   // 3 s poll does not drop keyboard focus or a click that is in progress.
   const rows = document.createElement("div");
@@ -246,29 +250,19 @@ function render(s: Snapshot) {
     title.id = `account-${a.service}-${a.id}`;
     title.textContent = accountTitle(s, a);
     const state = document.createElement("p");
-    const waiting = a.service === "x_read" && reimported.has(a.id);
+    const waiting = reimported.has(`${a.service}:${a.id}`);
     const expiredX = !waiting && needsXReimport(s, a);
-    const expiredReddit = needsRedditReconnect(s, a);
-    const jobLimit = a.service === "x_read" ? "one X job at a time" : a.service === "reddit_read" ? "one Reddit job at a time" : `limit ${a.concurrency}`;
-    state.textContent = waiting
-      ? `Re-imported · waiting for the node to check the new login · one X job at a time`
-      : expiredX || expiredReddit
-        ? accountHealth(s, a)
-        : `${accountHealth(s, a)} · ${jobLimit}`;
-    if (!waiting && a.service === "x_read" && !expiredX) {
-      const status = accountHealth(s, a);
-      state.textContent = status === "ready" ? "Ready for jobs" : status === "exhausted" ? "Temporarily unavailable" : status;
-    }
-
+    const expiredReddit = !waiting && needsRedditReconnect(s, a);
+    state.textContent = waiting ? "Waiting for the node to check the new login" : accountHealth(s, a);
     text.append(title, state);
-    if (!waiting && a.service === "x_read") {
-      for (const { label, detail, tone } of xReadHealth(s, a)) {
+    if (!waiting) {
+      for (const { label, detail, tone } of readHealth(s, a)) {
         const line = document.createElement("p");
         line.className = "read-health";
         const badge = document.createElement("b");
         badge.dataset.tone = tone;
         badge.textContent = label;
-        line.append(badge, detail);
+        line.append(badge, " ", detail);
         text.append(line);
       }
     }
@@ -625,6 +619,7 @@ $("reddit-form").addEventListener("submit", (event) => {
     const target = redditReconnect.id;
     void act(async () => {
       await api.reconnectReddit(target, session);
+      reimported.set(`reddit_read:${target}`, Date.now());
       endRedditReconnect();
     }, REDDIT_RECONNECTED);
     return;
@@ -851,7 +846,7 @@ function endReimport() {
   for (const field of ["x-profile", "x-token"]) $(field).removeAttribute("aria-describedby");
 }
 function finishReimport(id: string) {
-  reimported.set(id, Date.now());
+  reimported.set(`x_read:${id}`, Date.now());
   endReimport();
 }
 function startRedditReconnect(a: Account) {

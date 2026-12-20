@@ -551,7 +551,7 @@ func TestXStatusReflectsTemporaryReadAvailability(t *testing.T) {
 		t.Fatalf("all reads unavailable: %+v", status)
 	}
 	all = false
-	if s := p.accountStatus()[0]; s.State == "exhausted" || s.Capacity == 0 || !s.RestUntil.IsZero() {
+	if s := p.accountStatus()[0]; s.State == "exhausted" || s.Capacity == 0 || !s.RestUntil.IsZero() || s.Reads == nil || s.Reads.SearchRestUntil != until.Unix() {
 		t.Fatalf("search pause hid eligible reads: %+v", s)
 	}
 	if _, ok := p.acquireAccount("x_read", "search"); ok {

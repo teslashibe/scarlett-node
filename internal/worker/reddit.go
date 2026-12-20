@@ -348,14 +348,16 @@ func validateRedditLease(c config.Config, l coordinator.Lease) (redditPlan, time
 // redditBinding allows one request per pinned exchange. A refusal or a
 // transport error must never trigger a second request for that exchange.
 type redditBinding struct {
-	specs     []redditSpec
-	proof     http.RoundTripper
-	mu        sync.Mutex
-	next      int
-	blocked   bool
-	sent      int
-	done      int
-	totalSent int
+	specs      []redditSpec
+	proof      http.RoundTripper
+	mu         sync.Mutex
+	next       int
+	blocked    bool
+	sent       int
+	done       int
+	totalSent  int
+	lastHTTP   int
+	retryAfter time.Duration
 }
 
 func redditMatch(spec redditSpec, req *http.Request) bool {
@@ -375,6 +377,17 @@ func redditMatch(spec redditSpec, req *http.Request) bool {
 	return u.RequestURI() == spec.Target
 }
 
+// A refusal may include a hold even when it is not an HTTP 429.
+func redditRetryAfter(value string, now time.Time) time.Duration {
+	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil && when.After(now) {
+		return when.Sub(now)
+	}
+	return 0
+}
+
 func (b *redditBinding) roundTrip(req *http.Request) (*http.Response, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -392,9 +405,16 @@ func (b *redditBinding) roundTrip(req *http.Request) (*http.Response, error) {
 	req = req.WithContext(withXExchange(req.Context(), ordinal))
 	response, err := b.proof.RoundTrip(req)
 	b.done++
-	if err == nil && response.StatusCode == http.StatusOK {
-		b.next++
-		b.blocked = false
+	b.lastHTTP = 0
+	if err == nil {
+		b.lastHTTP = response.StatusCode
+		if response.StatusCode == http.StatusForbidden {
+			b.retryAfter = redditRetryAfter(response.Header.Get("Retry-After"), time.Now())
+		}
+		if response.StatusCode == http.StatusOK {
+			b.next++
+			b.blocked = false
+		}
 	}
 	return response, err
 }
@@ -498,6 +518,15 @@ func (w Reddit) Run(ctx context.Context, l coordinator.Lease) string {
 	if err == nil && code == "" && binding.fulfilled() != len(plan.Exchanges) {
 		code = "reddit_incomplete"
 	}
+	binding.mu.Lock()
+	sent, status, wait := binding.totalSent, binding.lastHTTP, binding.retryAfter
+	binding.mu.Unlock()
+	if wait > 0 && w.Config.AccountCooldown != nil {
+		w.Config.AccountCooldown(wait)
+	}
+	if observe := w.Config.ObserveRedditRead; observe != nil && sent > 0 {
+		observe(l.RedditRequest.Operation, status, err == nil && code == "" && status == http.StatusOK)
+	}
 	if err == nil {
 		return code
 	}
@@ -552,12 +581,24 @@ func (w Reddit) read(ctx context.Context, client *reddit.Client, request coordin
 		if remaining == 0 {
 			remaining = -1
 		}
-		_, _, err := client.PostCommentsContext(pageCtx, request.PostID, &reddit.PostCommentsOptions{
+		post, comments, err := client.PostCommentsContext(pageCtx, request.PostID, &reddit.PostCommentsOptions{
 			Sort: request.Sort, Limit: request.Limit, Depth: request.Depth,
 			MaxMoreRequests: remaining,
 		})
 		end(diagnosticOutcome(pageCtx, err))
-		return "", err
+		if err != nil {
+			return "", err
+		}
+		focal := "t3_" + request.PostID
+		if post == nil || post.ID != request.PostID || post.Fullname != "" && post.Fullname != focal {
+			return "reddit_incomplete", nil
+		}
+		for _, comment := range comments {
+			if comment.LinkID != focal || comment.ID == "" || comment.Fullname != "" && comment.Fullname != "t1_"+comment.ID {
+				return "reddit_incomplete", nil
+			}
+		}
+		return "", nil
 	case "search", "subreddit_search", "subreddit_listing":
 		cursor := ""
 		pages := len(binding.specs)
