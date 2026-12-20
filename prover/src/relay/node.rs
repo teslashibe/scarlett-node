@@ -216,6 +216,7 @@ const X_SESSION_LIMIT: Duration = Duration::from_secs(120);
 /// One X session on `conn`, whose token was just presented, within `limit`:
 /// the response the verifier decrypted. A session its limit ends after the
 /// request record went out, and before the verifier opened it, is `UNOPENED`.
+#[cfg(test)]
 pub(crate) async fn x_session<V, X>(conn: &mut RelayConn<V>, server: X, raw: &[u8], host: &str, limit: Duration, trace: &Trace) -> Result<Vec<u8>>
 where
     V: AsyncRead + AsyncWrite + Unpin + Send + 'static,

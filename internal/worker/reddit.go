@@ -345,142 +345,34 @@ func validateRedditLease(c config.Config, l coordinator.Lease) (redditPlan, time
 	return plan, deadline, ""
 }
 
-// redditBinding admits one logical exchange at a time. Its first JSON request
-// may be followed only by reddit-go's exact derived HTML fallback; transport
-// retries, unrelated reads and additional cursor pages fail closed.
+// redditBinding allows one request per pinned exchange. A refusal or a
+// transport error must never trigger a second request for that exchange.
 type redditBinding struct {
 	specs     []redditSpec
 	proof     http.RoundTripper
 	mu        sync.Mutex
 	next      int
-	attempts  int
-	firstJSON bool
+	blocked   bool
 	sent      int
 	done      int
 	totalSent int
 }
 
-type redditMatchKind int
-
-const (
-	redditNoMatch redditMatchKind = iota
-	redditExact
-	redditHTML
-)
-
-func redditCursor(target string) (cursor string, ok bool) {
-	req, err := http.NewRequest(http.MethodGet, "https://www.reddit.com"+target, nil)
-	if err != nil {
-		return "", false
-	}
-	q := req.URL.Query()
-	if values, exists := q["after"]; exists {
-		if len(values) != 1 || values[0] == "" {
-			return "", false
-		}
-		if strings.HasPrefix(req.URL.EscapedPath(), "/svc/shreddit/community-more-posts/") {
-			decoded, err := base64.StdEncoding.DecodeString(values[0])
-			if err != nil {
-				return "", false
-			}
-			return string(decoded), true
-		}
-		return values[0], true
-	}
-	if values, exists := q["cursor"]; exists {
-		return values[0], len(values) == 1 && values[0] != ""
-	}
-	return "", false
-}
-
-func redditStripCursor(target string) string {
-	req, err := http.NewRequest(http.MethodGet, "https://www.reddit.com"+target, nil)
-	if err != nil {
-		return ""
-	}
-	q := req.URL.Query()
-	q.Del("after")
-	q.Del("cursor")
-	req.URL.RawQuery = q.Encode()
-	return req.URL.RequestURI()
-}
-
-// redditHTMLAlternatives mirrors reddit-go's derived public HTML paths and the
-// prover's redditpolicy alternatives. cursor is empty on the first page.
-func redditHTMLAlternatives(target, cursor string) []string {
-	req, ok := redditTargetRequest("www.reddit.com", target)
-	if !ok {
-		return nil
-	}
-	path := req.URL.EscapedPath()
-	if path == "/search.json" || strings.HasSuffix(path, "/r/search.json") || strings.HasSuffix(path, "/search.json") && strings.HasPrefix(path, "/r/") {
-		q := req.URL.Query()
-		q.Del("after")
-		q.Del("count")
-		q.Del("limit")
-		q.Del("raw_json")
-		if cursor != "" {
-			q.Set("cursor", cursor)
-		} else {
-			q.Del("cursor")
-		}
-		q.Set("type", "posts")
-		return []string{strings.TrimSuffix(path, ".json") + "/?" + q.Encode()}
-	}
-	parts := strings.Split(path, "/")
-	if len(parts) == 4 && parts[1] == "r" {
-		sort := strings.TrimSuffix(parts[3], ".json")
-		if sort != parts[3] && redditListingSorts[sort] {
-			if cursor == "" {
-				return []string{"/r/" + parts[2] + "/" + sort + "/"}
-			}
-			q := url.Values{"after": {base64.StdEncoding.EncodeToString([]byte(cursor))}, "feedLength": {"0"}, "name": {parts[2]}, "t": {"DAY"}}
-			return []string{"/svc/shreddit/community-more-posts/" + sort + "/?" + q.Encode()}
-		}
-	}
-	if path == "/api/info" {
-		id := req.URL.Query().Get("id")
-		if strings.HasPrefix(id, "t3_") {
-			return []string{"/comments/" + strings.TrimPrefix(id, "t3_") + "/"}
-		}
-	}
-	if redditCommentsPath(path) && !strings.Contains(path, "/_/") {
-		q := req.URL.Query()
-		q.Del("raw_json")
-		post := strings.TrimSuffix(strings.TrimPrefix(path, "/comments/"), ".json")
-		target := "/comments/" + post + "/"
-		if encoded := q.Encode(); encoded != "" {
-			target += "?" + encoded
-		}
-		return []string{target}
-	}
-	return nil
-}
-
-func redditMatch(spec redditSpec, req *http.Request) redditMatchKind {
+func redditMatch(spec redditSpec, req *http.Request) bool {
 	if req.Method != http.MethodGet || req.URL.Scheme != "https" || req.URL.Host != spec.Host || req.URL.User != nil {
-		return redditNoMatch
+		return false
 	}
-	target := req.URL.RequestURI()
-	if target == spec.Target {
-		return redditExact
+	if spec.CursorFrom == nil {
+		return req.URL.RequestURI() == spec.Target
 	}
-	cursor, hasCursor := redditCursor(target)
-	if spec.CursorFrom != nil && !hasCursor {
-		return redditNoMatch
+	u := *req.URL
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q["after"]) != 1 || q.Get("after") == "" {
+		return false
 	}
-	if spec.CursorFrom == nil && hasCursor {
-		return redditNoMatch
-	}
-	if spec.CursorFrom != nil && redditStripCursor(target) == spec.Target {
-		return redditExact
-	}
-	for _, alternative := range redditHTMLAlternatives(spec.Target, cursor) {
-		if target == alternative {
-			return redditHTML
-		}
-	}
-	return redditNoMatch
+	q.Del("after")
+	u.RawQuery = q.Encode()
+	return u.RequestURI() == spec.Target
 }
 
 func (b *redditBinding) roundTrip(req *http.Request) (*http.Response, error) {
@@ -490,27 +382,19 @@ func (b *redditBinding) roundTrip(req *http.Request) (*http.Response, error) {
 		return nil, errUnprovenRedditCall
 	}
 	spec := b.specs[b.next]
-	match := redditMatch(spec, req)
-	if match == redditNoMatch || match == redditExact && b.attempts != 0 || match == redditHTML && (b.attempts != 1 || !b.firstJSON) {
+	if b.blocked || !redditMatch(spec, req) {
 		return nil, errUnprovenRedditCall
 	}
+	b.blocked = true
 	b.sent++
 	b.totalSent++
-	b.attempts++
-	if match == redditExact {
-		b.firstJSON = true
-	}
 	ordinal := b.totalSent
 	req = req.WithContext(withXExchange(req.Context(), ordinal))
 	response, err := b.proof.RoundTrip(req)
 	b.done++
-	if err == nil {
-		fallback := match == redditExact && response.StatusCode == http.StatusForbidden && len(redditHTMLAlternatives(spec.Target, "")) > 0
-		if !fallback {
-			b.next++
-			b.attempts = 0
-			b.firstJSON = false
-		}
+	if err == nil && response.StatusCode == http.StatusOK {
+		b.next++
+		b.blocked = false
 	}
 	return response, err
 }
@@ -606,8 +490,6 @@ func (w Reddit) Run(ctx context.Context, l coordinator.Lease) string {
 		Token: session.Token, Cookies: session.Cookies,
 		Transport:     &redditSwitchboard{binding: binding},
 		MinRequestGap: w.MinRequestGap,
-		// The proof plan explicitly authorizes reddit-go's derived HTML reads.
-		PublicHTMLFallback: true,
 	})
 	ctx = reddit.WithRateLimitWaitCallback(ctx, func(wait reddit.RateLimitWait) {
 		w.limited(time.Until(wait.WaitUntil))
@@ -665,11 +547,14 @@ func (w Reddit) read(ctx context.Context, client *reddit.Client, request coordin
 	case "post_comments":
 		pageCtx := withXExchange(ctx, binding.totalSent+1)
 		end := diagnostics.Start(pageCtx, "page_wall", binding.totalSent+1)
+		// reddit-go uses zero for its default expansion budget.
+		remaining := len(binding.specs) - 1
+		if remaining == 0 {
+			remaining = -1
+		}
 		_, _, err := client.PostCommentsContext(pageCtx, request.PostID, &reddit.PostCommentsOptions{
 			Sort: request.Sort, Limit: request.Limit, Depth: request.Depth,
-			// Bound library expansion work; the plan binding applies its stricter
-			// per-lease expansion count before any additional request can escape.
-			MaxMoreRequests: maxRedditExchanges,
+			MaxMoreRequests: remaining,
 		})
 		end(diagnosticOutcome(pageCtx, err))
 		return "", err

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/teslashibe/scarlett-node/internal/worker"
@@ -32,6 +33,18 @@ func redditPoolFixture(t *testing.T) (*servicePool, accountFile) {
 		saveVerifiedRedditFixture(t, p, account.Path, "t2_"+account.ID, "User-"+account.ID)
 	}
 	return p, f
+}
+
+func TestRedditRelayAdvertisementRequiresOptIn(t *testing.T) {
+	p, _ := redditPoolFixture(t)
+	p.config.XRelay = false
+	if len(healthKind(t, p, "reddit_read").ProofModes) != 0 {
+		t.Fatal("relay advertised before opt-in")
+	}
+	p.config.XRelay = true
+	if !slices.Equal(healthKind(t, p, "reddit_read").ProofModes, []string{"mpc", "relay"}) {
+		t.Fatal("missing advertised Reddit proof modes")
+	}
 }
 
 func TestRedditPoolSelectsDistinctVerifiedAccounts(t *testing.T) {
