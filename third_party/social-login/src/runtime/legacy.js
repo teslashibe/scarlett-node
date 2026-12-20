@@ -34,6 +34,9 @@ import { promisify } from "node:util";
 import os from "node:os";
 import { chromium } from "playwright";
 import { currentLoginBudget, credentialSubmission, loginSleep } from "./login-budget.js";
+import { AccountSignup } from "../signup/signup.js";
+import { startCDPProxyBridge } from "../proxy/bridge.js";
+import { clearRedditNativeCaptcha } from "../platforms/reddit-native-captcha.js";
 
 const PORT = parseInt(process.env.PORT || "8090", 10);
 const HEADLESS = String(process.env.CAP_HEADLESS || "true") !== "false";
@@ -519,7 +522,17 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
   await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
   const port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
-  const args = cdpBrowserArgs({ port, dir, proxyUrl });
+  let proxyBridge;
+  let effectiveProxy = proxyUrl;
+  if (proxyUrl) {
+    const parsedProxy = new URL(proxyUrl);
+    if (parsedProxy.username || parsedProxy.password) {
+      proxyBridge = await startCDPProxyBridge(proxyUrl);
+      effectiveProxy = proxyBridge.url;
+    }
+  }
+  const args = cdpBrowserArgs({ port, dir, proxyUrl: effectiveProxy });
+
   const executable = cdpBrowserExecutable();
   budget?.use("browser");
   const child = spawn(executable, args, { detached: true, stdio: "ignore" });
@@ -543,6 +556,7 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
       rawClose: async () => {
         await browser.close().catch(() => {});
         child.kill("SIGTERM");
+        await proxyBridge?.close();
       },
     });
     session.page = context.pages()[0] || await context.newPage();
@@ -550,6 +564,7 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
   } catch (error) {
     if (browser) await browser.close().catch(() => {});
     child.kill("SIGTERM");
+    await proxyBridge?.close();
     throw error;
   }
 }
@@ -2430,12 +2445,81 @@ function redditLoginResult(contextCookies, pageUrl, { ok = false, hints = [] } =
   };
 }
 
-async function capsolverSolveRedditEnterprise() {
+function redditPreloginCaptchaForm({ expectedSitekey, expectedWebsiteURL, expectedFormAction, expectedBinding, matchResponse, nativeFence, token, inspect = false } = {}) {
+  const reject = reason => inspect ? { form: null, diagnostic: { reason } } : null;
+  if (location.origin !== "https://www.reddit.com" || !["/login/", "/register/"].includes(location.pathname)) return reject("location_unsupported");
+  if (document.forms.length !== 1) return reject("form_count_unsupported");
+  if (expectedWebsiteURL && location.href !== expectedWebsiteURL) return reject("page_changed");
+  const websiteURL = location.href;
+  const form = document.forms[0];
+  const widgets = form.querySelectorAll("[data-sitekey]");
+  const widget = widgets[0];
+  const action = new URL(form.action, location.href);
+  if (expectedFormAction && action.href !== expectedFormAction) return reject("action_changed");
+  const response = form.querySelector('textarea[name="g-recaptcha-response"]');
+  const sitekey = widget?.getAttribute("data-sitekey") || "";
+  if (form.method !== "post" || action.origin !== "https://www.reddit.com" || !["/login/", "/register/"].includes(action.pathname) ||
+    form.onsubmit || form.hasAttribute("onsubmit") || widgets.length !== 1 || widget?.getAttribute("data-callback") !== "submit" ||
+    widget?.hasAttribute("data-s") || !/^[A-Za-z0-9_-]{20,100}$/.test(sitekey) || expectedSitekey && sitekey !== expectedSitekey) return reject("form_unsupported");
+  const captured = { sitekey, websiteURL, formAction: action.href };
+  if (!response) return inspect ? { form: null, pendingForm: captured, diagnostic: { reason: "response_missing" } } : null;
+  if (form.elements.length !== 1 || form.elements[0] !== response) return reject("controls_unsupported");
+  if (expectedBinding && (expectedBinding.form !== form || expectedBinding.response !== response || expectedBinding.widget !== widget)) return reject("form_changed");
+  if (matchResponse !== undefined && (typeof matchResponse !== "string" || response.value !== matchResponse)) return reject("response_changed");
+  const currentMatches = value => location.href === websiteURL && document.forms.length === 1 && document.forms[0] === form &&
+    form.method === "post" && new URL(form.action, location.href).href === action.href && !form.onsubmit && !form.hasAttribute("onsubmit") &&
+    form.elements.length === 1 && form.elements[0] === response && response.form === form && response.name === "g-recaptcha-response" &&
+    response.value === value && form.querySelectorAll("[data-sitekey]").length === 1 && form.querySelector("[data-sitekey]") === widget &&
+    widget.getAttribute("data-sitekey") === sitekey && widget.getAttribute("data-callback") === "submit" && !widget.hasAttribute("data-s");
+  if (nativeFence) {
+    if (!/^[A-Za-z0-9_]{20,100}$/.test(nativeFence.name) || typeof nativeFence.nonce !== "string" ||
+      typeof window[nativeFence.name] !== "function" || Object.hasOwn(form, "submit")) return reject("fence_unsupported");
+    const nativeSubmit = HTMLFormElement.prototype.submit;
+    const notify = window[nativeFence.name];
+    let attempts = 0;
+    const fencedSubmit = function () {
+      attempts++;
+      const value = response.value;
+      const accepted = this === form && attempts === 1 && /^[A-Za-z0-9_.-]{20,16384}$/.test(value) && currentMatches(value);
+      void notify({ nonce: nativeFence.nonce, accepted, token: accepted ? value : "" }).catch(() => {});
+      if (accepted) nativeSubmit.call(form);
+    };
+    Object.defineProperty(form, "submit", { value: fencedSubmit });
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      fencedSubmit.call(form);
+    }, { capture: true });
+  }
+  if (token) {
+    response.value = token;
+    response.dispatchEvent(new Event("input", { bubbles: true }));
+    response.dispatchEvent(new Event("change", { bubbles: true }));
+    if (!currentMatches(token)) {
+      response.value = "";
+      return reject("form_changed");
+    }
+    HTMLFormElement.prototype.submit.call(form);
+  }
+  return inspect ? { form: captured, diagnostic: { reason: "form_matched" } } : captured;
+}
+
+async function clearRedditPreloginCaptcha(context, page) {
+  const challenge = await page.evaluate(redditPreloginCaptchaForm, { inspect: true });
+  if (!challenge?.form) return false;
+  return clearRedditNativeCaptcha(context, page, challenge.form, {
+    formGuard: redditPreloginCaptchaForm,
+    apiKey: CAPSOLVER_API_KEY,
+    timeoutMs: CAPSOLVER_SOLVE_TIMEOUT_MS,
+  });
+}
+
+async function capsolverSolveRedditEnterprise({ websiteURL = "https://www.reddit.com/login", pageAction = "login" } = {}) {
   const task = {
     type: "ReCaptchaV3EnterpriseTaskProxyLess",
-    websiteURL: "https://www.reddit.com/login",
+    websiteURL,
     websiteKey: REDDIT_RECAPTCHA_SITE_KEY,
-    pageAction: "login",
+    pageAction,
     isEnterprise: true,
     minScore: 0.9,
     isSession: true,
@@ -2829,6 +2913,28 @@ const BROWSER_LOGIN_RECIPES = {
 
 export { classifyLinkedInScreen, isHardProxyTunnelError, shouldReuseLinkedInSession };
 export const hasBrowserLoginRecipe = (platform) => Boolean(BROWSER_LOGIN_RECIPES[platform]);
+export const hasBrowserSignupRecipe = (platform) => platform === "x" || platform === "reddit";
+
+async function runBrowserSignup(platform, input, proxyUrl, profileKey, signal) {
+  if (!hasBrowserSignupRecipe(platform)) throw new Error("unknown signup platform " + platform);
+  const cancelled = () => Boolean(signal?.aborted);
+  const release = await acquireAdmission(cancelled, signal);
+  try {
+    if (cancelled()) throw new AdmissionError("request_cancelled", "request cancelled before browser signup");
+    return await withProfileLock(profileKey, () => {
+      currentLoginBudget()?.check();
+      const signup = new AccountSignup({
+        openSession: openLoginSession,
+        solveRedditCaptcha: CAPSOLVER_API_KEY ? capsolverSolveRedditEnterprise : undefined,
+        clearPreloginCaptcha: CAPSOLVER_API_KEY ? clearRedditPreloginCaptcha : undefined,
+        applySolverCookies: applyCapsolverSessionCookies,
+      });
+      return signup.signup(platform, input, proxyUrl, profileKey, signal);
+    });
+  } finally {
+    release();
+  }
+}
 
 async function runBrowserLogin(platform, input, proxyUrl, profileKey, signal) {
   const recipe = BROWSER_LOGIN_RECIPES[platform];
@@ -2959,6 +3065,7 @@ export const __test = {
   discoverLinkedInVoyagerQueryIDs,
   linkedinQueryIDCache,
   runBrowserLogin,
+  runBrowserSignup,
   loginLinkedIn,
   prewarmX,
   harvestX,

@@ -5,6 +5,23 @@ for browser login. A verification code continues the retained browser page.
 No TOTP seed is required. Source, license and patch provenance live in
 `third_party/social-login`; `scripts/verify-social-login.mjs` validates the pins.
 
+Signed desktop and headless builds use the interactive helper at Scarlett Node
+revision `191c5e949f5de825068327e153146944beedd7d3`. Preparation verifies the
+archive checksum and source manifest before installing dependencies. A change
+to the development snapshot alone cannot add endpoints to installed helpers.
+
+## Development snapshot only
+
+Local X and Reddit native browser onboarding is available through `POST /v1/signup` and
+`POST /v1/signup/bounded` with the same profile, sticky-proxy and budget binding
+as browser login. The mailbox or phone provider and browser share the caller's
+HTTP/SOCKS5 proxy, and every X signup verifies its actual public egress before
+submitting the phone number. X phone OTP is supplied by
+[TextVerified](https://www.textverified.com/) using a unique per-account number;
+no phone credential or message body is logged. Reddit email is supplied by
+[mail.tm](https://mail.tm/). Signup returns only validated X `auth_token` +
+`ct0` cookies or an authenticated Reddit `reddit_session` + `token_v2` pair.
+
 ## Desktop prerequisites
 
 The native build supplies Node 22.23.3 and the lockfile-pinned Playwright library.

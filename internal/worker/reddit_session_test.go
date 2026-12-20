@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -138,22 +136,10 @@ func TestReadRedditSessionRejectsMalformedPublicAndIncompleteSessions(t *testing
 	if err := localfs.WriteAtomic(path, valid, true); err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" {
-		if runtimePublic(path) {
-			t.Fatal("unexpected public fixture")
-		}
-		if err := os.Chmod(path, 0644); err == nil {
-			if RedditConfigured(path) {
-				t.Fatal("shared Reddit session accepted")
-			}
-		}
+	if err := makeSessionPublic(path); err != nil {
+		t.Fatal(err)
 	}
-	// Windows OpenPrivate tests cover the ACL sharing rejection; Unix mode
-	// permission bits do not describe that platform's access control.
-
-}
-
-func runtimePublic(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().Perm()&0077 != 0
+	if RedditConfigured(path) {
+		t.Fatal("shared Reddit session accepted")
+	}
 }

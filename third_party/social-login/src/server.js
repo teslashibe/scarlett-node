@@ -86,6 +86,15 @@ export function createServer(activeService = service, token = bearerToken) {
         const { status, result } = await activeService.login(request, controller.signal);
         return json(res, status, success(result));
       }
+      if (req.method === "POST" && (req.url === "/v1/signup" || req.url === "/v1/signup/bounded")) {
+        authorize(req, token);
+        const request = await readJSON(req);
+        if (req.url === "/v1/signup/bounded" && !request.budget) {
+          throw new ServiceError("invalid_budget", "bounded signup requires a budget", 400);
+        }
+        const { status, result } = await activeService.signup(request, controller.signal);
+        return json(res, status, success(result));
+      }
       if (req.method === "POST" && req.url === "/v1/profiles/prewarm") {
         authorize(req, token);
         return json(res, 200, success(await activeService.prewarm(await readJSON(req), controller.signal)));
