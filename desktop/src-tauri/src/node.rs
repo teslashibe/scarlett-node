@@ -401,6 +401,26 @@ fn read_health(value: &Value) -> Value {
     {
         reads.insert("search_rest_until".into(), until.into());
     }
+    if let Some(stage) = value["warmup_stage"].as_str().filter(|s| {
+        matches!(
+            *s,
+            "cooloff" | "light_reads" | "graduated_search" | "seasoned"
+        )
+    }) {
+        reads.insert("warmup_stage".into(), Value::String(stage.into()));
+    }
+    if let Some(day) = value["warmup_day"]
+        .as_u64()
+        .filter(|n| (1..=30).contains(n))
+    {
+        reads.insert("warmup_day".into(), day.into());
+    }
+    if let Some(day_reads) = value["day_reads"].as_u64().filter(|n| *n <= 10_000) {
+        reads.insert("day_reads".into(), day_reads.into());
+    }
+    if let Some(day_limit) = value["day_limit"].as_u64().filter(|n| *n <= 10_000) {
+        reads.insert("day_limit".into(), day_limit.into());
+    }
     for op in [
         "search",
         "profile",
@@ -1231,6 +1251,7 @@ impl Node {
         concurrency: u8,
         auth_token: String,
         ct0: String,
+        aged: Option<bool>,
     ) -> Result<()> {
         let _guard = self.mutation.lock().await;
         valid_selection("x_read", &id, concurrency)?;
@@ -1240,18 +1261,13 @@ impl Node {
         self.accounts().await?;
         let input = serde_json::to_vec(&json!({"auth_token":auth_token,"ct0":ct0}))
             .map_err(|_| Error::InvalidInput)?;
-        self.call(
-            &[
-                "accounts",
-                "connect",
-                "x_read",
-                &id,
-                &concurrency.to_string(),
-            ],
-            Some(input),
-            X_ACCOUNT_WRITE_TIMEOUT,
-        )
-        .await?;
+        let concurrency_str = concurrency.to_string();
+        let mut args = vec!["accounts", "connect", "x_read", &id, &concurrency_str];
+        if aged == Some(true) {
+            args.push("--aged");
+        }
+        self.call(&args, Some(input), X_ACCOUNT_WRITE_TIMEOUT)
+            .await?;
         Ok(())
     }
     pub async fn connect_reddit(&self, id: String, concurrency: u8, session: String) -> Result<()> {
@@ -1281,6 +1297,7 @@ impl Node {
         reconnect: bool,
         username: String,
         password: String,
+        aged: Option<bool>,
     ) -> Result<XLoginStatus> {
         valid_selection("x_read", &id, concurrency)?;
         if username.is_empty()
@@ -1301,7 +1318,11 @@ impl Node {
             child,
             id: id.clone(),
         });
-        self.x_login_exchange(&mut login, json!({"action":"start","id":id,"concurrency":concurrency,"reconnect":reconnect,"username":username,"password":password})).await
+        let mut payload = json!({"action":"start","id":id,"concurrency":concurrency,"reconnect":reconnect,"username":username,"password":password});
+        if !reconnect && aged == Some(true) {
+            payload["aged"] = json!(true);
+        }
+        self.x_login_exchange(&mut login, payload).await
     }
     pub async fn continue_x_login(
         &self,
@@ -1403,26 +1424,25 @@ impl Node {
             .await?;
         browser_profile_projection(&raw)
     }
-    pub async fn import_x(&self, profile: String, id: String, concurrency: u8) -> Result<()> {
+    pub async fn import_x(
+        &self,
+        profile: String,
+        id: String,
+        concurrency: u8,
+        aged: Option<bool>,
+    ) -> Result<()> {
         let _guard = self.mutation.lock().await;
         valid_selection("x_read", &id, concurrency)?;
         if !browser_profile_id(&profile) {
             return Err(Error::InvalidInput);
         }
         self.accounts().await?;
-        let raw = self
-            .call(
-                &[
-                    "accounts",
-                    "import-x",
-                    &profile,
-                    &id,
-                    &concurrency.to_string(),
-                ],
-                None,
-                X_ACCOUNT_WRITE_TIMEOUT,
-            )
-            .await?;
+        let concurrency_str = concurrency.to_string();
+        let mut args = vec!["accounts", "import-x", &profile, &id, &concurrency_str];
+        if aged == Some(true) {
+            args.push("--aged");
+        }
+        let raw = self.call(&args, None, X_ACCOUNT_WRITE_TIMEOUT).await?;
         updated(&raw)
     }
     /// A re-import only targets an X account the node already has.
@@ -2472,6 +2492,7 @@ esac
             1,
             "synthetic-auth".into(),
             "synthetic-csrf".into(),
+            None,
         )
         .await
         .unwrap();
@@ -2488,7 +2509,8 @@ esac
                 "two".into(),
                 1,
                 "synthetic-auth".into(),
-                "synthetic-csrf".into()
+                "synthetic-csrf".into(),
+                None,
             )
             .await,
             Err(Error::DuplicateAccount)
@@ -3097,6 +3119,7 @@ esac
             1,
             "synthetic_token".into(),
             "synthetic_ct0".into(),
+            None,
         )
         .await
         .unwrap();
@@ -3111,7 +3134,7 @@ esac
             json!({"auth_token":"synthetic_token","ct0":"synthetic_ct0"})
         );
         assert_eq!(
-            node.connect_x("../x".into(), 1, "token".into(), "csrf".into())
+            node.connect_x("../x".into(), 1, "token".into(), "csrf".into(), None)
                 .await,
             Err(Error::InvalidInput)
         );
@@ -3186,7 +3209,7 @@ esac
         let profiles = node.browser_profiles().await.unwrap();
         assert_eq!(profiles.len(), 1);
         assert_eq!(
-            node.import_x(profiles[0].id.clone(), "browser-one".into(), 2)
+            node.import_x(profiles[0].id.clone(), "browser-one".into(), 2, None)
                 .await,
             Err(Error::BrowserBusy)
         );
@@ -3196,7 +3219,7 @@ esac
             "accounts\nimport-x\nfirefox_0123456789abcdef0123456789abcdef\nbrowser-one\n2\n"
         );
         assert_eq!(
-            node.import_x("/private/arbitrary-path".into(), "one".into(), 1)
+            node.import_x("/private/arbitrary-path".into(), "one".into(), 1, None)
                 .await,
             Err(Error::InvalidInput)
         );
@@ -3628,6 +3651,7 @@ printf '%s\n' '{"status":"updated","id":"one"}'
                 false,
                 "fixture".into(),
                 "synthetic-password".into(),
+                None,
             )
             .await
             .unwrap();
@@ -3638,8 +3662,15 @@ printf '%s\n' '{"status":"updated","id":"one"}'
             Err(Error::InvalidInput)
         ));
         assert!(matches!(
-            node.start_x_login("two".into(), 1, false, "fixture".into(), "password".into())
-                .await,
+            node.start_x_login(
+                "two".into(),
+                1,
+                false,
+                "fixture".into(),
+                "password".into(),
+                None,
+            )
+            .await,
             Err(Error::LoginBusy)
         ));
         assert_eq!(
@@ -3672,7 +3703,14 @@ printf '%s\n' '{"status":"updated","id":"one"}'
         let worker = node.clone();
         let started = tokio::spawn(async move {
             worker
-                .start_x_login("one".into(), 1, false, "fixture".into(), "password".into())
+                .start_x_login(
+                    "one".into(),
+                    1,
+                    false,
+                    "fixture".into(),
+                    "password".into(),
+                    None,
+                )
                 .await
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -3713,5 +3751,156 @@ printf '%s\n' '{"status":"updated","id":"one"}'
                 .any(|(key, value)| key == "SCARLETT_X_LOGIN_BROWSER"
                     && value == Some(browser.as_os_str()))
         );
+    }
+    #[test]
+    fn read_health_projects_allowlisted_warmup_fields_and_drops_invalid_values() {
+        for stage in ["cooloff", "light_reads", "graduated_search", "seasoned"] {
+            let projected = read_health(&json!({
+                "warmup_stage": stage,
+                "warmup_day": 14,
+                "day_reads": 0,
+                "day_limit": 10_000,
+                "secret": "private"
+            }));
+            assert_eq!(projected["warmup_stage"], json!(stage));
+            assert_eq!(projected["warmup_day"], json!(14));
+            assert_eq!(projected["day_reads"], json!(0));
+            assert_eq!(projected["day_limit"], json!(10_000));
+            assert!(projected.get("secret").is_none());
+        }
+        // Boundary values: warmup_day 1 and 30, day_reads/day_limit 0 and 10_000.
+        let low = read_health(&json!({"warmup_day": 1, "day_reads": 0, "day_limit": 0}));
+        assert_eq!(low["warmup_day"], json!(1));
+        assert_eq!(low["day_reads"], json!(0));
+        assert_eq!(low["day_limit"], json!(0));
+        let high = read_health(&json!({"warmup_day": 30, "day_reads": 10_000, "day_limit": 10_000}));
+        assert_eq!(high["warmup_day"], json!(30));
+        assert_eq!(high["day_reads"], json!(10_000));
+        assert_eq!(high["day_limit"], json!(10_000));
+        // Invalid or unallowlisted values are dropped individually.
+        for bad in [
+            json!({"warmup_stage": "unknown", "warmup_day": 0, "day_reads": -1, "day_limit": 10_001}),
+            json!({"warmup_stage": 123, "warmup_day": 31, "day_reads": 10_001, "day_limit": -5}),
+            json!({"warmup_stage": "COOLOFF", "warmup_day": 1.5, "day_reads": "5", "day_limit": true}),
+            json!({"warmup_stage": "cooloff\n", "warmup_day": -1, "day_reads": null, "day_limit": {}}),
+        ] {
+            assert_eq!(read_health(&bad), json!({}), "{bad}");
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn x_account_commands_forward_aged_flag_only_when_explicitly_requested() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("node");
+        let script = r##"#!/bin/sh
+case "$1 $2" in
+'accounts list') printf '[]';;
+'accounts connect') cat >/dev/null; printf '%s\n' "$@" > "$SCARLETT_STATE_DIR/args"; printf '{"status":"updated"}';;
+'accounts import-x') printf '%s\n' "$@" > "$SCARLETT_STATE_DIR/args"; printf '{"status":"updated"}';;
+'desktop x-login')
+  read -r start
+  printf '%s\n' "$start" > "$SCARLETT_STATE_DIR/login-start.json"
+  printf '%s\n' '{"status":"updated","id":"one"}'
+  ;;
+*) exit 1;;
+esac
+"##;
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let node = Node::new(tmp.path().join("state"), binary, tmp.path().join("helper"));
+
+        // connect_x: aged=Some(true) appends --aged; None / Some(false) omit it.
+        node.connect_x(
+            "one".into(),
+            1,
+            "synthetic_token".into(),
+            "synthetic_ct0".into(),
+            Some(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(node.state.join("args")).unwrap(),
+            "accounts\nconnect\nx_read\none\n1\n--aged\n"
+        );
+        node.connect_x(
+            "one".into(),
+            1,
+            "synthetic_token".into(),
+            "synthetic_ct0".into(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(node.state.join("args")).unwrap(),
+            "accounts\nconnect\nx_read\none\n1\n"
+        );
+
+        // import_x: aged=Some(true) appends --aged; None / Some(false) omit it.
+        let profile = "firefox_0123456789abcdef0123456789abcdef";
+        node.import_x(profile.into(), "one".into(), 1, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(node.state.join("args")).unwrap(),
+            format!("accounts\nimport-x\n{profile}\none\n1\n--aged\n")
+        );
+        node.import_x(profile.into(), "one".into(), 1, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(node.state.join("args")).unwrap(),
+            format!("accounts\nimport-x\n{profile}\none\n1\n")
+        );
+
+        // start_x_login: !reconnect && aged==Some(true) includes "aged": true.
+        node.start_x_login(
+            "one".into(),
+            1,
+            false,
+            "fixture".into(),
+            "synthetic-password".into(),
+            Some(true),
+        )
+        .await
+        .unwrap();
+        let payload: Value =
+            serde_json::from_slice(&std::fs::read(node.state.join("login-start.json")).unwrap())
+                .unwrap();
+        assert_eq!(payload["aged"], json!(true));
+
+        // start_x_login: reconnect=true never forwards "aged", even if Some(true).
+        node.start_x_login(
+            "one".into(),
+            1,
+            true,
+            "fixture".into(),
+            "synthetic-password".into(),
+            Some(true),
+        )
+        .await
+        .unwrap();
+        let payload: Value =
+            serde_json::from_slice(&std::fs::read(node.state.join("login-start.json")).unwrap())
+                .unwrap();
+        assert!(payload.get("aged").is_none());
+
+        // start_x_login: aged=None/Some(false) omits "aged".
+        node.start_x_login(
+            "one".into(),
+            1,
+            false,
+            "fixture".into(),
+            "synthetic-password".into(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+        let payload: Value =
+            serde_json::from_slice(&std::fs::read(node.state.join("login-start.json")).unwrap())
+                .unwrap();
+        assert!(payload.get("aged").is_none());
     }
 }

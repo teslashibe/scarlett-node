@@ -65,6 +65,8 @@ type Config struct {
 	// These values never enter coordinator reports or local public status.
 	ExpectedXStamp         string
 	ExpectedXIdentity      string
+	XMinGap                time.Duration
+	ObserveXOutcome        func(operation, verdict string, pages int) `json:"-"`
 	ExpectedRedditStamp    string
 	ObserveRedditRead      func(operation string, httpStatus int, served bool) `json:"-"`
 	ExpectedRedditIdentity string
@@ -75,7 +77,8 @@ type Config struct {
 	// README). SCARLETT_X_RELAY=0 opts out; the node then serves MPC-TLS only.
 	XRelay bool
 	// XRefresh is how often a warm X client's transaction-ID material is
-	// rebuilt in the background (SCARLETT_X_REFRESH_SECONDS; default 30 min).
+	// rebuilt in the background (SCARLETT_X_REFRESH_SECONDS; zero uses
+	// worker.DefaultXRefresh).
 	XRefresh          time.Duration
 	XPacingMode       string // conservative (default) or opt-in quota_budget
 	CodexConcurrency  int
@@ -238,7 +241,6 @@ func Load() (Config, error) {
 		default:
 			c.XRelay = true
 		}
-		c.XRefresh = 30 * time.Minute
 		if s := os.Getenv("SCARLETT_X_REFRESH_SECONDS"); s != "" {
 			v, e := strconv.Atoi(s)
 			if e != nil || v < 60 || v > 86400 {
@@ -731,7 +733,7 @@ func (p *WebProxy) ForRedditAccount(accountID string) *WebProxy {
 }
 
 func (p *WebProxy) forNumberedAccount(accountID string, prefix byte) *WebProxy {
-	if p == nil || p.Scheme != "socks5" || p.Host != "p.webshare.io" || p.Port != 1080 || p.Authorization == "" {
+	if p == nil || (p.Scheme != "socks5" && p.Scheme != "http") || p.Host != "p.webshare.io" || p.Authorization == "" {
 		return p
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(p.Authorization, "Basic "))
@@ -740,25 +742,38 @@ func (p *WebProxy) forNumberedAccount(accountID string, prefix byte) *WebProxy {
 	}
 	username, password, _ := strings.Cut(string(raw), ":")
 	hyphen := strings.LastIndex(username, "-")
-	if hyphen < 0 {
+	if hyphen <= 0 {
 		return p
 	}
-	base, err := strconv.Atoi(username[hyphen+1:])
-	if err != nil || base < 1 {
-		return p
-	}
-	index := -1
-	if len(accountID) >= 2 && len(accountID) <= 4 && accountID[0] == prefix {
-		if n, err := strconv.Atoi(accountID[1:]); err == nil && n >= 1 && n <= 100 {
-			index = n - 1
+	numberedIndex := func() int {
+		if len(accountID) >= 2 && len(accountID) <= 4 && accountID[0] == prefix {
+			if n, err := strconv.Atoi(accountID[1:]); err == nil && n >= 1 && n <= 100 {
+				return n - 1
+			}
 		}
+		return -1
 	}
-	if index < 0 {
-		h := fnv.New32a()
-		_, _ = h.Write([]byte(accountID))
-		index = int(h.Sum32() % 100)
+	if strings.HasSuffix(strings.ToLower(username), "-rotate") {
+		index := numberedIndex()
+		if index < 0 {
+			h := fnv.New32a()
+			_, _ = h.Write([]byte(string(prefix) + "-sticky\x00" + accountID))
+			index = int(h.Sum32() % 100)
+		}
+		username = username[:hyphen+1] + strconv.Itoa(1+index)
+	} else {
+		base, err := strconv.Atoi(username[hyphen+1:])
+		if err != nil || base < 1 {
+			return p
+		}
+		index := numberedIndex()
+		if index < 0 {
+			h := fnv.New32a()
+			_, _ = h.Write([]byte(accountID))
+			index = int(h.Sum32() % 100)
+		}
+		username = username[:hyphen+1] + strconv.Itoa(base+index)
 	}
-	username = username[:hyphen+1] + strconv.Itoa(base+index)
 	copy := *p
 	copy.Authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
 	return &copy

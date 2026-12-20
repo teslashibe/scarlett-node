@@ -599,14 +599,18 @@ $("x-form").addEventListener("submit", (event) => {
     }, REIMPORTED);
     return;
   }
+  const aged = $<HTMLInputElement>("x-aged").checked;
   void act(
-    () =>
-      api.connectX(
+    async () => {
+      await api.connectX(
         id,
         Number($<HTMLInputElement>("x-capacity").value),
         auth,
         ct0,
-      ),
+        aged,
+      );
+      $<HTMLInputElement>("x-aged").checked = false;
+    },
     "X account connected locally",
   );
 });
@@ -801,10 +805,12 @@ $("x-import").addEventListener("click", () => {
     }, REIMPORTED);
     return;
   }
+  const aged = $<HTMLInputElement>("x-aged").checked;
   void act(async () => {
-    await api.importX(profile, $<HTMLInputElement>("x-id").value.trim(), Number($<HTMLInputElement>("x-capacity").value), consent);
+    await api.importX(profile, $<HTMLInputElement>("x-id").value.trim(), Number($<HTMLInputElement>("x-capacity").value), consent, aged);
     for (const id of ["x-token", "x-ct0"]) $<HTMLInputElement>(id).value = "";
     $<HTMLInputElement>("x-consent").checked = false;
+    $<HTMLInputElement>("x-aged").checked = false;
   }, "X account imported on this device");
 });
 void loadBrowserProfiles();
@@ -823,6 +829,8 @@ function startReimport(a: Account) {
   capacity.disabled = true;
   for (const input of [id, capacity]) input.classList.add("locked");
   $<HTMLInputElement>("x-consent").checked = false;
+  $<HTMLInputElement>("x-aged").checked = false;
+  $("x-aged-row").hidden = true;
   $("x-reimport-title").textContent = `Re-import X · ${a.id}`;
   $("x-reimport").hidden = false;
   for (const field of ["x-profile", "x-token"])
@@ -844,6 +852,8 @@ function endReimport() {
   capacity.value = reimport.capacity_before;
   reimport = undefined;
   $("x-reimport").hidden = true;
+  $<HTMLInputElement>("x-aged").checked = false;
+  $("x-aged-row").hidden = false;
   for (const field of ["x-profile", "x-token"]) $(field).removeAttribute("aria-describedby");
 }
 function finishReimport(id: string) {

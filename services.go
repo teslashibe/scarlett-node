@@ -34,6 +34,8 @@ type servicePool struct {
 	next                                    map[string]int
 	accountMode, accountsError, healthError bool
 	xCooldowns                              map[string]xIdentityCooldown
+	xWarmup                                 map[string]xWarmupRecord
+	xWarmupStamp                            string
 	xInFlight                               map[string]int
 	activeCoordinatorLeases                 map[*accountLease]coordinator.ActiveLease
 	xIdentityError, xIdentityHealthError    bool
@@ -268,14 +270,15 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 func (p *servicePool) xAccounts() []worker.XAccount {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.refresh(time.Now())
+	now := time.Now()
+	p.refresh(now)
 	out := []worker.XAccount{}
 	if p.accountsError || p.healthError {
 		return out
 	}
 	keys := []string{}
 	for key, a := range p.accounts {
-		if a.spec.Service == "x_read" && !a.removed && !p.xRecoveryHolds(a) && (a.entry.state == "configured" || a.entry.state == "ready") {
+		if a.spec.Service == "x_read" && !a.removed && !p.xRecoveryHolds(a) && (a.entry.state == "configured" || a.entry.state == "ready") && !p.xFirstReadAt(a, now, p.xReadyAt(a, now)).After(now) {
 			keys = append(keys, key)
 		}
 	}
@@ -296,7 +299,7 @@ func (p *servicePool) xRefreshAllowed(path string) bool {
 	p.refresh(now)
 	for _, a := range p.accounts {
 		if a.spec.Service == "x_read" && a.spec.Path == path && !a.removed && !p.healthError && !p.accountsError && (a.entry.state == "configured" || a.entry.state == "ready") {
-			return !p.xRecoveryHolds(a) && !p.xReadyAt(a, now).After(now)
+			return !p.xRecoveryHolds(a) && !p.xFirstReadAt(a, now, p.xReadyAt(a, now)).After(now)
 		}
 	}
 	return false

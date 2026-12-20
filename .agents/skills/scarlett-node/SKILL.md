@@ -89,7 +89,8 @@ chmod 600 "$HOME/.config/scarlett-node/node.env"
 Optional settings in `node.env`:
 
 - Cloud server running `web`: set `SCARLETT_WEB_EGRESS_PROXY=http://user:pass@host:port` (non-intercepting HTTP `CONNECT` proxy).
-- Proxy routing for X or Reddit: set `SCARLETT_X_EGRESS_PROXY` or `SCARLETT_REDDIT_EGRESS_PROXY` to `(http|socks5)://[user:pass@]host:port`. With Webshare sticky SOCKS5 blocks, account IDs `x01` to `x100` and `r01` to `r100` map to consecutive sticky sessions automatically. A saved Reddit session's own `proxy` field takes precedence.
+- Proxy routing for X or Reddit: set `SCARLETT_X_EGRESS_PROXY` or `SCARLETT_REDDIT_EGRESS_PROXY` to `(http|socks5)://[user:pass@]host:port`. Global or country-specific Webshare sticky blocks (`socks5://user-1:pass@p.webshare.io:1080`, `socks5://user-us-994516:pass@p.webshare.io:1080`) map `x01` to `x100` and `r01` to `r100` to consecutive sticky sessions automatically, and Webshare `-rotate` usernames on `p.webshare.io` are automatically pinned to deterministic per-account sticky sessions (`-1` to `-100`) so X accounts never rotate IPs mid-session. A saved Reddit session's own `proxy` field takes precedence; X sessions never persist or dial `session.Proxy`.
+- X account warm-up: newly connected X accounts run a 4-stage warm-up ramp (`0–4h` cool-off, `4h–72h` profiles/posts/threads only at `4/hr` & `20/day`, `72h–7d` graduated search at `3` searches/hr & `60/day`, `7d+` seasoned at `30/hr` & `240/day`). Pass `--aged` on `accounts add|connect|import-x` (or check **Pre-aged X account** in the desktop app) for already-aged accounts.
 - MPC-TLS only for X and Reddit: set `SCARLETT_X_RELAY=0` (raises upload per read from tens of kilobytes to ~60 MB).
 - Relay-only web without the hidden browser: set `SCARLETT_WEB_BROWSER=off`.
 

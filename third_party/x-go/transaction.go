@@ -126,7 +126,6 @@ func (c *Client) fetchRaw(ctx context.Context, rawURL string) (string, error) {
 	req.Header.Set("User-Agent", c.userAgent)
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	req.Header.Set("Cookie", c.cookieHeader())
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

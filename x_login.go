@@ -36,6 +36,7 @@ type xLoginMessage struct {
 	ID          string `json:"id"`
 	Concurrency int    `json:"concurrency,omitempty"`
 	Reconnect   bool   `json:"reconnect,omitempty"`
+	Aged        bool   `json:"aged,omitempty"`
 	Username    string `json:"username,omitempty"`
 	Password    string `json:"password,omitempty"`
 	Code        string `json:"code,omitempty"`
@@ -146,9 +147,7 @@ func opaqueLoginID() string {
 	return hex.EncodeToString(b[:])
 }
 func newXLoginOperation(dir string, backend xLoginBackend) *xLoginOperation {
-	return &xLoginOperation{dir: dir, backend: backend, verify: verifyXLoginSession, verifyImported: func(ctx context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
-		return worker.VerifyXSession(ctx, session)
-	}, now: time.Now}
+	return &xLoginOperation{dir: dir, backend: backend, verify: verifyXLoginSession, now: time.Now}
 }
 func verifyXLoginSession(ctx context.Context, s x.Session, username, priorTwid string) (string, error) {
 	return verifyXLoginWithOptions(ctx, s, username, priorTwid)
@@ -425,6 +424,10 @@ func (o *xLoginOperation) finish(ctx context.Context, result *x.BrowserLoginResu
 	if err != nil || viewerID == "" {
 		return failure("verification_failed")
 	}
+	session.Proxy = ""
+	if strings.TrimSpace(session.UserAgent) == "" {
+		session.UserAgent = defaultXChromeUA
+	}
 	session.Twid = url.QueryEscape("u=" + viewerID)
 	if ctx.Err() != nil {
 		return failure("restart_login")
@@ -438,6 +441,9 @@ func (o *xLoginOperation) finish(ctx context.Context, result *x.BrowserLoginResu
 			return failure("identity_mismatch")
 		}
 		return failure("account_changed")
+	}
+	if !o.request.Reconnect || o.request.Aged {
+		_ = enrollXAccountWarmup(o.dir, identity.ID, o.now().UTC(), o.request.Aged)
 	}
 	id := o.request.ID
 	o.close()

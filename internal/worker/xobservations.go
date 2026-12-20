@@ -14,6 +14,10 @@ type ProviderRead struct {
 // ProviderReads is bounded by the provider's public operation catalog.
 type ProviderReads struct {
 	SearchRestUntil  int64         `json:"search_rest_until,omitempty"`
+	WarmupStage      string        `json:"warmup_stage,omitempty"`
+	WarmupDay        int           `json:"warmup_day,omitempty"`
+	DayReads         int           `json:"day_reads,omitempty"`
+	DayLimit         int           `json:"day_limit,omitempty"`
 	SubredditSearch  *ProviderRead `json:"subreddit_search,omitempty"`
 	SubredditListing *ProviderRead `json:"subreddit_listing,omitempty"`
 	PostInfo         *ProviderRead `json:"post_info,omitempty"`

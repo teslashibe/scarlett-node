@@ -237,7 +237,7 @@ history.attempts.sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_
 
 const args = (payload?: InvokeArgs): Record<string, unknown> => payload && !Array.isArray(payload) && !(payload instanceof ArrayBuffer) ? payload as Record<string, unknown> : {};
 const text = (payload: Record<string, unknown>, name: string) => String(payload[name] ?? "");
-function saveX(id: string, replace: boolean) {
+function saveX(id: string, replace: boolean, aged = false) {
   if (!/^[a-z0-9_-]{1,32}$/.test(id)) throw "invalid_input";
   const found = snapshot.accounts.find(account => account.id === id && account.service === "x_read");
   if (replace && !found) throw "invalid_input";
@@ -245,7 +245,14 @@ function saveX(id: string, replace: boolean) {
   if (!found) snapshot.accounts.push({ id, service: "x_read", concurrency: 1, username: "previewreader" });
   const health = observation.accounts!.find(account => account.id === id && account.service === "x_read");
   if (health) { health.state = "ready"; health.last_error_code = undefined; }
-  else observation.accounts!.push({ id, service: "x_read", state: "ready", in_flight: 0, username: "previewreader" });
+  else observation.accounts!.push({
+    id,
+    service: "x_read",
+    state: "ready",
+    in_flight: 0,
+    username: "previewreader",
+    reads: aged ? { warmup_stage: "seasoned", day_reads: 0, day_limit: 500 } : { warmup_stage: "cooloff" },
+  });
 }
 
 mockIPC((command, payload) => {
@@ -293,14 +300,14 @@ mockIPC((command, payload) => {
     case "resume_relay": snapshot.relay_halt_marker = false; observation.relay_halted = false; xService.proof_modes = ["mpc", "relay"]; return null;
     case "connect_codex": snapshot.login_pending = true; return null;
     case "cancel_login": snapshot.login_pending = false; return null;
-    case "connect_x": case "reconnect_x": saveX(text(data, "id"), command === "reconnect_x"); return null;
+    case "connect_x": case "reconnect_x": saveX(text(data, "id"), command === "reconnect_x", command === "connect_x" && data.aged === true); return null;
     case "browser_profiles": return [
       { id: "preview-chrome", browser: "chrome", label: "Chrome · Research profile" },
       { id: "preview-firefox", browser: "firefox", label: "Firefox · Personal profile" },
     ];
     case "import_x_profile": case "reimport_x_profile":
       if (!data.consent || !text(data, "profile")) throw "invalid_input";
-      saveX(text(data, "id"), command === "reimport_x_profile"); return null;
+      saveX(text(data, "id"), command === "reimport_x_profile", command === "import_x_profile" && data.aged === true); return null;
     case "start_x_login":
       challenge = { status: "pending", id: text(data, "id"), challenge_id: "preview-challenge", method: "email", destination: "preview@example.invalid", expires_at: new Date(Date.now() + 900_000).toISOString() };
       return structuredClone(challenge);
