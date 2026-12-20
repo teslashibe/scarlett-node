@@ -10,6 +10,8 @@ fn main() {
             "control_node",
             "open_network",
             "connect_x",
+            "connect_reddit",
+            "reconnect_reddit",
             "start_x_login",
             "continue_x_login",
             "cancel_x_login",

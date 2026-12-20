@@ -36,7 +36,7 @@ export function accountRemovalConfirmation(controls: RemovalControls) {
     if (pending || controls.dialog.open) return Promise.resolve(false);
     return new Promise((resolve) => {
       pending = { account, resolve };
-      controls.heading.textContent = `Remove ${account.service === "x_read" ? "X" : "Codex"} account ${account.id}?`;
+      controls.heading.textContent = `Remove ${account.service === "x_read" ? "X" : account.service === "reddit_read" ? "Reddit" : "Codex"} account ${account.id}?`;
       try {
         controls.dialog.showModal();
         controls.cancel.focus();

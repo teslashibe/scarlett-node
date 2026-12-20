@@ -13,6 +13,8 @@
     "allow-control-node",
     "allow-open-network",
     "allow-connect-x",
+    "allow-connect-reddit",
+    "allow-reconnect-reddit",
     "allow-start-x-login",
     "allow-continue-x-login",
     "allow-cancel-x-login",

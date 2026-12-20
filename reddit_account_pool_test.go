@@ -1,0 +1,170 @@
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/teslashibe/scarlett-node/internal/worker"
+)
+
+func saveVerifiedRedditFixture(t *testing.T, p *servicePool, path, id, username string) {
+	t.Helper()
+	identity := worker.VerifiedRedditIdentity{ID: id, Username: username, Stamp: worker.RedditSessionStamp(path)}
+	if err := saveRedditIdentity(p.config.StateDir, path, identity); err != nil {
+		t.Fatal("persist synthetic verified Reddit identity:", err)
+	}
+}
+
+func redditPoolFixture(t *testing.T) (*servicePool, accountFile) {
+	t.Helper()
+	p := poolFixture(t, "reddit_read")
+	p.config.RedditConcurrency = 2
+	p.entries["reddit_read"].capacity = 2
+	f := accountFile{Version: 1, Accounts: []providerAccount{}}
+	for _, id := range []string{"r01", "r02"} {
+		path := filepath.Join(p.config.StateDir, id+".json")
+		writePrivateFixture(path, []byte(redditCredential("saved-"+id)), 0600)
+		f.Accounts = append(f.Accounts, providerAccount{ID: id, Service: "reddit_read", Path: path, Concurrency: 1})
+	}
+	saveAccountFixture(t, p, f)
+	for _, account := range f.Accounts {
+		saveVerifiedRedditFixture(t, p, account.Path, "t2_"+account.ID, "User-"+account.ID)
+	}
+	return p, f
+}
+
+func TestRedditRelayAdvertisementRequiresOptIn(t *testing.T) {
+	p, _ := redditPoolFixture(t)
+	p.config.XRelay = false
+	if len(healthKind(t, p, "reddit_read").ProofModes) != 0 {
+		t.Fatal("relay advertised before opt-in")
+	}
+	p.config.XRelay = true
+	if !slices.Equal(healthKind(t, p, "reddit_read").ProofModes, []string{"mpc", "relay"}) {
+		t.Fatal("missing advertised Reddit proof modes")
+	}
+}
+
+func TestRedditPoolSelectsDistinctVerifiedAccounts(t *testing.T) {
+	p, f := redditPoolFixture(t)
+	one, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("first Reddit account unavailable")
+	}
+	two, ok := p.acquireAccount("reddit_read")
+	if !ok || one.id == two.id {
+		t.Fatal("distinct Reddit accounts not selected")
+	}
+	if one.config.RedditSession == two.config.RedditSession || one.config.ExpectedRedditStamp == "" || one.config.ExpectedRedditIdentity == "" || one.config.XSession == one.config.RedditSession {
+		t.Fatal("Reddit credentials and identity were not pinned")
+	}
+	if _, ok := p.acquireAccount("reddit_read"); ok {
+		t.Fatal("aggregate/per-account concurrency exceeded")
+	}
+	if h := healthKind(t, p, "reddit_read"); h.InFlight != 2 || h.Capacity != 2 {
+		t.Fatal("Reddit service occupancy incorrect", h)
+	}
+	p.finishAccount(one, "")
+	p.finishAccount(two, "")
+	for _, account := range f.Accounts {
+		if status := p.accountStatus(); len(status) != 2 || status[0].Service != "reddit_read" || status[1].Service != "reddit_read" {
+			t.Fatal("Reddit account status missing", status, account)
+		}
+	}
+}
+
+func TestRedditPoolAdmitsTwentyAccounts(t *testing.T) {
+	p := poolFixture(t, "reddit_read")
+	p.config.RedditConcurrency = 32
+	p.entries["reddit_read"].capacity = 32
+	f := accountFile{Version: 1, Accounts: []providerAccount{}}
+	for i := 1; i <= 20; i++ {
+		id := fmt.Sprintf("r%02d", i)
+		path := filepath.Join(p.config.StateDir, id+".json")
+		writePrivateFixture(path, []byte(redditCredential("saved-"+id)), 0600)
+		f.Accounts = append(f.Accounts, providerAccount{ID: id, Service: "reddit_read", Path: path, Concurrency: 1})
+	}
+	saveAccountFixture(t, p, f)
+	for _, account := range f.Accounts {
+		saveVerifiedRedditFixture(t, p, account.Path, "id"+account.ID, "User-"+account.ID)
+	}
+	leases := []*accountLease{}
+	for range 20 {
+		lease, ok := p.acquireAccount("reddit_read")
+		if !ok {
+			t.Fatal("20-account Reddit pool exhausted early", len(leases))
+		}
+		leases = append(leases, lease)
+	}
+	seen := map[string]bool{}
+	for _, lease := range leases {
+		if seen[lease.id] {
+			t.Fatal("account selected twice", lease.id)
+		}
+		seen[lease.id] = true
+		p.finishAccount(lease, "")
+	}
+}
+
+func TestRedditPoolSettlesProviderFailures(t *testing.T) {
+	p, _ := redditPoolFixture(t)
+	limited, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("rate-limit account unavailable")
+	}
+	failed, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("failed-read account unavailable")
+	}
+	p.finishAccount(limited, "reddit_rate_limited")
+	p.finishAccount(failed, "reddit_request_failed")
+	states := map[string]accountStatus{}
+	for _, row := range p.accountStatus() {
+		states[row.ID] = row
+	}
+	if got := states[limited.id]; got.State != "exhausted" || got.LastError != "reddit_rate_limited" || got.RestUntil.IsZero() {
+		t.Fatal("Reddit rate limit did not rest its account", got)
+	}
+	if got := states[failed.id]; got.State != "unreachable" || got.LastError != "reddit_request_failed" {
+		t.Fatal("Reddit read failure did not rest its account", got)
+	}
+}
+
+func TestRedditPoolRequiresVerifiedCurrentSession(t *testing.T) {
+	p, f := redditPoolFixture(t)
+	writePrivateFixture(f.Accounts[0].Path, []byte(redditCredential("changed")), 0600)
+	lease, ok := p.acquireAccount("reddit_read")
+	if !ok || lease.id != "r02" {
+		t.Fatal("changed unverified session remained eligible", lease, ok)
+	}
+	p.finishAccount(lease, "")
+	writePrivateFixture(f.Accounts[1].Path, []byte(redditCredential("changed-again")), 0600)
+	if _, ok := p.acquireAccount("reddit_read"); ok {
+		t.Fatal("unverified Reddit sessions admitted")
+	}
+	status := p.accountStatus()
+	for _, row := range status {
+		if row.State != "identity_unverified" || row.Capacity != 0 || !validAccountStatuses(status) {
+			t.Fatal("unverified Reddit account status incorrect", row)
+		}
+	}
+}
+
+func TestRedditLeaseReadyFencesReconnect(t *testing.T) {
+	p, f := redditPoolFixture(t)
+	lease, ok := p.acquireAccount("reddit_read")
+	if !ok {
+		t.Fatal("Reddit account unavailable")
+	}
+	if ready := lease.config.AccountReady(""); !ready {
+		t.Fatal("admitted Reddit session not ready")
+	}
+	writePrivateFixture(f.Accounts[0].Path, []byte(redditCredential("replacement")), 0600)
+	writePrivateFixture(f.Accounts[1].Path, []byte(redditCredential("replacement")), 0600)
+	if lease.config.AccountReady("") {
+		t.Fatal("reconnected Reddit session remained ready under old lease")
+	}
+	p.finishAccount(lease, "")
+}

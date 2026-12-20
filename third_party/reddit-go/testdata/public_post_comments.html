@@ -1,0 +1,20 @@
+<!doctype html>
+<html><body>
+<shreddit-post class="block" permalink="/r/ChatGPT/comments/post/example/" content-href="https://www.reddit.com/r/ChatGPT/comments/post/example/" view-context="CommentsPage" comment-count="5" created-timestamp="2026-12-18T13:02:59.343000+0000" domain="self.ChatGPT" id="t3_post" post-title="Example post" post-type="multi_media" score="121" upvote-ratio="0.8379888268156425" subreddit-name="ChatGPT" author="SeiryuuGR">
+  <shreddit-post-text-body slot="text-body">
+    <div class="mb-xs"><div id="t3_post-post-rtjson-content" class="md">
+      <p>First paragraph</p>
+      <div><p>Second <a href="https://example.com/post">paragraph</a></p></div>
+    </div></div>
+  </shreddit-post-text-body>
+</shreddit-post>
+<template for="deferred-comments">
+<shreddit-comment created="2026-12-18T13:02:59.921000+0000" author="alice" thingId="t1_root" depth="0" permalink="/r/ChatGPT/comments/post/comment/root/" score="5" postId="t3_post" is-mod-distinguished>
+  <div id="t1_root-comment-rtjson-content" slot="comment"><p>Root &amp; <a href="https://example.com">link</a></p><p>second line</p></div>
+</shreddit-comment>
+<shreddit-comment created="2026-12-18T13:03:59.921000+0000" author="bob" thingId="t1_existing" parentId="t1_root" depth="1" permalink="/r/ChatGPT/comments/post/comment/existing/" score="3" postId="t3_post">
+  <div id="t1_existing-comment-rtjson-content" slot="comment"><p>Existing reply</p></div>
+</shreddit-comment>
+<a class="more-comments-link" href="/r/ChatGPT/comments/post/comment/root/?force-legacy-sct=1" slot="more-comments-permalink">More replies</a>
+</template>
+</body></html>

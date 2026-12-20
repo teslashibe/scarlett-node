@@ -48,6 +48,7 @@ chromium.launchPersistentContext = async (dir, options) => {
 const {SocialLoginService} = await import('../third_party/social-login/src/service.js');
 const {createServer} = await import('../third_party/social-login/src/server.js');
 const {__test: runtime} = await import('../third_party/social-login/src/runtime/legacy.js');
+runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...params, stealth: true }));
 const service = new SocialLoginService({runtime: {...runtime, async runBrowserLogin(platform, input, ...args) {
   if (input.challengeHold) {
     if (input.challengeHold.page === retainedPage) observed.retainedPageContinuations++;

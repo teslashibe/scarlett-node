@@ -37,6 +37,7 @@ type servicePool struct {
 	xInFlight                               map[string]int
 	activeCoordinatorLeases                 map[*accountLease]coordinator.ActiveLease
 	xIdentityError, xIdentityHealthError    bool
+	redditIdentityError                     bool
 	xEligibility                            func(string, string, time.Time) time.Time
 	availabilityChanges                     chan<- struct{}
 	xRecovery                               func() ([]attempts.Record, error)
@@ -57,7 +58,7 @@ type servicePool struct {
 }
 
 func newServicePool(c config.Config) *servicePool {
-	p := &servicePool{next: map[string]int{}, config: c, entries: map[string]*serviceEntry{"codex": {capacity: c.CodexConcurrency}, "x_read": {capacity: c.XConcurrency}, "web": {capacity: c.WebConcurrency}}}
+	p := &servicePool{next: map[string]int{}, config: c, entries: map[string]*serviceEntry{"codex": {capacity: c.CodexConcurrency}, "x_read": {capacity: c.XConcurrency}, "reddit_read": {capacity: c.RedditConcurrency}, "web": {capacity: c.WebConcurrency}}}
 	if c.XAccountConcurrency > 0 {
 		p.entries["x_read"].capacity = min(c.XConcurrency, c.XAccountConcurrency)
 	}
@@ -135,6 +136,7 @@ func (p *servicePool) refresh(now time.Time) {
 		}
 		refreshAccount(p.accounts[kind+":legacy"], now, helperError != nil)
 	}
+	p.refreshRedditIdentities()
 	p.refreshXRecovery()
 }
 
@@ -152,7 +154,11 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 	now := time.Now()
 	p.refresh(now)
 	out := []coordinator.ServiceHealth{}
-	for _, kind := range []string{"codex", "x_read", "web"} {
+	kinds := []string{"codex", "x_read", "web"}
+	if p.entries["reddit_read"].enabled {
+		kinds = append(kinds, "reddit_read")
+	}
+	for _, kind := range kinds {
 		s := p.entries[kind]
 		capacity := 0
 		if s.enabled {
@@ -243,7 +249,7 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 			// A node that has halted relay after catching its verifier, or
 			// rests it after unopened sessions, keeps advertising MPC so the
 			// coordinator keeps sending it that work.
-			if kind == "x_read" && p.config.XRelay {
+			if (kind == "x_read" || kind == "reddit_read") && p.config.XRelay {
 				if worker.RelayPaused() {
 					h.ProofModes = []string{"mpc"}
 				} else {
@@ -324,7 +330,7 @@ func (p *servicePool) finish(kind, code string) {
 // configuration, never the advertised capacity that refresh and renewal adjust.
 func (p *servicePool) capacity() int {
 	total := 0
-	for kind, ceiling := range map[string]int{"codex": p.config.CodexConcurrency, "x_read": p.config.XConcurrency, "web": p.config.WebConcurrency} {
+	for kind, ceiling := range map[string]int{"codex": p.config.CodexConcurrency, "x_read": p.config.XConcurrency, "reddit_read": p.config.RedditConcurrency, "web": p.config.WebConcurrency} {
 		if p.config.Enabled(kind) {
 			total += ceiling
 		}

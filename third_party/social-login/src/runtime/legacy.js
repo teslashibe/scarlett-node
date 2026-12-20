@@ -484,6 +484,27 @@ function webglSpoofInit() {
   try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
 }
 
+function cdpBrowserExecutable() {
+  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
+  const system = process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  return fs.existsSync(system) ? system : chromium.executablePath();
+}
+
+function cdpBrowserArgs({ port, dir, proxyUrl, headless = HEADLESS, platform = process.platform, noSandbox = process.env.CAP_NO_SANDBOX }) {
+  const args = [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${dir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+  ];
+  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
+  if (headless) args.push("--headless=new");
+  if (platform === "linux" && noSandbox !== "false") args.push("--no-sandbox");
+  return args;
+}
+
 // openCDPSession starts a dedicated persistent Chrome profile and attaches to
 // it through Chrome's supported DevTools protocol instead of Playwright's
 // launch flags. X's Castle flow currently rejects Playwright-launched Chrome
@@ -498,16 +519,8 @@ async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
   await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
   const port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
-  const args = [
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${dir}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-  ];
-  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
-  const executable = BROWSER_EXECUTABLE || (process.platform === "darwin"
-    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    : process.platform === "linux" ? "/opt/google/chrome/chrome" : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+  const args = cdpBrowserArgs({ port, dir, proxyUrl });
+  const executable = cdpBrowserExecutable();
   budget?.use("browser");
   const child = spawn(executable, args, { detached: true, stdio: "ignore" });
   let browser;
@@ -2390,6 +2403,11 @@ const REDDIT_CAPSOLVER_ATTEMPTS = Math.min(
   Math.max(1, parseInt(process.env.REDDIT_CAPSOLVER_ATTEMPTS || "3", 10) || 3),
 );
 
+function normalizeRedditUsername(value) {
+  // Spreadsheet exports often prefix usernames with an Excel text marker.
+  return String(value || "").trim().replace(/^'+/, "");
+}
+
 function redditCookieMap(cookies) {
   const map = {};
   for (const c of cookies) {
@@ -2633,6 +2651,7 @@ async function loginRedditViaCapSolver(context, page, { username, password, otp 
 // CapSolver, fall back to the warmed-profile in-page click path.
 // Returns the reddit_session + token_v2 cookies the Go client reuses.
 async function loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
+  username = normalizeRedditUsername(username);
   const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey });
   try {
     const bodyText = () => page.locator("body").innerText().catch(() => "");
@@ -2946,6 +2965,9 @@ export const __test = {
   runProfileHarvest,
   openLoginSession,
   openPlaywrightLoginSession,
+  cdpBrowserExecutable,
+  cdpBrowserArgs,
+  normalizeRedditUsername,
   setCDPSessionOpener(opener) {
     const previous = cdpSessionOpener;
     cdpSessionOpener = opener;

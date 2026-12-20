@@ -84,7 +84,7 @@ const (
 // webReportMargin for web. A Codex worker keeps no margin of its own, and its
 // retries keep the web one.
 func ReportMargin(service string) time.Duration {
-	if service == "x_read" {
+	if service == "x_read" || service == "reddit_read" {
 		return xReportMargin
 	}
 	return webReportMargin

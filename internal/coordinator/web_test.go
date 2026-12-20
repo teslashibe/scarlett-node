@@ -111,18 +111,31 @@ func TestOpenAPIDescribesWeb(t *testing.T) {
 		return out
 	}
 	schemas := get(spec["components"], "schemas")
-	if get(schemas, "Heartbeat", "properties", "capacity", "maximum") != 96 || get(schemas, "Heartbeat", "properties", "services", "maxItems") != 3 {
+	if get(schemas, "Heartbeat", "properties", "capacity", "maximum") != 128 || get(schemas, "Heartbeat", "properties", "services", "maxItems") != 4 {
 		t.Fatal("heartbeat limits")
 	}
-	if !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "kind", "enum")), []string{"codex", "x_read", "web"}) || !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "egress", "enum")), []string{"direct", "proxy"}) {
+	if !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "kind", "enum")), []string{"codex", "x_read", "reddit_read", "web"}) || !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "egress", "enum")), []string{"direct", "proxy"}) {
 		t.Fatal("service kinds or egress")
 	}
 	if !slices.Contains(strs(get(schemas, "Lease", "properties", "service_type", "enum")), "web") || get(schemas, "Lease", "properties", "web_request", "$ref") != "#/components/schemas/WebRequest" || get(schemas, "Lease", "properties", "web_payload", "$ref") != "#/components/schemas/WebPayload" {
 		t.Fatal("lease web fields")
 	}
-	branch := get(schemas, "Lease", "oneOf", 2)
+	branch := get(schemas, "Lease", "oneOf", 3)
 	if !slices.Equal(strs(get(branch, "required")), []string{"service_type", "web_request", "web_payload"}) || !slices.Equal(strs(get(branch, "properties", "service_type", "enum")), []string{"web"}) || get(branch, "properties", "max_output_tokens", "maximum") != 0 {
 		t.Fatal("lease web branch")
+	}
+	redditBranch := get(schemas, "Lease", "oneOf", 2)
+	if !slices.Equal(strs(get(redditBranch, "required")), []string{"service_type", "reddit_request", "reddit_payload"}) || !slices.Equal(strs(get(redditBranch, "properties", "service_type", "enum")), []string{"reddit_read"}) {
+		t.Fatal("lease Reddit branch")
+	}
+	redditPayload := get(schemas, "RedditPayload")
+	if get(redditPayload, "additionalProperties") != false || get(redditPayload, "properties", "max_attempts", "maximum") != 20 || get(redditPayload, "properties", "exchanges", "maxItems") != 10 || !slices.Equal(strs(get(redditPayload, "properties", "exchanges", "items", "properties", "host", "enum")), []string{"www.reddit.com"}) {
+		t.Fatal("Reddit payload schema")
+	}
+	for _, code := range []string{"reddit_rate_limited", "reddit_incomplete", "reddit_request_failed"} {
+		if !slices.Contains(strs(get(schemas, "Failure", "properties", "code", "enum")), code) {
+			t.Fatal("missing Reddit failure code", code)
+		}
 	}
 	if get(schemas, "WebRequest", "additionalProperties") != false || !slices.Equal(strs(get(schemas, "WebRequest", "properties", "operation", "enum")), []string{"scrape"}) || get(schemas, "WebRequest", "properties", "url", "maxLength") != 2048 {
 		t.Fatal("web request schema")

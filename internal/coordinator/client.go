@@ -56,6 +56,10 @@ type Lease struct {
 	VerifierToken string          `json:"verifier_token,omitempty"`
 	XRequest      *XRequest       `json:"x_request,omitempty"`
 	XPayload      json.RawMessage `json:"x_payload,omitempty"`
+	// Set for Reddit jobs: the bounded public inputs and exact verifier
+	// reddit.read exchanges that bind every page and fallback request.
+	RedditRequest *RedditRequest  `json:"reddit_request,omitempty"`
+	RedditPayload json.RawMessage `json:"reddit_payload,omitempty"`
 	// Set for web jobs: the canonical page to fetch and the exact verifier
 	// web.fetch payload that binds it.
 	WebRequest *WebRequest     `json:"web_request,omitempty"`
@@ -86,6 +90,19 @@ type XRequest struct {
 	PostID    string `json:"post_id,omitempty"`
 	Count     int    `json:"count,omitempty"`
 	Pages     int    `json:"pages,omitempty"`
+}
+
+// RedditRequest is bounded public Reddit work. PostID is the bare base-36 ID.
+// Search and listing page counts, cursors, HTML fallbacks and comment
+// expansions are pinned separately in RedditPayload.
+type RedditRequest struct {
+	Operation string `json:"operation"`
+	Query     string `json:"query,omitempty"`
+	Subreddit string `json:"subreddit,omitempty"`
+	PostID    string `json:"post_id,omitempty"`
+	Sort      string `json:"sort,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Depth     int    `json:"depth,omitempty"`
 }
 
 // WebRequest is one public https page. The URL is canonical (api/web-vectors.json);

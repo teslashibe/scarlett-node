@@ -21,18 +21,26 @@ import (
 	"golang.org/x/term"
 )
 
-const maxProviderAccounts = 16
-const maxAccountsBytes = 16384
+const maxProviderAccounts = 32
+const maxAccountsBytes = 65536
 
 type providerAccount struct {
 	ID          string `json:"id"`
 	Service     string `json:"service"`
-	Path        string `json:"path"` // Codex home or X session file; private local metadata
+	Path        string `json:"path"` // Codex home or X/Reddit session file; private local metadata
 	Concurrency int    `json:"concurrency"`
 }
 type accountFile struct {
 	Version  int               `json:"version"`
 	Accounts []providerAccount `json:"accounts"`
+}
+
+func validProviderService(service string) bool {
+	return service == "codex" || service == "x_read" || service == "reddit_read"
+}
+
+func sessionAccountService(service string) bool {
+	return service == "x_read" || service == "reddit_read"
 }
 
 func validAccountID(id string) bool {
@@ -47,7 +55,7 @@ func validAccountID(id string) bool {
 	return true
 }
 func validAccounts(f accountFile) bool {
-	if f.Version != 1 || len(f.Accounts) > maxProviderAccounts*2 {
+	if f.Version != 1 || len(f.Accounts) > maxProviderAccounts*3 {
 		return false
 	}
 	counts, ids, paths := map[string]int{}, map[string]bool{}, map[string]bool{}
@@ -55,7 +63,7 @@ func validAccounts(f accountFile) bool {
 		key := a.Service + ":" + a.ID
 		path := a.Service + ":" + filepath.Clean(a.Path)
 		counts[a.Service]++
-		if !validAccountID(a.ID) || a.Service != "codex" && a.Service != "x_read" || !filepath.IsAbs(a.Path) || len(a.Path) > 4096 || strings.ContainsAny(a.Path, "\x00\r\n") || a.Concurrency < 1 || a.Concurrency > 32 || counts[a.Service] > maxProviderAccounts || ids[key] || paths[path] {
+		if !validAccountID(a.ID) || !validProviderService(a.Service) || !filepath.IsAbs(a.Path) || len(a.Path) > 4096 || strings.ContainsAny(a.Path, "\x00\r\n") || a.Concurrency < 1 || a.Concurrency > 32 || counts[a.Service] > maxProviderAccounts || ids[key] || paths[path] {
 			return false
 		}
 		// Two local names must not reference the same credential inode, even
@@ -106,9 +114,23 @@ func accountFilePath(dir string) string {
 // Account mutations are serialized independently of the running node's attempt
 // lock. No CLI operation cancels or reassigns a provider attempt.
 func accountsCommand(args []string, input io.Reader, output io.Writer) error {
-	return accountsCommandWithVerifier(args, input, output, func(ctx context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
+	return accountsCommandWithVerifiers(args, input, output, func(ctx context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
 		return worker.VerifyXSession(ctx, session)
-	})
+	}, verifyRedditAccountSession)
+}
+
+// verifyRedditAccountSession adapts a saved sticky SOCKS5 proxy to the HTTP
+// CONNECT transport currently exposed by reddit-go. HTTP proxies pass through.
+func verifyRedditAccountSession(ctx context.Context, session worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
+	proxy, closer, err := startXLoginForwardProxy(session.Proxy)
+	if err != nil {
+		return worker.VerifiedRedditIdentity{}, err
+	}
+	if closer != nil {
+		defer closer.Close()
+	}
+	session.Proxy = proxy
+	return worker.VerifyRedditSession(ctx, session)
 }
 
 func lockAccountRegistry(dir string) (*os.File, error) {
@@ -120,6 +142,10 @@ func lockAccountRegistry(dir string) (*os.File, error) {
 }
 
 func accountsCommandWithVerifier(args []string, input io.Reader, output io.Writer, verify xSessionVerifier) error {
+	return accountsCommandWithVerifiers(args, input, output, verify, verifyRedditAccountSession)
+}
+
+func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writer, verify xSessionVerifier, verifyReddit redditSessionVerifier) error {
 	if len(args) > 1 && args[0] == "login-x" {
 		return xLoginTerminalCommand(args[1:], input, output)
 	}
@@ -164,13 +190,16 @@ func accountsCommandWithVerifier(args []string, input io.Reader, output io.Write
 	if err != nil && !os.IsNotExist(err) {
 		return errors.New("cannot read private account configuration")
 	}
-	if (args[0] == "reconnect" && len(args) == 3 && args[1] == "x_read") || (args[0] == "reimport-x" && len(args) == 3) {
+	if (args[0] == "reconnect" && len(args) == 3 && sessionAccountService(args[1])) || (args[0] == "reimport-x" && len(args) == 3) {
 		profile := ""
 		if args[0] == "reimport-x" {
 			profile = args[1]
 		}
 		lock.Close()
 		lock = nil
+		if args[1] == "reddit_read" {
+			return replaceRedditSession(dir, registry, args[2], input, output, verifyReddit)
+		}
 		return replaceXSession(dir, registry, args[2], profile, input, output, verify)
 	}
 	if args[0] == "list" && len(args) == 1 {
@@ -187,13 +216,17 @@ func accountsCommandWithVerifier(args []string, input io.Reader, output io.Write
 				if identity, err := verifiedXIdentity(dir, account.Path); err == nil {
 					row.Username = identity.Username
 				}
+			} else if account.Service == "reddit_read" {
+				if identity, err := verifiedRedditIdentity(dir, account.Path); err == nil {
+					row.Username = identity.Username
+				}
 			}
 			out = append(out, row)
 		}
 		return json.NewEncoder(output).Encode(out)
 	}
 	if args[0] == "remove" && len(args) == 3 {
-		if !validAccountID(args[2]) || args[1] != "codex" && args[1] != "x_read" {
+		if !validAccountID(args[2]) || !validProviderService(args[1]) {
 			return errors.New("invalid account removal")
 		}
 		out := []providerAccount{}
@@ -212,7 +245,7 @@ func accountsCommandWithVerifier(args []string, input io.Reader, output io.Write
 		return json.NewEncoder(output).Encode(map[string]string{"status": "updated"})
 	}
 	if !((args[0] == "add" && len(args) == 5) || (args[0] == "connect" && len(args) == 4) || (args[0] == "import-x" && len(args) == 4)) {
-		return errors.New("usage: accounts list | browser-profiles | import-x PROFILE_ID ID CONCURRENCY | reimport-x PROFILE_ID ID | add SERVICE ID ABSOLUTE_PATH CONCURRENCY | connect SERVICE ID CONCURRENCY (credential JSON on protected stdin) | reconnect x_read ID (credential JSON on protected stdin) | remove SERVICE ID")
+		return errors.New("usage: accounts list | browser-profiles | import-x PROFILE_ID ID CONCURRENCY | reimport-x PROFILE_ID ID | add SERVICE ID ABSOLUTE_PATH CONCURRENCY | connect SERVICE ID CONCURRENCY (credential JSON on protected stdin) | reconnect x_read|reddit_read ID (credential JSON on protected stdin) | remove SERVICE ID")
 	}
 	n, err := strconv.Atoi(args[len(args)-1])
 	if err != nil {
@@ -226,14 +259,14 @@ func accountsCommandWithVerifier(args []string, input io.Reader, output io.Write
 		account.Path = args[3]
 	} else {
 		account.Path = filepath.Join(dir, "accounts", account.Service+"-"+account.ID)
-		if account.Service == "x_read" {
+		if sessionAccountService(account.Service) {
 			account.Path = filepath.Join(account.Path, "session.json")
 		}
 	}
 	candidate := registry
 	candidate.Accounts = append(append([]providerAccount(nil), registry.Accounts...), account)
 	if !validAccounts(candidate) {
-		return errors.New("invalid or duplicate account; use codex or x_read, a unique lowercase ID, an absolute path and concurrency 1..32")
+		return errors.New("invalid or duplicate account; use codex, x_read or reddit_read, a unique lowercase ID, an absolute path and concurrency 1..32")
 	}
 	// Never keep the registry locked across browser reads, stdin or provider I/O.
 	lock.Close()
@@ -243,6 +276,11 @@ func accountsCommandWithVerifier(args []string, input io.Reader, output io.Write
 	if owned {
 		if account.Service == "x_read" {
 			account.Path, err = newOwnedXSessionPath(dir, account.ID)
+			if err != nil {
+				return errors.New("cannot create private account storage")
+			}
+		} else if account.Service == "reddit_read" {
+			account.Path, err = newOwnedRedditSessionPath(dir, account.ID)
 			if err != nil {
 				return errors.New("cannot create private account storage")
 			}
@@ -278,17 +316,28 @@ func accountsCommandWithVerifier(args []string, input io.Reader, output io.Write
 		}()
 	}
 	var identity worker.VerifiedXIdentity
+	var redditIdentity worker.VerifiedRedditIdentity
 	verificationCtx := context.Background()
-	if account.Service == "x_read" {
+	if sessionAccountService(account.Service) {
 		var cancel context.CancelFunc
 		verificationCtx, cancel = context.WithTimeout(verificationCtx, 30*time.Second)
 		defer cancel()
+	}
+	if account.Service == "x_read" {
 		identity, err = verifyXCredential(verificationCtx, account.Path, verify)
 		if err == nil {
 			err = verifyRegisteredXIdentities(verificationCtx, dir, registry, "", verify)
 		}
 		if err != nil {
 			return xAccountError(output, err)
+		}
+	} else if account.Service == "reddit_read" {
+		redditIdentity, err = verifyRedditCredential(verificationCtx, dir, account.ID, account.Path, verifyReddit)
+		if err == nil {
+			err = verifyRegisteredRedditIdentities(verificationCtx, dir, registry, "", verifyReddit)
+		}
+		if err != nil {
+			return redditAccountError(output, err)
 		}
 	}
 	lock, err = lockAccountRegistry(dir)
@@ -330,6 +379,33 @@ func accountsCommandWithVerifier(args []string, input io.Reader, output io.Write
 		identities.Identities[filepath.Clean(account.Path)] = identity
 		if err := writeXIdentities(dir, identities); err != nil {
 			return xAccountError(output, err)
+		}
+	} else if account.Service == "reddit_read" {
+		if verificationCtx.Err() != nil {
+			return redditAccountError(output, verificationCtx.Err())
+		}
+		identityLock, err := lockRedditIdentities(dir)
+		if err != nil {
+			return redditAccountError(output, err)
+		}
+		defer identityLock.Close()
+		if verificationCtx.Err() != nil {
+			return redditAccountError(output, verificationCtx.Err())
+		}
+		identities, err := loadRedditIdentities(dir)
+		if err == nil && worker.RedditSessionStamp(account.Path) != redditIdentity.Stamp {
+			err = errRedditIdentityUnverified
+		}
+		if err == nil {
+			err = rejectDuplicateRedditIdentity(registry, identities, account, redditIdentity)
+		}
+		if err != nil {
+			return redditAccountError(output, err)
+		}
+		pruneRedditIdentities(&identities, candidate, account.Path)
+		identities.Identities[filepath.Clean(account.Path)] = redditIdentity
+		if err := writeRedditIdentities(dir, identities); err != nil {
+			return redditAccountError(output, err)
 		}
 	}
 	raw, err := json.Marshal(candidate)

@@ -429,8 +429,26 @@ fn x_cookie(v: &str, max: usize) -> bool {
         && v.bytes()
             .all(|b| (33..=126).contains(&b) && !b";=\\\"".contains(&b))
 }
+fn reddit_session_input(session: &str) -> Result<Vec<u8>> {
+    if session.is_empty() || session.len() > 65536 {
+        return Err(Error::InvalidInput);
+    }
+    let value: Value = serde_json::from_str(session).map_err(|_| Error::InvalidInput)?;
+    let object = value.as_object().ok_or(Error::InvalidInput)?;
+    if object
+        .get("token")
+        .and_then(Value::as_str)
+        .is_none_or(|token| token.is_empty())
+        || object.get("cookies").is_some_and(|v| !v.is_object())
+        || object.get("proxy").is_some_and(|v| !v.is_string())
+        || object.get("username").is_some_and(|v| !v.is_string())
+    {
+        return Err(Error::InvalidInput);
+    }
+    Ok(session.as_bytes().to_vec())
+}
 fn valid_selection(service: &str, id: &str, concurrency: u8) -> Result<()> {
-    if (service != "codex" && service != "x_read")
+    if (service != "codex" && service != "x_read" && service != "reddit_read")
         || !valid_id(id)
         || !(1..=32).contains(&concurrency)
     {
@@ -438,7 +456,9 @@ fn valid_selection(service: &str, id: &str, concurrency: u8) -> Result<()> {
     }
     Ok(())
 }
-/// Codex accounts the node accepts per provider; see maxProviderAccounts.
+/// X and Reddit each accept 32 accounts; the registry can also contain Codex.
+const MAX_ACCOUNT_RECORDS: usize = 96;
+/// Codex accounts the desktop app-owned login flow accepts separately.
 const MAX_CODEX_ACCOUNTS: usize = 8;
 const CODEX_PROFILE_NAMES: u32 = 10_000;
 // Reserve a new app-owned profile atomically, including after cancelled logins.
@@ -631,7 +651,7 @@ fn updated(raw: &[u8]) -> Result<()> {
 }
 fn account_projection(raw: &[u8]) -> Result<Vec<Account>> {
     let records: Vec<Value> = serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
-    if records.len() > 16 {
+    if records.len() > MAX_ACCOUNT_RECORDS {
         return Err(Error::CommandFailed);
     }
     records
@@ -639,10 +659,10 @@ fn account_projection(raw: &[u8]) -> Result<Vec<Account>> {
         .map(|v| {
             let a: Account = serde_json::from_value(v).map_err(|_| Error::CommandFailed)?;
             valid_selection(&a.service, &a.id, a.concurrency).map_err(|_| Error::CommandFailed)?;
-            if a.username
-                .as_deref()
-                .is_some_and(|name| a.service != "x_read" || !x_username(name))
-            {
+            if a.username.as_deref().is_some_and(|name| {
+                (a.service == "x_read" && !x_username(name))
+                    || (a.service == "reddit_read" && !reddit_username(name))
+            }) {
                 return Err(Error::CommandFailed);
             }
             Ok(a)
@@ -653,6 +673,13 @@ fn x_username(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 15
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+fn reddit_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 fn observation_projection(raw: &[u8]) -> Result<Value> {
     let v: Value = serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
@@ -719,7 +746,7 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
             .map(|items| {
                 items
                     .iter()
-                    .take(16)
+                    .take(MAX_ACCOUNT_RECORDS)
                     .filter_map(|item| {
                         let obj = item.as_object()?;
                         let mut safe = serde_json::Map::new();
@@ -730,7 +757,12 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
                             if *field == "reads" {
                                 safe.insert("reads".into(), read_health(value));
                             } else if *field == "username" {
-                                if let Some(name) = value.as_str().filter(|name| x_username(name)) {
+                                let service =
+                                    obj.get("service").and_then(Value::as_str).unwrap_or("");
+                                if let Some(name) = value.as_str().filter(|name| {
+                                    (service == "x_read" && x_username(name))
+                                        || (service == "reddit_read" && reddit_username(name))
+                                }) {
                                     safe.insert((*field).into(), Value::String(name.into()));
                                 }
                             } else if *field == "proof_modes" {
@@ -981,13 +1013,17 @@ impl Node {
             .env(
                 "SCARLETT_SERVICES",
                 if web {
-                    "codex,x_read,web"
+                    "codex,x_read,reddit_read,web"
                 } else {
-                    "codex,x_read"
+                    "codex,x_read,reddit_read"
                 },
             )
             .env(
                 "SCARLETT_X_CONCURRENCY",
+                self.x_concurrency.load(Ordering::SeqCst).to_string(),
+            )
+            .env(
+                "SCARLETT_REDDIT_CONCURRENCY",
                 self.x_concurrency.load(Ordering::SeqCst).to_string(),
             )
             .env("SCARLETT_X_ACCOUNT_CONCURRENCY", "1")
@@ -1000,6 +1036,10 @@ impl Node {
             .env(
                 "SCARLETT_X_SESSION",
                 self.state.join("unused-legacy-x.json"),
+            )
+            .env(
+                "SCARLETT_REDDIT_SESSION",
+                self.state.join("unused-legacy-reddit.json"),
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1082,7 +1122,7 @@ impl Node {
         let stdout = child.stdout.take().ok_or(Error::CommandFailed)?;
         let result = tokio::time::timeout(Duration::from_secs(seconds), async {
             if let Some(input) = input {
-                if input.len() > 16384 {
+                if input.len() > 65536 {
                     return Err(Error::InvalidInput);
                 }
                 let mut pipe = child.stdin.take().ok_or(Error::CommandFailed)?;
@@ -1187,6 +1227,25 @@ impl Node {
                 "accounts",
                 "connect",
                 "x_read",
+                &id,
+                &concurrency.to_string(),
+            ],
+            Some(input),
+            X_ACCOUNT_WRITE_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn connect_reddit(&self, id: String, concurrency: u8, session: String) -> Result<()> {
+        let _guard = self.mutation.lock().await;
+        valid_selection("reddit_read", &id, concurrency)?;
+        let input = reddit_session_input(&session)?;
+        self.accounts().await?;
+        self.call(
+            &[
+                "accounts",
+                "connect",
+                "reddit_read",
                 &id,
                 &concurrency.to_string(),
             ],
@@ -1373,6 +1432,26 @@ impl Node {
             .map_err(|_| Error::InvalidInput)?;
         self.call(
             &["accounts", "reconnect", "x_read", &id],
+            Some(input),
+            X_ACCOUNT_WRITE_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn reconnect_reddit(&self, id: String, session: String) -> Result<()> {
+        let _guard = self.mutation.lock().await;
+        valid_selection("reddit_read", &id, 1)?;
+        if !self
+            .accounts()
+            .await?
+            .iter()
+            .any(|a| a.service == "reddit_read" && a.id == id)
+        {
+            return Err(Error::InvalidInput);
+        }
+        let input = reddit_session_input(&session)?;
+        self.call(
+            &["accounts", "reconnect", "reddit_read", &id],
             Some(input),
             X_ACCOUNT_WRITE_TIMEOUT,
         )
@@ -2861,6 +2940,21 @@ esac
         assert_eq!(stored["accounts"], json!([]));
     }
     #[test]
+    fn x_and_reddit_account_projections_accept_thirty_two_each() {
+        let mut accounts = Vec::new();
+        let mut health = Vec::new();
+        for i in 1..=32 {
+            for service in ["x_read", "reddit_read"] {
+                let id = format!("account-{i}");
+                accounts.push(json!({"id":id,"service":service,"concurrency":1}));
+                health.push(json!({"id":id,"service":service,"state":"ready"}));
+            }
+        }
+        assert_eq!(account_projection(&serde_json::to_vec(&accounts).unwrap()).unwrap().len(), 64);
+        let status = observation_projection(&serde_json::to_vec(&json!({"accounts":health})).unwrap()).unwrap();
+        assert_eq!(status["accounts"].as_array().unwrap().len(), 64);
+    }
+    #[test]
     fn unrecognized_registry_is_not_mocked_ready() {
         assert!(account_projection(br#"{"status":"updated"}"#).is_err());
         assert!(
@@ -2980,6 +3074,44 @@ esac
         assert_eq!(
             node.connect_x("../x".into(), 1, "token".into(), "csrf".into())
                 .await,
+            Err(Error::InvalidInput)
+        );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reddit_session_json_uses_fixed_connect_and_reconnect_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("node");
+        let script = "#!/bin/sh\ncase \"$1 $2\" in\n'accounts list') printf '[{\"id\":\"r01\",\"service\":\"reddit_read\",\"concurrency\":1,\"username\":\"Annual-Monitor6423\"}]';;\n'accounts connect'|'accounts reconnect') cat > \"$SCARLETT_STATE_DIR/captured.json\"; printf '%s\\n' \"$@\" > \"$SCARLETT_STATE_DIR/args\"; printf '{\"status\":\"updated\"}';;\n*) exit 1;;\nesac\n";
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let node = Node::new(tmp.path().join("state"), binary, tmp.path().join("helper"));
+        let session = r#"{"username":"Annual-Monitor6423","token":"secret-token","cookies":{"token_v2":"secret-token","reddit_session":"secret-session","csrf_token":"secret-csrf"},"proxy":"socks5://user:pass@p.webshare.io:1080"}"#;
+        node.connect_reddit("r01".into(), 1, session.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(node.state.join("args")).unwrap(),
+            "accounts\nconnect\nreddit_read\nr01\n1\n"
+        );
+        let input: Value =
+            serde_json::from_slice(&std::fs::read(node.state.join("captured.json")).unwrap())
+                .unwrap();
+        assert_eq!(input, serde_json::from_str::<Value>(session).unwrap());
+        node.reconnect_reddit("r01".into(), session.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(node.state.join("args")).unwrap(),
+            "accounts\nreconnect\nreddit_read\nr01\n"
+        );
+        assert_eq!(
+            node.connect_reddit("../r".into(), 1, session.into()).await,
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(
+            node.reconnect_reddit("r01".into(), "not json".into()).await,
             Err(Error::InvalidInput)
         );
     }
@@ -3118,7 +3250,7 @@ esac
         let web = env(&node);
         assert_eq!(
             web["SCARLETT_SERVICES"].as_deref(),
-            Some("codex,x_read,web")
+            Some("codex,x_read,reddit_read,web")
         );
         assert_eq!(web["SCARLETT_WEB_CONCURRENCY"].as_deref(), Some("auto"));
         assert!(!web.contains_key("SCARLETT_WEB_EGRESS_PROXY"));
@@ -3147,7 +3279,10 @@ esac
         assert!(!web.contains_key("SCARLETT_WEB_BROWSER"));
         node.set_web(false);
         let plain = env(&node);
-        assert_eq!(plain["SCARLETT_SERVICES"].as_deref(), Some("codex,x_read"));
+        assert_eq!(
+            plain["SCARLETT_SERVICES"].as_deref(),
+            Some("codex,x_read,reddit_read")
+        );
         assert!(!plain.contains_key("SCARLETT_WEB_CONCURRENCY"));
         node.web_browser = web_browser_setting(Some("on"));
         assert!(!env(&node).contains_key("SCARLETT_WEB_BROWSER"));

@@ -35,6 +35,12 @@ func ProofSampleLimit(c config.Config, l coordinator.Lease) int {
 			return 0
 		}
 		return plan.MaxAttempts
+	case "reddit_read":
+		plan, _, code := validateRedditLease(c, l)
+		if code != "" {
+			return 0
+		}
+		return plan.MaxAttempts
 	case "web":
 		plan, _, code := validateWebLease(c, l)
 		if code != "" {
