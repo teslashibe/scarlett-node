@@ -54,7 +54,11 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?')
 COMMIT = re.compile('[0-9a-f]{40}')
 SHA256 = re.compile('[0-9a-f]{64}')
-WORKFLOW_RUN = re.compile(r'https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+/attempts/[0-9]+')
+WORKFLOW_RUN = re.compile(
+    r'(?:https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+/attempts/[0-9]+'
+    r'|camp://capybara-delivery/[A-Za-z0-9._-]+'
+    r'|https://camp(?:-api)?\.makesmores\.com/[A-Za-z0-9./_-]+)'
+)
 CHANNELS = ('stable', 'preview')
 SCHEME = 'self-signed-stable'
 PUBLISHER = 'Scarlett (self-signed)'

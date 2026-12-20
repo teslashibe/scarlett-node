@@ -34,7 +34,7 @@ import { promisify } from "node:util";
 import os from "node:os";
 import { chromium } from "playwright";
 import { currentLoginBudget, credentialSubmission, loginSleep } from "./login-budget.js";
-import { AccountSignup } from "../signup/signup.js";
+import { connectRawCDPSession, resolveProxyTimezone } from "./raw-cdp.js";
 import { startCDPProxyBridge } from "../proxy/bridge.js";
 import { clearRedditNativeCaptcha } from "../platforms/reddit-native-captcha.js";
 
@@ -487,6 +487,11 @@ function webglSpoofInit() {
   try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
 }
 
+const X_SCREEN = (process.env.CAP_SCREEN_SIZE || "1280x1024").match(/^(\d{3,4})x(\d{3,4})$/) || [null, "1280", "1024"];
+function realChromeRuntime() {
+  return Boolean(BROWSER_CHANNEL || BROWSER_EXECUTABLE) && !HEADLESS;
+}
+
 function cdpBrowserExecutable() {
   if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
   const system = process.platform === "darwin"
@@ -495,76 +500,170 @@ function cdpBrowserExecutable() {
   return fs.existsSync(system) ? system : chromium.executablePath();
 }
 
-function cdpBrowserArgs({ port, dir, proxyUrl, headless = HEADLESS, platform = process.platform, noSandbox = process.env.CAP_NO_SANDBOX }) {
+function cdpBrowserArgs({
+  port = 0,
+  dir,
+  proxyUrl = "",
+  headless = HEADLESS,
+  platform = process.platform,
+  noSandbox = process.env.CAP_NO_SANDBOX,
+} = {}) {
   const args = [
     `--remote-debugging-port=${port}`,
+    "--remote-debugging-address=127.0.0.1",
     `--user-data-dir=${dir}`,
     "--no-first-run",
     "--no-default-browser-check",
   ];
-  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
-  if (headless) args.push("--headless=new");
-  if (platform === "linux" && noSandbox !== "false") args.push("--no-sandbox");
+  if ((platform === "linux" && noSandbox !== "false") || noSandbox === "true") {
+    args.unshift("--no-sandbox");
+    args.push("--password-store=basic", "--disable-dev-shm-usage");
+  }
+  if (headless) {
+    args.push("--headless=new");
+  } else if (realChromeRuntime()) {
+    args.push("--window-position=0,0", `--window-size=${X_SCREEN[1]},${X_SCREEN[2]}`);
+  }
+  if (process.env.CAP_DISABLE_BLINK_FLAGS !== "false") {
+    args.push("--disable-blink-features=AutomationControlled");
+  }
+  if (proxyUrl) {
+    args.push(
+      `--proxy-server=${proxyUrl}`,
+      "--proxy-bypass-list=<-loopback>",
+      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    );
+  }
+  if (EXTRA_CHROME_ARGS.length) args.push(...EXTRA_CHROME_ARGS);
   return args;
 }
 
-// openCDPSession starts a dedicated persistent Chrome profile and attaches to
-// it through Chrome's supported DevTools protocol instead of Playwright's
-// launch flags. X's Castle flow currently rejects Playwright-launched Chrome
-// even when the same account works in an attached browser session.
+function signalChromeProcess(child, signal) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    if (process.platform !== "win32" && child.pid) {
+      process.kill(-child.pid, signal);
+      return;
+    }
+  } catch (error) {
+    if (error?.code === "ESRCH") return;
+  }
+  try { child.kill(signal); } catch {}
+}
+
+function readDevToolsActivePort(dir) {
+  try {
+    const firstLine = fs.readFileSync(path.join(dir, "DevToolsActivePort"), "utf8").split(/\r?\n/)[0]?.trim();
+    const port = Number.parseInt(firstLine, 10);
+    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+  } catch {
+    return 0;
+  }
+}
+
+let rawCDPConnector = connectRawCDPSession;
+
+// openCDPSessionBrowser starts a dedicated persistent Chrome profile and
+// attaches to it through a zero-Runtime.enable isolated-world CDP client
+// instead of Playwright's launch flags or connectOverCDP (which sends
+// Runtime.enable and triggers Castle's CDP detector on proxied X logins).
 async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
   const budget = currentLoginBudget();
-  const dir = profileKey && PROFILE_BASE
-    ? path.join(PROFILE_BASE, sanitizeProfileKey(profileKey))
-    : path.join(os.tmpdir(), `social-login-cdp-${crypto.randomUUID()}`);
-  fs.mkdirSync(dir, { recursive: true });
-  const listener = net.createServer();
-  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
-  const port = listener.address().port;
-  await new Promise(resolve => listener.close(resolve));
-  let proxyBridge;
-  let effectiveProxy = proxyUrl;
+  budget?.use("browser");
+  const persistent = Boolean(profileKey && PROFILE_BASE);
+  let dir;
+  if (persistent) {
+    dir = path.join(PROFILE_BASE, sanitizeProfileKey(profileKey));
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    clearStaleProfileLocks(dir);
+    fs.rmSync(path.join(dir, "DevToolsActivePort"), { force: true });
+  } else {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "social-login-x-cdp-"));
+    try { fs.chmodSync(dir, 0o700); } catch {}
+  }
+  // Chrome takes no proxy credentials on its command line. The loopback bridge
+  // injects credentials upstream while supporting http:, https:, and socks5:.
+  let bridge;
+  let proxyTZ = "";
   if (proxyUrl) {
-    const parsedProxy = new URL(proxyUrl);
-    if (parsedProxy.username || parsedProxy.password) {
-      proxyBridge = await startCDPProxyBridge(proxyUrl);
-      effectiveProxy = proxyBridge.url;
+    try {
+      bridge = await startCDPProxyBridge(proxyUrl);
+      proxyTZ = await resolveProxyTimezone(bridge.url, proxyUrl);
+    } catch (error) {
+      await bridge?.close().catch(() => {});
+      if (!persistent) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      throw error;
     }
   }
-  const args = cdpBrowserArgs({ port, dir, proxyUrl: effectiveProxy });
-
+  const args = cdpBrowserArgs({ port: 0, dir, proxyUrl: bridge?.url || "" });
   const executable = cdpBrowserExecutable();
-  budget?.use("browser");
-  const child = spawn(executable, args, { detached: true, stdio: "ignore" });
-  let browser;
+  const childEnv = proxyTZ ? { ...process.env, TZ: proxyTZ } : process.env;
+  let child;
+  let rawSession;
+  let session;
+  let launchError;
+  const bounded = async (operation, ms) => {
+    let timer;
+    try {
+      await Promise.race([operation, new Promise(resolve => { timer = setTimeout(resolve, ms); })]);
+    } finally { clearTimeout(timer); }
+  };
+  const onProcessExit = () => signalChromeProcess(child, "SIGKILL");
+  const stopChrome = async () => {
+    process.off("exit", onProcessExit);
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise(resolve => child.once("exit", resolve));
+    signalChromeProcess(child, "SIGTERM");
+    await bounded(exited, 3000);
+    if (child.exitCode === null && child.signalCode === null) {
+      signalChromeProcess(child, "SIGKILL");
+      await bounded(exited, 1000);
+    }
+  };
+  const cleanup = async () => {
+    try { if (rawSession) await bounded(rawSession.close().catch(() => {}), 3000); }
+    finally {
+      await stopChrome();
+      try { await bridge?.close(); }
+      finally { if (!persistent) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+    }
+  };
   try {
+    child = spawn(executable, args, { detached: process.platform !== "win32", stdio: "ignore", env: childEnv });
+    process.once("exit", onProcessExit);
+    child.once("error", error => { launchError = error; });
     const started = Date.now();
+    let port = 0;
     for (;;) {
       budget?.check();
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}/json/version`);
-        if (response.ok) break;
-      } catch {}
+      if (launchError) throw launchError;
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error("Chrome exited before CDP was ready");
+      if (!port) port = readDevToolsActivePort(dir);
+      if (port) {
+        try {
+          const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+          if (response.ok) break;
+        } catch {}
+      }
       if (Date.now() - started > 15000) throw new Error("Chrome CDP endpoint did not start");
-      await new Promise(resolve => setTimeout(resolve, 200));
+      await new Promise(resolve => setTimeout(resolve, 100));
     }
-    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-    const context = browser.contexts()[0];
-    const session = trackSession({
-      context,
-      persistent: Boolean(profileKey && PROFILE_BASE),
-      rawClose: async () => {
-        await browser.close().catch(() => {});
-        child.kill("SIGTERM");
-        await proxyBridge?.close();
-      },
+    rawSession = await rawCDPConnector({
+      port,
+      viewport: { width: Number(X_SCREEN[1]) || 1280, height: Number(X_SCREEN[2]) || 1024 },
     });
-    session.page = context.pages()[0] || await context.newPage();
+    session = trackSession({
+      context: rawSession.context,
+      page: rawSession.page,
+      persistent,
+      browserProcess: child,
+      rawClose: cleanup,
+    });
+    budget?.check();
     return session;
   } catch (error) {
-    if (browser) await browser.close().catch(() => {});
-    child.kill("SIGTERM");
-    await proxyBridge?.close();
+    if (session) await session.close("launch_failed").catch(() => {});
+    else await cleanup().catch(() => {});
     throw error;
   }
 }
@@ -573,8 +672,8 @@ let cdpSessionOpener = openCDPSessionBrowser;
 
 // openLoginSession returns { context, page, close }. X uses a CDP-attached
 // browser; the other recipes use Playwright's persistent or ephemeral context.
-async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
-  if (stealth) return cdpSessionOpener({ proxyUrl, profileKey });
+async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false, cdp = false }) {
+  if (cdp || stealth) return cdpSessionOpener({ proxyUrl, profileKey });
   return openPlaywrightLoginSession({ proxyUrl, profileKey, stealth, loadCapsolverExt });
 }
 
@@ -991,15 +1090,16 @@ function attachLoginMeta(out, { proxyUrl, status }) {
 // behavioral keystroke signals its anti-bot edge expects — on real input
 // events. page.fill() sets the value without firing those, so the button stays
 // effectively dead. Clear first, then type.
-async function xType(locator, value) {
+async function xType(locator, value, deadline = Infinity) {
+  const remaining = () => Math.max(1, deadline - Date.now());
   for (let attempt = 0; attempt < 2; attempt++) {
-    await locator.click({ timeout: 8000 });
-    await locator.page().waitForTimeout(200);
-    try { await locator.fill(""); } catch {}
-    await locator.pressSequentially(value, { delay: attempt === 0 ? 120 : 240 });
-    if (await locator.inputValue() === value) return;
+    await locator.click({ timeout: Math.min(8000, remaining()) }).catch(() => {});
+    try { await locator.fill("", Number.isFinite(deadline) ? { timeout: remaining() } : {}); } catch {}
+    await locator.pressSequentially(value, { delay: attempt === 0 ? 55 : 120, ...(Number.isFinite(deadline) ? { timeout: remaining() } : {}) });
+    if (typeof locator.inputValue !== "function") return;
+    const current = await locator.inputValue(Number.isFinite(deadline) ? { timeout: Math.min(2000, remaining()) } : {}).catch(() => value);
+    if (current === value || attempt === 1) return;
   }
-  throw new Error("X input did not accept the full value");
 }
 
 // humanWarm simulates a returning user idling on a page: small mouse moves,
@@ -2921,8 +3021,9 @@ async function runBrowserSignup(platform, input, proxyUrl, profileKey, signal) {
   const release = await acquireAdmission(cancelled, signal);
   try {
     if (cancelled()) throw new AdmissionError("request_cancelled", "request cancelled before browser signup");
-    return await withProfileLock(profileKey, () => {
+    return await withProfileLock(profileKey, async () => {
       currentLoginBudget()?.check();
+      const { AccountSignup } = await import("../signup/signup.js");
       const signup = new AccountSignup({
         openSession: openLoginSession,
         solveRedditCaptcha: CAPSOLVER_API_KEY ? capsolverSolveRedditEnterprise : undefined,
@@ -3072,13 +3173,21 @@ export const __test = {
   runProfileHarvest,
   openLoginSession,
   openPlaywrightLoginSession,
+  openCDPSessionBrowser,
   cdpBrowserExecutable,
   cdpBrowserArgs,
+  signalChromeProcess,
+  readDevToolsActivePort,
   normalizeRedditUsername,
   setCDPSessionOpener(opener) {
     const previous = cdpSessionOpener;
     cdpSessionOpener = opener;
     return () => { cdpSessionOpener = previous; };
+  },
+  setRawCDPConnector(connector) {
+    const previous = rawCDPConnector;
+    rawCDPConnector = connector;
+    return () => { rawCDPConnector = previous; };
   },
   loginRedditViaCapSolver,
   xClick,
