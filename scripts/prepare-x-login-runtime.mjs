@@ -27,9 +27,9 @@ async function interactiveLogin(work) {
  if(!res.ok)throw Error('Interactive login snapshot unavailable');
  const bytes=Buffer.from(await res.arrayBuffer());
  if(createHash('sha256').update(bytes).digest('hex')!==loginArchiveSHA)throw Error('Interactive login archive checksum mismatch');
- const tar=join(work,'login.tar.gz'),dir=`scarlett-node-${loginRevision}/third_party/social-login`;
- writeFileSync(tar,bytes);
- execFileSync('tar',['-xzf',tar,'-C',work,dir+'/']);
+ const dir=`scarlett-node-${loginRevision}/third_party/social-login`;
+ // GNU tar on Windows parses drive letters in an archive path as remote hosts.
+ execFileSync('tar',['-xzf','-',dir+'/'],{cwd:work,input:bytes});
  const source=join(work,dir);
  execFileSync(process.execPath,[join(root,'scripts','verify-social-login.mjs'),source],{stdio:'inherit'});
  return source;
