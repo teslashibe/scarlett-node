@@ -42,6 +42,9 @@ pub struct Data {
 /// The desktop's ceiling for Web pages at once, below the node's own 32
 /// until the coordinator shares the verifier's web sessions between nodes.
 pub const MAX_WEB_CONCURRENCY: u8 = 16;
+/// The node's own ceiling for simultaneous X and Reddit jobs per service
+/// (SCARLETT_X_CONCURRENCY and SCARLETT_REDDIT_CONCURRENCY, 1-32).
+pub const MAX_X_CONCURRENCY: u8 = 32;
 /// The node's own ceiling for browser pages at once
 /// (SCARLETT_WEB_BROWSER_CONCURRENCY, 1-4).
 pub const MAX_WEB_BROWSER_CONCURRENCY: u8 = 4;
@@ -58,7 +61,7 @@ impl Data {
     pub fn validate(&self) -> Result<()> {
         if self.schema != 1
             || self.local_api_port < 1024
-            || !(1..=8).contains(&self.x_concurrency)
+            || !(1..=MAX_X_CONCURRENCY).contains(&self.x_concurrency)
             || !matches!(self.updates.as_str(), "notify" | "automatic")
             || self.web_concurrency > MAX_WEB_CONCURRENCY
             || self.web_browser_concurrency > MAX_WEB_BROWSER_CONCURRENCY
@@ -141,7 +144,12 @@ mod tests {
         let mut silent = legacy.clone();
         silent.updates = "silent".into();
         assert_eq!(silent.validate(), Err(Error::InvalidInput));
-        for limit in [0, 9, u8::MAX] {
+        for limit in [1, 8, 12, MAX_X_CONCURRENCY] {
+            let mut valid = legacy.clone();
+            valid.x_concurrency = limit;
+            assert!(valid.validate().is_ok());
+        }
+        for limit in [0, MAX_X_CONCURRENCY + 1, u8::MAX] {
             let mut invalid = legacy.clone();
             invalid.x_concurrency = limit;
             assert_eq!(invalid.validate(), Err(Error::InvalidInput));
@@ -223,7 +231,7 @@ mod tests {
             schema: 1,
             local_api_port: u16::MAX,
             background: false,
-            x_concurrency: 8,
+            x_concurrency: MAX_X_CONCURRENCY,
             updates: "automatic".into(),
             resume_serving: false,
             serve_web: false,

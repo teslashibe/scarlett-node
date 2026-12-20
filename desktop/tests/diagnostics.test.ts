@@ -294,4 +294,12 @@ test("Web pages read as web pages in local measurements", () => {
   assert.deepEqual(timelineAxes(hops).slice(1).map((a) => a.label), [1, 2, 6].map((n) => `Helper clock · hop ${n} · time since helper started`));
   // X pages keep their wording.
   assert.match(timelineAxes(record)[1].label, /^Helper clock · page 1 /);
+  // Reddit operations keep provider-specific labels and carry no X quota snapshots.
+  const redditListing: DiagnosticsRecord = {...record, operation: "reddit_listing", pages: 1, proof_mode: "mpc", spans: spans(2)};
+  const redditComments: DiagnosticsRecord = {...record, operation: "reddit_comments", pages: 1, proof_mode: "relay", spans: spans(2)};
+  assert.equal(groupTitle(redditListing), "Reddit listing · 1 page · MPC");
+  assert.equal(groupTitle(redditComments), "Reddit comments · 1 page · Relay");
+  assert.equal(historyBytes([redditListing]), 700 + 2 * 144);
+  assert.equal(phase("client_acquire"), "Get provider client");
+  assert.equal(phase("x_tcp_connect"), "Provider TCP connection");
 });

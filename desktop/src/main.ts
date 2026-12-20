@@ -27,7 +27,8 @@ import {
   needsRedditReconnect,
   relayState,
   statusPredates,
-  xProofModes,
+  MAX_X_CONCURRENCY,
+  proofModesChip,
   xLoginMessage,
   webServingNote,
   webServingSaved,
@@ -188,9 +189,9 @@ function render(s: Snapshot) {
   renderUpdate(s);
   $("relay-resume").toggleAttribute("disabled", busy);
   $("relay-confirm").toggleAttribute("disabled", busy);
-  const proofs = xProofModes(s);
+  const proofs = proofModesChip(s);
   $("x-proofs").hidden = !proofs;
-  $("x-proofs").textContent = proofs ? `X proofs · ${proofs}` : "";
+  $("x-proofs").textContent = proofs;
   $("status").textContent = statusText(s);
   $("status-dot").dataset.tone = s.observation?.drain_requested || s.observation?.state === "draining"
     ? "paused" : s.observation?.state === "running" ? "running" : "stopped";
@@ -201,7 +202,7 @@ function render(s: Snapshot) {
       : !s.helper_available
         ? "The proof helper is missing. New work is disabled"
         : local?.running
-          ? "Quit and reopen Scarlett before starting X network jobs"
+          ? "Quit and reopen Scarlett before starting X or Reddit network jobs"
           : journalNote(s) || servingNote(s);
   $("start").toggleAttribute("disabled", busy || !canStart(s));
   const controllable = s.supervised || externalRuntime(s);
@@ -695,7 +696,7 @@ $("preferences-form").addEventListener("submit", event => {
   const webConcurrency = Number($<HTMLSelectElement>("web-concurrency").value);
   const webBrowserConcurrency = Number($<HTMLSelectElement>("web-browser-concurrency").value);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) { notice("Choose a local port between 1024 and 65535", true); return; }
-  if (!Number.isInteger(xConcurrency) || xConcurrency < 1 || xConcurrency > 8) { notice("Choose an X and Reddit job limit between 1 and 8", true); return; }
+  if (!Number.isInteger(xConcurrency) || xConcurrency < 1 || xConcurrency > MAX_X_CONCURRENCY) { notice(`Choose an X and Reddit job limit between 1 and ${MAX_X_CONCURRENCY}`, true); return; }
   if (!validWebConcurrency(webConcurrency)) { notice("Choose how many web pages to load at once", true); return; }
   if (!validWebBrowserConcurrency(webBrowserConcurrency)) { notice("Choose how many browser pages to load at once", true); return; }
   void act(async () => {

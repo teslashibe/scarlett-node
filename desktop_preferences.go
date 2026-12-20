@@ -38,6 +38,11 @@ type desktopPreferences struct {
 	WebBrowserConcurrency int `json:"web_browser_concurrency"`
 }
 
+// desktopXConcurrencyMax is the node's own ceiling for simultaneous X and
+// Reddit jobs per service (internal/config, SCARLETT_X_CONCURRENCY and
+// SCARLETT_REDDIT_CONCURRENCY 1-32).
+const desktopXConcurrencyMax = 32
+
 // desktopWebConcurrencyMax bounds the desktop setting below the node's own
 // limit of 32 until the coordinator shares the verifier's web sessions out
 // between nodes.
@@ -56,7 +61,7 @@ func validDesktopWebBrowserConcurrency(n int) bool {
 }
 
 func (p desktopPreferences) valid() bool {
-	return p.Schema == 1 && p.LocalAPIPort >= 1024 && p.LocalAPIPort <= 65535 && p.XConcurrency >= 1 && p.XConcurrency <= 8 && (p.Updates == "notify" || p.Updates == "automatic") && validDesktopWebConcurrency(p.WebConcurrency) && validDesktopWebBrowserConcurrency(p.WebBrowserConcurrency)
+	return p.Schema == 1 && p.LocalAPIPort >= 1024 && p.LocalAPIPort <= 65535 && p.XConcurrency >= 1 && p.XConcurrency <= desktopXConcurrencyMax && (p.Updates == "notify" || p.Updates == "automatic") && validDesktopWebConcurrency(p.WebConcurrency) && validDesktopWebBrowserConcurrency(p.WebBrowserConcurrency)
 }
 
 func desktopPreferencesCommand(action, path string, input io.Reader, out io.Writer) error {
@@ -178,7 +183,7 @@ func readDesktopThroughputPreferences(path string) (desktopThroughputPreferences
 	p = desktopThroughputPreferences{}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	if d.Decode(&p) != nil || d.Decode(&struct{}{}) != io.EOF || p.Schema != 1 || p.XConcurrency < 1 || p.XConcurrency > 8 {
+	if d.Decode(&p) != nil || d.Decode(&struct{}{}) != io.EOF || p.Schema != 1 || p.XConcurrency < 1 || p.XConcurrency > desktopXConcurrencyMax {
 		return p, errors.New("invalid throughput preferences")
 	}
 	return p, nil

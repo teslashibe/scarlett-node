@@ -28,14 +28,16 @@ func beginLeaseDiagnostics(store *diagnostics.Store, l coordinator.Lease) *diagn
 	}
 	if l.ServiceType == "reddit_read" && l.RedditRequest != nil {
 		switch l.RedditRequest.Operation {
-		case "search", "subreddit_search":
-			meta.Operation = "search"
+		case "search":
+			meta.Operation = "reddit_search"
+		case "subreddit_search":
+			meta.Operation = "reddit_subreddit_search"
 		case "post_info":
-			meta.Operation = "post"
+			meta.Operation = "reddit_post"
 		case "post_comments":
-			meta.Operation = "thread"
+			meta.Operation = "reddit_comments"
 		case "subreddit_listing":
-			meta.Operation = "search"
+			meta.Operation = "reddit_listing"
 		}
 		meta.Pages = 1
 		if len(l.RedditPayload) <= 65536 {
