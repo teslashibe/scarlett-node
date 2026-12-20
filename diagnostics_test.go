@@ -181,3 +181,32 @@ func TestDiagnosticsRecordBrowserWebJobs(t *testing.T) {
 		t.Fatal("relay web job mode", records)
 	}
 }
+
+func TestDiagnosticsLabelRedditOperationsDistinctly(t *testing.T) {
+	cases := []struct {
+		op   string
+		want string
+	}{
+		{"search", "reddit_search"},
+		{"subreddit_search", "reddit_subreddit_search"},
+		{"subreddit_listing", "reddit_listing"},
+		{"post_info", "reddit_post"},
+		{"post_comments", "reddit_comments"},
+	}
+	for _, tc := range cases {
+		store := diagnostics.New(privateTestDir(t))
+		l := testLease()
+		l.ServiceType = "reddit_read"
+		l.RedditRequest = &coordinator.RedditRequest{Operation: tc.op, Subreddit: "PRIVATE_SUBREDDIT", Query: "PRIVATE_QUERY"}
+		l.RedditPayload = []byte(`{"proof_mode":"mpc","exchanges":[{}]}`)
+		beginLeaseDiagnostics(store, l).Finish("success")
+		records := store.Snapshot().Attempts
+		if len(records) != 1 || records[0].Operation != tc.want || records[0].ProofMode != "mpc" || records[0].Pages != 1 {
+			t.Fatalf("%s recorded as %+v", tc.op, records)
+		}
+		raw, _ := json.Marshal(store.Snapshot())
+		if bytes.Contains(raw, []byte("PRIVATE_SUBREDDIT")) || bytes.Contains(raw, []byte("PRIVATE_QUERY")) {
+			t.Fatal("private Reddit lease fields entered diagnostics")
+		}
+	}
+}

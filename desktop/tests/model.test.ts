@@ -12,6 +12,8 @@ import {
   codexAccountLimitReached,
   codexNote,
   MAX_CODEX_ACCOUNTS,
+  MAX_X_CONCURRENCY,
+  proofModesChip,
   statusText,
   errorMessage,
   validId,
@@ -241,6 +243,25 @@ test("X proof modes come from what the running node advertises", () => {
   // A stopped node offers nothing, and a node without X accounts has no X service to show.
   assert.equal(xProofModes(advertised(["mpc", "relay"], {}, "offline")), "");
   assert.equal(xProofModes({ ...advertised(["mpc", "relay"]), accounts: base.accounts }), "");
+  assert.equal(proofModesChip(advertised(["mpc", "relay"])), "X proofs · MPC + relay");
+  const redditOnly: Snapshot = {
+    ...base,
+    accounts: [{ id: "r01", service: "reddit_read", concurrency: 1 }],
+    observation: { state: "running", services: [{ kind: "reddit_read", state: "ready", proof_modes: ["mpc", "relay"] }] },
+  };
+  assert.equal(proofModesChip(redditOnly), "Reddit proofs · MPC + relay");
+  const dual: Snapshot = {
+    ...advertised(["mpc", "relay"]),
+    accounts: [...advertised(["mpc", "relay"]).accounts, { id: "r01", service: "reddit_read", concurrency: 1 }],
+    observation: {
+      state: "running",
+      services: [
+        { kind: "x_read", state: "ready", proof_modes: ["mpc", "relay"] },
+        { kind: "reddit_read", state: "ready", proof_modes: ["mpc", "relay"] },
+      ],
+    },
+  };
+  assert.equal(proofModesChip(dual), "X and Reddit proofs · MPC + relay");
 });
 test("Claude status is checked separately and is never mistaken for a missing runtime", () => {
   assert.equal(claudeStatusText(undefined), "Checking the bundled Claude runtime");
@@ -633,6 +654,26 @@ test("Search totals count the last result once per provider, excluding pending l
   s.observation!.accounts!.push({service:"reddit_read",id:xAccount.id,reads:{search:{http:403,served:false,at:123}}});
   assert.match(searchSummary(s, new Map()), /X .*1 succeeded · 0 failed · 1 untested\nReddit .*0 succeeded · 1 failed/);
   assert.match(searchSummary(s, new Map([["x_read:"+xAccount.id, 1]])), /0 succeeded · 0 failed · 2 untested/);
+  // Reddit crawls use subreddit_listing and post_comments; the newest read across operations drives the summary.
+  s.observation!.accounts![2].reads = {search:{http:403,served:false,at:123}, post_comments:{http:200,served:true,at:200}};
+  assert.match(searchSummary(s, new Map()), /Reddit last read this session · 1 succeeded · 0 failed · 0 untested/);
+  const crawlOnly: Snapshot = {
+    ...base,
+    accounts_available: true,
+    accounts: [{ id: "r01", service: "reddit_read", concurrency: 1 }, { id: "r02", service: "reddit_read", concurrency: 1 }],
+    observation: {
+      state: "running",
+      accounts: [
+        { id: "r01", service: "reddit_read", state: "ready", reads: { subreddit_listing: { http: 200, served: true, at: 150 } } },
+        { id: "r02", service: "reddit_read", state: "ready" },
+      ],
+    },
+  };
+  assert.equal(readHealth(crawlOnly, crawlOnly.accounts[0]).length, 1);
+  assert.equal(readHealth(crawlOnly, crawlOnly.accounts[0])[0].label, "Subreddit listing");
+  assert.deepEqual(readHealth(crawlOnly, crawlOnly.accounts[1]), [{ label: "Reads", detail: "No response recorded this session", tone: "muted" }]);
+  assert.equal(MAX_X_CONCURRENCY, 32);
+  assert.match(layout, /<input id="x-concurrency" type="number" min="1" max="32" value="2" required>/);
   s.observation!.state = "offline";
   assert.equal(searchSummary(s, new Map()), "");
 });

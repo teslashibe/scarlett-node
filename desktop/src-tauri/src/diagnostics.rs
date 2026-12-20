@@ -59,7 +59,18 @@ struct Summary {
     newest_at: String,
 }
 const OPERATIONS: &[&str] = &[
-    "search", "profile", "post", "thread", "codex", "scrape", "other",
+    "search",
+    "profile",
+    "post",
+    "thread",
+    "reddit_search",
+    "reddit_subreddit_search",
+    "reddit_listing",
+    "reddit_post",
+    "reddit_comments",
+    "codex",
+    "scrape",
+    "other",
 ];
 /// Ten X pages, or six web hops (a page with five redirects). The node's
 /// internal/diagnostics bounds (MaxExchanges, MaxSpans, MaxAttemptBytes) are

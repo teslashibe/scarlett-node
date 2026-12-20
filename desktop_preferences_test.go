@@ -104,7 +104,7 @@ func TestDesktopPreferencesMigrateExistingSettingsAndBoundXConcurrency(t *testin
 	}
 	for _, input := range []string{
 		`{"schema":1,"local_api_port":8088,"background":false,"x_concurrency":0}`,
-		`{"schema":1,"local_api_port":8088,"background":false,"x_concurrency":9}`,
+		`{"schema":1,"local_api_port":8088,"background":false,"x_concurrency":33}`,
 		`{"schema":1,"local_api_port":8088,"background":false,"x_concurrency":1.5}`,
 		`{"schema":1,"local_api_port":8088,"background":false,"x_concurrency":"2"}`,
 	} {
@@ -120,7 +120,7 @@ func TestSavedThroughputPreferencesRetainDesktop013RollbackRepresentation(t *tes
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "preferences.json")
-	value := `{"schema":1,"local_api_port":18088,"background":true,"x_concurrency":4,"updates":"notify","resume_serving":false,"serve_web":true,"web_concurrency":0,"web_browser_concurrency":0}`
+	value := `{"schema":1,"local_api_port":18088,"background":true,"x_concurrency":12,"updates":"notify","resume_serving":false,"serve_web":true,"web_concurrency":0,"web_browser_concurrency":0}`
 	var out bytes.Buffer
 	if err := desktopCommand([]string{"preferences-set", path}, strings.NewReader(value), &out); err != nil {
 		t.Fatal(err)

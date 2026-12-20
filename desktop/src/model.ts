@@ -1,4 +1,6 @@
 export type Preferences = { schema: 1; local_api_port: number; background: boolean; x_concurrency: number; updates: "notify" | "automatic"; resume_serving: boolean; serve_web: boolean; web_concurrency: number; web_browser_concurrency: number };
+/** Maximum simultaneous X and Reddit jobs per service (SCARLETT_X_CONCURRENCY and SCARLETT_REDDIT_CONCURRENCY, 1-32). */
+export const MAX_X_CONCURRENCY = 32;
 /** Web pages at once: 0 is Auto (SCARLETT_WEB_CONCURRENCY=auto, the node's adaptive limit). */
 export const WEB_CONCURRENCY_CHOICES = [0, 2, 4, 8, 12, 16] as const;
 export function validWebConcurrency(n: number): boolean { return (WEB_CONCURRENCY_CHOICES as readonly number[]).includes(n); }
@@ -443,16 +445,28 @@ export function relayState(s: Snapshot): "halted" | "resume_saved" | "" {
   if (s.relay_halt_marker) return "halted";
   return s.observation?.relay_halted === true ? "resume_saved" : "";
 }
+function serviceProofModes(s: Snapshot, kind: "x_read" | "reddit_read"): string {
+  if (!nodeLive(s)) return "";
+  if (!s.accounts.some((a) => a.service === kind)) return "";
+  const service = s.observation?.services?.find((v) => v.kind === kind);
+  if (!service) return "";
+  if (service.proof_modes?.includes("relay")) return "MPC + relay";
+  if (relayState(s)) return "MPC only · relay paused";
+  return s.observation?.relay_rest_until ? "MPC only · relay resting" : "MPC only";
+}
 // What the running node advertises for X proofs. Empty while it is not
 // running or has no X account, since nothing is being offered then.
 export function xProofModes(s: Snapshot): string {
-  if (!nodeLive(s)) return "";
-  if (!s.accounts.some((a) => a.service === "x_read")) return "";
-  const x = s.observation?.services?.find((v) => v.kind === "x_read");
-  if (!x) return "";
-  if (x.proof_modes?.includes("relay")) return "MPC + relay";
-  if (relayState(s)) return "MPC only · relay paused";
-  return s.observation?.relay_rest_until ? "MPC only · relay resting" : "MPC only";
+  return serviceProofModes(s, "x_read");
+}
+// Proof modes chip for the active X and/or Reddit services on this device.
+export function proofModesChip(s: Snapshot): string {
+  const x = serviceProofModes(s, "x_read");
+  const reddit = serviceProofModes(s, "reddit_read");
+  if (x && reddit) return x === reddit ? `X and Reddit proofs · ${x}` : `X proofs · ${x} · Reddit proofs · ${reddit}`;
+  if (x) return `X proofs · ${x}`;
+  if (reddit) return `Reddit proofs · ${reddit}`;
+  return "";
 }
 export function drainingAccounts(s: Snapshot): AccountHealth[] {
   return (s.observation?.accounts ?? []).filter(
@@ -477,7 +491,17 @@ function readSucceeded(r: ReadResult): boolean {
   return r.served && !r.code && !r.gate && r.http >= 200 && r.http < 300;
 }
 
-// Each row contributes its latest search at most once. A past response
+function latestRedditRead(reads?: AccountHealth["reads"]): ReadResult | undefined {
+  let latest: ReadResult | undefined;
+  for (const op of redditOperations) {
+    const r = reads?.[op];
+    if (r && (!latest || r.at >= latest.at)) latest = r;
+  }
+  return latest;
+}
+
+// Each row contributes its latest read at most once (latest search for X,
+// latest read across all Reddit operations for Reddit). A past response
 // describes that read only, even if a cooldown has since started.
 export function searchSummary(s: Snapshot, waiting: ReadonlyMap<string, number>): string {
   if (!s.accounts_available || !nodeLive(s)) return "";
@@ -488,13 +512,15 @@ export function searchSummary(s: Snapshot, waiting: ReadonlyMap<string, number>)
     let succeeded = 0, failed = 0;
     for (const account of accounts) {
       if (waiting.has(`${service}:${account.id}`)) continue;
-      const result = observedHealth(s, account)?.reads?.search;
+      const reads = observedHealth(s, account)?.reads;
+      const result = service === "x_read" ? reads?.search : latestRedditRead(reads);
       if (!result) continue;
       if (readSucceeded(result)) succeeded++;
       else failed++;
     }
     const unknown = accounts.length - succeeded - failed;
-    groups.push(`${service === "x_read" ? "X" : "Reddit"} last search this session · ${succeeded} succeeded · ${failed} failed · ${unknown} untested`);
+    const noun = service === "x_read" ? "X last search" : "Reddit last read";
+    groups.push(`${noun} this session · ${succeeded} succeeded · ${failed} failed · ${unknown} untested`);
   }
   return groups.join("\n");
 }
@@ -525,11 +551,15 @@ export function readHealth(s: Snapshot, a: Account) {
   const searchUntil = (h.reads?.search_rest_until ?? 0) * 1000;
   if (a.service === "x_read" && searchUntil > Date.now())
     rows.push({ label: "Search paused", detail: "Until " + new Date(searchUntil).toLocaleString(), tone: "warn" });
+  if (a.service === "reddit_read" && !latestRedditRead(h.reads)) {
+    rows.push({label: "Reads", detail: "No response recorded this session", tone: "muted"});
+    return rows;
+  }
   for (const op of a.service === "x_read" ? xOperations : redditOperations) {
     const r = h.reads?.[op];
     const label = op[0].toUpperCase() + op.slice(1).replaceAll("_", " ");
     if (!r) {
-      if (op === "search") rows.push({label, detail: "No response recorded this session", tone: "muted"});
+      if (a.service === "x_read" && op === "search") rows.push({label, detail: "No response recorded this session", tone: "muted"});
       continue;
     }
     const response = r.http ? " · HTTP " + r.http : "";

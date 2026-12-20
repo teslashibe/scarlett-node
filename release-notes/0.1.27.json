@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.27",
+  "date": "2026-12-20",
+  "title": "Reddit read diagnostics, proof modes and higher job limits",
+  "highlights": [
+    "Show live proof modes and session read totals for Reddit-only and combined X and Reddit nodes",
+    "Label Reddit listings, comments, post reads and searches separately in local request measurements",
+    "Raise simultaneous X and Reddit job limits up to 32 accounts alongside automatic proxy retry hardening"
+  ]
+}

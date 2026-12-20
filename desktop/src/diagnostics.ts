@@ -3,7 +3,7 @@ import { journalNote, type Metric, type Snapshot } from "./model.ts";
 // The node and native projection share these closed sets (internal/diagnostics
 // schema.go and src-tauri diagnostics.rs). A web page is "scrape", and a page
 // rendered in the hidden browser has proof mode "browser".
-export type DiagnosticsOperation = "search" | "profile" | "post" | "thread" | "codex" | "scrape" | "other";
+export type DiagnosticsOperation = "search" | "profile" | "post" | "thread" | "reddit_search" | "reddit_subreddit_search" | "reddit_listing" | "reddit_post" | "reddit_comments" | "codex" | "scrape" | "other";
 export type DiagnosticsProof = "relay" | "mpc" | "browser" | "none";
 export type DiagnosticsSpan = {
   phase: string; source: "node" | "helper"; exchange: number;
@@ -37,7 +37,7 @@ export const clockTime = (value?: string): string => {
   return Number.isFinite(date.getTime()) ? date.toLocaleString() : "Unknown";
 };
 export const operation = (value: DiagnosticsOperation): string =>
-  ({ search: "X search", profile: "X profile", post: "X post", thread: "X thread", codex: "Codex", scrape: "Web page", other: "Other work" })[value] ?? "Other work";
+  ({ search: "X search", profile: "X profile", post: "X post", thread: "X thread", reddit_search: "Reddit search", reddit_subreddit_search: "Reddit subreddit search", reddit_listing: "Reddit listing", reddit_post: "Reddit post", reddit_comments: "Reddit comments", codex: "Codex", scrape: "Web page", other: "Other work" })[value] ?? "Other work";
 export const proof = (value: DiagnosticsProof): string => ({ relay: "Relay", mpc: "MPC", browser: "Hidden browser", none: "No proof" })[value] ?? "No proof";
 // A web job is always one page; its exchanges are redirect hops, not pages.
 export const groupTitle = (value: {operation: DiagnosticsOperation; pages: number; proof_mode: DiagnosticsProof}): string =>
@@ -47,7 +47,7 @@ export const groupTitle = (value: {operation: DiagnosticsOperation; pages: numbe
 export const outcome = (value: string): string => value.replaceAll("_", " ");
 const phases: Record<string, string> = {
   worker_acquire: "Worker admission", account_acquire: "Account admission", accept_http: "Accept request",
-  worker: "Worker execution", client_acquire: "Get X client", client_rebuild: "Rebuild X client",
+  worker: "Worker execution", client_acquire: "Get provider client", client_rebuild: "Rebuild provider client",
   binding_check: "Session binding check", page_wall: "Page total", pacing_wait: "Request pacing wait",
   quota_wait: "Provider quota wait", fixed_gap_wait: "Minimum request gap", jitter_wait: "Request jitter",
   quota_spread_wait: "Quota pacing spread", quota_reset_wait: "Provider quota reset wait",
@@ -57,8 +57,8 @@ const phases: Record<string, string> = {
   journal_write: "Journal write", journal_finish: "Journal finish", journal_ready: "Journal ready",
   journal_terminal: "Journal terminal", report_prepare: "Prepare report", report_http: "Report request",
   helper_total: "Helper internal total", control_config: "Control configuration", verifier_tcp_connect: "Verifier TCP connection",
-  verifier_tls: "Verifier TLS", x_tcp_connect: "X TCP connection", relay_session: "Relay session",
-  x_tls_ready: "X TLS ready, includes first request flush", ot_ready: "OT ready, includes commit, preprocessing and verifier admission",
+  verifier_tls: "Verifier TLS", x_tcp_connect: "Provider TCP connection", relay_session: "Relay session",
+  x_tls_ready: "Provider TLS ready, includes first request flush", ot_ready: "OT ready, includes commit, preprocessing and verifier admission",
   relay_authorization: "Relay authorization, includes remaining TLS, OT and admission",
   request_sent: "Request sent", response_first_byte: "First response byte over the proof path", response_complete: "Response complete",
   opening_check: "Opening check", proof_finalize: "Finalize proof",
@@ -93,7 +93,7 @@ export const MAX_ATTEMPT_BYTES = 48 << 10;
 // snapshots, so it counts the most an attempt keeps, one per page; web pages
 // keep none.
 export function historyBytes(attempts: DiagnosticsRecord[]): number {
-  return attempts.reduce((sum, r) => sum + 700 + 144 * r.spans.length + (r.operation === "scrape" ? 0 : 512 * r.pages), 0);
+  return attempts.reduce((sum, r) => sum + 700 + 144 * r.spans.length + (r.operation === "scrape" || r.operation.startsWith("reddit_") ? 0 : 512 * r.pages), 0);
 }
 // Once the node has dropped an attempt for size, what it keeps stays within
 // one attempt of the bound until old attempts age out. A busy web node fills
