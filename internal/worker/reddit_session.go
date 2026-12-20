@@ -133,8 +133,15 @@ func VerifyRedditSession(ctx context.Context, session RedditSession) (VerifiedRe
 		return VerifiedRedditIdentity{}, errors.New("invalid Reddit session")
 	}
 	client := newRedditIdentityClient(&reddit.Options{Token: session.Token, Cookies: session.Cookies, ProxyURL: session.Proxy})
-	if err := client.EnsureAccessTokenContext(ctx); err != nil {
-		return VerifiedRedditIdentity{}, err
+	var bootErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		bootErr = client.EnsureAccessTokenContext(ctx)
+		if bootErr == nil || errors.Is(bootErr, reddit.ErrUnauthorized) || ctx.Err() != nil {
+			break
+		}
+	}
+	if bootErr != nil {
+		return VerifiedRedditIdentity{}, bootErr
 	}
 	identity, err := client.MeContext(ctx)
 	if err != nil || identity == nil || !validRedditUserID(identity.ID) || identity.Name == "" || !validRedditUsername(identity.Name) {

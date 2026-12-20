@@ -24,12 +24,14 @@ import (
 
 const (
 	maxRedditExchanges    = 10
-	maxRedditAttempts     = 2 * maxRedditExchanges
+	maxRedditAttempts     = 3 * maxRedditExchanges
 	maxRedditListingLimit = 100
 	maxRedditCommentLimit = 500
 	maxRedditCommentDepth = 10
 	maxRedditExpansionIDs = 100
 )
+
+var errRedditAttemptBudget = errors.New("Reddit exchange attempt budget exhausted")
 
 var redditOperationMethods = map[string]string{
 	"search":            "Search",
@@ -270,7 +272,7 @@ func normalizeRedditPlan(r coordinator.RedditRequest, plan redditPlan) (redditPl
 		plan.Exchanges[0] = redditSpec{Operation: r.Operation, Host: "www.reddit.com", Target: initial}
 		plan.MaxAttempts = 2
 	}
-	if plan.MaxAttempts != 2*len(plan.Exchanges) {
+	if plan.MaxAttempts < 2*len(plan.Exchanges) || plan.MaxAttempts > maxRedditAttempts {
 		return plan, false
 	}
 	for i, s := range plan.Exchanges {
@@ -345,36 +347,214 @@ func validateRedditLease(c config.Config, l coordinator.Lease) (redditPlan, time
 	return plan, deadline, ""
 }
 
-// redditBinding allows one request per pinned exchange. A refusal or a
-// transport error must never trigger a second request for that exchange.
+// redditBinding admits one logical exchange at a time. Each exchange starts on
+// its pinned JSON target, may auto-retry transient 5xx/proxy gateway failures
+// within maxAttempts, and after a 403 may take reddit-go's exact derived HTML
+// fallback (plus a single canonical permalink redirect on /comments/<id>/).
 type redditBinding struct {
-	specs      []redditSpec
-	proof      http.RoundTripper
-	mu         sync.Mutex
-	next       int
-	blocked    bool
-	sent       int
-	done       int
-	totalSent  int
-	lastHTTP   int
-	retryAfter time.Duration
+	specs            []redditSpec
+	proof            http.RoundTripper
+	maxAttempts      int
+	mu               sync.Mutex
+	next             int
+	cursors          map[int]string
+	triedHTML        bool
+	redirected       bool
+	blocked          bool
+	sent             int
+	done             int
+	totalSent        int
+	verifierAttempts int
+	lastHTTP         int
+	retryAfter       time.Duration
 }
 
-func redditMatch(spec redditSpec, req *http.Request) bool {
+func (b *redditBinding) noteCursor(index int, cursor string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cursors == nil {
+		b.cursors = make(map[int]string)
+	}
+	b.cursors[index] = cursor
+}
+
+func redditJSONMatch(spec redditSpec, cursor string, req *http.Request) bool {
 	if req.Method != http.MethodGet || req.URL.Scheme != "https" || req.URL.Host != spec.Host || req.URL.User != nil {
 		return false
 	}
 	if spec.CursorFrom == nil {
 		return req.URL.RequestURI() == spec.Target
 	}
+	if cursor == "" {
+		return false
+	}
 	u := *req.URL
 	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil || len(q["after"]) != 1 || q.Get("after") == "" {
+	if err != nil || len(q["after"]) != 1 || q.Get("after") != cursor {
 		return false
 	}
 	q.Del("after")
 	u.RawQuery = q.Encode()
 	return u.RequestURI() == spec.Target
+}
+
+func redditHTMLAlternatives(target, cursor string) []string {
+	req, ok := redditTargetRequest("www.reddit.com", target)
+	if !ok {
+		return nil
+	}
+	path := req.URL.EscapedPath()
+	if path == "/search.json" || strings.HasPrefix(path, "/r/") && strings.HasSuffix(path, "/search.json") {
+		q := req.URL.Query()
+		q.Del("after")
+		q.Del("count")
+		q.Del("limit")
+		q.Del("raw_json")
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		} else {
+			q.Del("cursor")
+		}
+		q.Set("type", "posts")
+		return []string{strings.TrimSuffix(path, ".json") + "/?" + q.Encode()}
+	}
+	parts := strings.Split(path, "/")
+	if len(parts) == 4 && parts[1] == "r" && redditPathSegment(parts[2]) {
+		sort := strings.TrimSuffix(parts[3], ".json")
+		if sort != parts[3] && redditListingSorts[sort] {
+			if cursor == "" {
+				return []string{"/r/" + parts[2] + "/" + sort + "/"}
+			}
+			subreddit, err := url.PathUnescape(parts[2])
+			if err != nil {
+				return nil
+			}
+			q := url.Values{
+				"after":      {base64.StdEncoding.EncodeToString([]byte(cursor))},
+				"feedLength": {"0"},
+				"name":       {subreddit},
+				"t":          {"DAY"},
+			}
+			return []string{"/svc/shreddit/community-more-posts/" + sort + "/?" + q.Encode()}
+		}
+	}
+	if path == "/api/info" && cursor == "" {
+		id := req.URL.Query().Get("id")
+		if strings.HasPrefix(id, "t3_") {
+			return []string{"/comments/" + strings.TrimPrefix(id, "t3_") + "/"}
+		}
+	}
+	if strings.HasPrefix(path, "/comments/") && strings.HasSuffix(path, ".json") && !strings.Contains(path, "/_/") && cursor == "" {
+		q := req.URL.Query()
+		q.Del("raw_json")
+		post := strings.TrimSuffix(strings.TrimPrefix(path, "/comments/"), ".json")
+		alt := "/comments/" + post + "/"
+		if encoded := q.Encode(); encoded != "" {
+			alt += "?" + encoded
+		}
+		return []string{alt}
+	}
+	return nil
+}
+
+func redditHTMLMatch(spec redditSpec, cursor string, req *http.Request) bool {
+	if spec.Host != "www.reddit.com" || req.Method != http.MethodGet || req.URL.Scheme != "https" || req.URL.Host != "www.reddit.com" || req.URL.User != nil {
+		return false
+	}
+	got := req.URL.RequestURI()
+	for _, alt := range redditHTMLAlternatives(spec.Target, cursor) {
+		if got == alt {
+			return true
+		}
+	}
+	return false
+}
+
+func redditSupportsCanonicalCommentRedirect(spec redditSpec) bool {
+	if spec.Host != "www.reddit.com" || spec.CursorFrom != nil {
+		return false
+	}
+	return spec.Operation == "post_info" || spec.Operation == "post_comments"
+}
+
+func redditCanonicalCommentHTMLMatch(spec redditSpec, req *http.Request) bool {
+	if !redditSupportsCanonicalCommentRedirect(spec) || req.Method != http.MethodGet || req.URL.Scheme != "https" || req.URL.Host != "www.reddit.com" || req.URL.User != nil {
+		return false
+	}
+	specReq, ok := redditTargetRequest("www.reddit.com", spec.Target)
+	if !ok {
+		return false
+	}
+	var wantPost string
+	wantQuery := url.Values{}
+	switch spec.Operation {
+	case "post_info":
+		if specReq.URL.EscapedPath() != "/api/info" {
+			return false
+		}
+		wantPost = strings.TrimPrefix(specReq.URL.Query().Get("id"), "t3_")
+	case "post_comments":
+		specPath := specReq.URL.EscapedPath()
+		if !strings.HasPrefix(specPath, "/comments/") || !strings.HasSuffix(specPath, ".json") || strings.Contains(specPath, "/_/") {
+			return false
+		}
+		wantPost = strings.TrimSuffix(strings.TrimPrefix(specPath, "/comments/"), ".json")
+		wantQuery = specReq.URL.Query()
+		wantQuery.Del("raw_json")
+	default:
+		return false
+	}
+	parts := strings.Split(req.URL.EscapedPath(), "/")
+	validPath := (len(parts) == 6 && parts[1] == "r" && redditPathSegment(parts[2]) && parts[3] == "comments" && parts[4] == wantPost && parts[5] == "") ||
+		(len(parts) == 7 && parts[1] == "r" && redditPathSegment(parts[2]) && parts[3] == "comments" && parts[4] == wantPost && parts[5] != "comment" && redditPathSegment(parts[5]) && parts[6] == "")
+	if !validPath {
+		return false
+	}
+	return redditSameQuery(req.URL.RequestURI(), wantQuery)
+}
+
+func redditRetryableStatus(status int) bool {
+	return status == http.StatusInternalServerError ||
+		status == http.StatusBadGateway ||
+		status == http.StatusServiceUnavailable ||
+		status == http.StatusGatewayTimeout
+}
+
+func redditPreVerifierProxyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"egress proxy", "proxyconnect", "socks connect",
+		"general socks server failure", "socks5 proxy",
+		"public read host unreachable",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func redditTransientTransportError(err error) bool {
+	if redditPreVerifierProxyError(err) {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"bad gateway", "service unavailable", "gateway timeout",
+		"socks5", "connection reset", "connection refused",
+		"broken pipe", "eof", "tls handshake timeout",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // A refusal may include a hold even when it is not an HTTP 429.
@@ -391,12 +571,28 @@ func redditRetryAfter(value string, now time.Time) time.Duration {
 func (b *redditBinding) roundTrip(req *http.Request) (*http.Response, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.next >= len(b.specs) {
+	if b.next >= len(b.specs) || b.blocked {
 		return nil, errUnprovenRedditCall
 	}
 	spec := b.specs[b.next]
-	if b.blocked || !redditMatch(spec, req) {
+	cursor := ""
+	if spec.CursorFrom != nil {
+		cursor = b.cursors[*spec.CursorFrom]
+	}
+	var matched bool
+	switch {
+	case !b.triedHTML:
+		matched = redditJSONMatch(spec, cursor, req)
+	case !b.redirected:
+		matched = redditHTMLMatch(spec, cursor, req)
+	default:
+		matched = redditCanonicalCommentHTMLMatch(spec, req)
+	}
+	if !matched {
 		return nil, errUnprovenRedditCall
+	}
+	if b.totalSent >= maxRedditAttempts || (b.maxAttempts > 0 && b.verifierAttempts >= b.maxAttempts) {
+		return nil, errRedditAttemptBudget
 	}
 	b.blocked = true
 	b.sent++
@@ -406,17 +602,36 @@ func (b *redditBinding) roundTrip(req *http.Request) (*http.Response, error) {
 	response, err := b.proof.RoundTrip(req)
 	b.done++
 	b.lastHTTP = 0
-	if err == nil {
-		b.lastHTTP = response.StatusCode
-		if response.StatusCode == http.StatusForbidden {
-			b.retryAfter = redditRetryAfter(response.Header.Get("Retry-After"), time.Now())
+	if err != nil {
+		if !redditPreVerifierProxyError(err) {
+			b.verifierAttempts++
 		}
-		if response.StatusCode == http.StatusOK {
-			b.next++
+		if redditTransientTransportError(err) {
 			b.blocked = false
 		}
+		return nil, err
 	}
-	return response, err
+	b.verifierAttempts++
+	b.lastHTTP = response.StatusCode
+	switch {
+	case response.StatusCode == http.StatusOK:
+		b.next++
+		b.blocked = false
+		b.triedHTML = false
+		b.redirected = false
+	case response.StatusCode == http.StatusForbidden:
+		b.retryAfter = redditRetryAfter(response.Header.Get("Retry-After"), time.Now())
+		if !b.triedHTML && len(redditHTMLAlternatives(spec.Target, cursor)) > 0 {
+			b.triedHTML = true
+			b.blocked = false
+		}
+	case (response.StatusCode == http.StatusMovedPermanently || response.StatusCode == http.StatusFound || response.StatusCode == http.StatusTemporaryRedirect || response.StatusCode == http.StatusPermanentRedirect) && b.triedHTML && !b.redirected && redditSupportsCanonicalCommentRedirect(spec):
+		b.redirected = true
+		b.blocked = false
+	case redditRetryableStatus(response.StatusCode):
+		b.blocked = false
+	}
+	return response, nil
 }
 
 func (b *redditBinding) fulfilled() int {
@@ -505,11 +720,12 @@ func (w Reddit) Run(ctx context.Context, l coordinator.Lease) string {
 	if err != nil {
 		return "auth_required"
 	}
-	binding := &redditBinding{specs: plan.Exchanges, proof: proof}
+	binding := &redditBinding{specs: plan.Exchanges, proof: proof, maxAttempts: plan.MaxAttempts}
 	client := reddit.New(&reddit.Options{
 		Token: session.Token, Cookies: session.Cookies,
-		Transport:     &redditSwitchboard{binding: binding},
-		MinRequestGap: w.MinRequestGap,
+		Transport:          &redditSwitchboard{binding: binding},
+		MinRequestGap:      w.MinRequestGap,
+		PublicHTMLFallback: true,
 	})
 	ctx = reddit.WithRateLimitWaitCallback(ctx, func(wait reddit.RateLimitWait) {
 		w.limited(time.Until(wait.WaitUntil))
@@ -639,6 +855,7 @@ func (w Reddit) read(ctx context.Context, client *reddit.Client, request coordin
 			}
 			if listing != nil {
 				cursor = listing.After
+				binding.noteCursor(i, cursor)
 			}
 		}
 	}

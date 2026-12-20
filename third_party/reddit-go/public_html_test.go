@@ -2,6 +2,7 @@ package reddit
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -325,5 +326,70 @@ func TestPublicHTMLTime(t *testing.T) {
 	want := time.Date(2026, 12, 19, 19, 4, 12, 140000000, time.UTC)
 	if got := publicHTMLTime("2026-12-19T19:04:12.140000+0000"); !got.Equal(want) {
 		t.Fatalf("time = %s, want %s", got, want)
+	}
+}
+
+func TestWWWRequestsOmitBearerWhileOAuthKeepsBearer(t *testing.T) {
+	c := publicHTMLTestClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "www.reddit.com":
+			if got := req.Header.Get("Authorization"); got != "" {
+				t.Fatalf("www.reddit.com sent Authorization %q, want empty", got)
+			}
+			if !strings.Contains(req.Header.Get("Cookie"), "reddit_session=fixture-session") {
+				t.Fatalf("www.reddit.com missing Cookie header: %q", req.Header.Get("Cookie"))
+			}
+			return publicHTMLResponse(http.StatusOK, []byte(`[{"kind":"Listing","data":{"children":[{"kind":"t3","data":{"id":"abc","name":"t3_abc","title":"post"}}]}},{"kind":"Listing","data":{"children":[]}}]`)), nil
+		case "oauth.reddit.com":
+			if got := req.Header.Get("Authorization"); got != "Bearer fixture-token" {
+				t.Fatalf("oauth.reddit.com Authorization = %q, want Bearer fixture-token", got)
+			}
+			return publicHTMLResponse(http.StatusOK, []byte(`{"id":"u1","name":"user1"}`)), nil
+		default:
+			t.Fatalf("unexpected host: %s", req.URL.Host)
+			return nil, nil
+		}
+	}))
+	if _, _, err := c.PostComments("abc", &PostCommentsOptions{Limit: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Me(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProxy502AndGatewayFailuresAutoRetry(t *testing.T) {
+	// 1. JSON read retries a Webshare proxyconnect 502 error.
+	var jsonCalls int
+	cJSON := publicDefaultTestClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		jsonCalls++
+		if jsonCalls == 1 {
+			return nil, errors.New("proxyconnect tcp: dial tcp 1.2.3.4:80: Bad Gateway")
+		}
+		return publicHTMLResponse(http.StatusOK, []byte(`[{"kind":"Listing","data":{"children":[{"kind":"t3","data":{"id":"abc","name":"t3_abc","title":"post"}}]}},{"kind":"Listing","data":{"children":[]}}]`)), nil
+	}))
+	if _, _, err := cJSON.PostComments("abc", &PostCommentsOptions{Limit: 1}); err != nil || jsonCalls != 2 {
+		t.Fatalf("JSON proxy 502 retry: calls=%d err=%v", jsonCalls, err)
+	}
+
+	// 2. HTML fallback retries both a SOCKS5 tunnel error and an HTTP 502 response.
+	var htmlCalls int
+	cHTML := publicHTMLTestClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, ".json") {
+			return publicHTMLResponse(http.StatusForbidden, []byte("blocked")), nil
+		}
+		htmlCalls++
+		switch htmlCalls {
+		case 1:
+			return nil, errors.New("socks connect tcp p.webshare.io:1080->www.reddit.com:443: unknown error general SOCKS server failure")
+		case 2:
+			return publicHTMLResponse(http.StatusBadGateway, []byte("Bad Gateway")), nil
+		default:
+			return publicHTMLResponse(http.StatusOK, readPublicHTMLFixture(t, "public_search.html")), nil
+		}
+	}))
+	listing, err := cHTML.Search("OpenAI", 25)
+	if err != nil || len(listing.Posts) != 1 || htmlCalls != 3 {
+		t.Fatalf("HTML 502 retry: calls=%d posts=%d err=%v", htmlCalls, len(listing.Posts), err)
 	}
 }

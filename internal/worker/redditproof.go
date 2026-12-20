@@ -88,8 +88,8 @@ func (t RedditTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	cmd := exec.CommandContext(req.Context(), t.Prover, command)
 	cmd.Stdin = bytes.NewReader(input)
 	var stdout, stderr limitedBuffer
-	// Allow for base64 and metadata around the 2 MiB response.
-	stdout.max, stderr.max = 4<<20, 16<<10
+	// Allow for base64 and metadata around the 5 MiB response.
+	stdout.max, stderr.max = 12<<20, 16<<10
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	observe, err := beginProofObservation(req.Context())
 	if err != nil {
@@ -210,6 +210,12 @@ func redditHTMLPublicRead(req *http.Request) bool {
 		case "hot", "new", "top", "rising":
 			return parts[4] == ""
 		}
+	}
+	if len(parts) == 6 && parts[1] == "r" && redditPathSegment(parts[2]) && parts[3] == "comments" && redditID(parts[4]) && parts[5] == "" {
+		return true
+	}
+	if len(parts) == 7 && parts[1] == "r" && redditPathSegment(parts[2]) && parts[3] == "comments" && redditID(parts[4]) && parts[5] != "comment" && redditPathSegment(parts[5]) && parts[6] == "" {
+		return true
 	}
 	return false
 }
