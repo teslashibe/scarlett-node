@@ -6,6 +6,7 @@ import test from "node:test";
 import { chromium } from "playwright";
 import { AccountSignup } from "../src/signup/signup.js";
 import { TextVerifiedPhone } from "../src/phone/textverified.js";
+import { signupProxyURL } from "../src/proxy/parse.js";
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), "native-browser-onboarding-"));
 const launch = chromium.launchPersistentContext.bind(chromium);
@@ -14,17 +15,18 @@ let sequence = 0;
 
 test.after(() => fs.rmSync(base, { recursive: true, force: true }));
 
-function xPage() {
-  return `<html><body><main>
-    <button onclick="showPhone()">Continue with phone</button>
-  </main><script>
-    function showPhone(){document.querySelector('main').innerHTML='<input name="phone" type="tel"><button onclick="showOTP()">Continue</button>'}
-    function showOTP(){document.querySelector('main').innerHTML='<input name="code"><button onclick="showIdentity()">Create a new account</button>'}
-    function showIdentity(){document.querySelector('main').innerHTML='<form onsubmit="showInterests(event)"><input name="name"><input name="username"><input name="password" type="password"><button>Continue</button></form>'}
-    function showInterests(event){event.preventDefault();document.querySelector('main').innerHTML='<button>Technology</button><button>Science</button><button>Business & Finance</button><button onclick="showFollows()">Continue</button>'}
-    function showFollows(){document.querySelector('main').innerHTML='<button onclick="showFollowsTwo()">Continue</button>'}
-    function showFollowsTwo(){document.querySelector('main').innerHTML='<button onclick="finishSignup()">Continue</button>'}
-    async function finishSignup(){await window.finishX();document.querySelector('main').innerHTML='Done'}
+function xPage({ delayed = false } = {}) {
+  return `<html><body><main id="root"></main><script>
+    function root(){return document.getElementById('root')}
+    function showHome(){root().innerHTML='<button onclick="showPhone()">Continue with phone</button>'}
+    function showPhone(){root().innerHTML='<input name="phone" type="tel"><button onclick="showOTP()">Continue</button>'}
+    function showOTP(){root().innerHTML='<input name="code"><button onclick="showIdentity()">Create a new account</button>'}
+    function showIdentity(){root().innerHTML='<form onsubmit="showInterests(event)"><input name="name"><input name="username"><input name="password" type="password"><button>Continue</button></form>'}
+    function showInterests(event){event.preventDefault();root().innerHTML='<button>Technology</button><button>Science</button><button>Business & Finance</button><button onclick="showFollows()">Continue</button>'}
+    function showFollows(){root().innerHTML='<button onclick="showFollowsTwo()">Continue</button>'}
+    function showFollowsTwo(){root().innerHTML='<button onclick="finishSignup()">Continue</button>'}
+    async function finishSignup(){await window.finishX();root().innerHTML='Done'}
+    ${delayed ? "setTimeout(showHome, 700)" : "showHome()"}
   </script></body></html>`;
 }
 
@@ -38,11 +40,12 @@ function redditPage(emailOnly = true) {
   </script></body></html>`;
 }
 
-async function fixture(t, platform) {
-  const observed = { closes: 0, launches: 0, navigations: [], solver: 0 };
+async function fixture(t, platform, { delayed = false } = {}) {
+  const observed = { closes: 0, launches: 0, navigations: [], solver: 0, prewarm: [], sessions: [] };
   const dir = path.join(base, `${platform}-${sequence++}`);
-  const openSession = async () => {
+  const openSession = async (options = {}) => {
     observed.launches++;
+    observed.sessions.push(options);
     const context = await launch(dir, { headless: true });
     context.once("close", () => observed.closes++);
     await context.exposeFunction("finishX", () => context.addCookies([
@@ -58,7 +61,7 @@ async function fixture(t, platform) {
       if (route.request().isNavigationRequest()) observed.navigations.push(url);
       let body = "<html><body>Home</body></html>";
       if (url === "https://api.ipify.org/") body = "<html><body>192.0.2.1</body></html>";
-      else if (platform === "x") body = xPage();
+      else if (platform === "x") body = xPage({ delayed });
       else if (url.includes("/register")) body = redditPage();
       await route.fulfill({ contentType: "text/html", body });
     });
@@ -81,6 +84,7 @@ async function fixture(t, platform) {
       return { token: "captcha-token", cookies: null };
     },
     applySolverCookies: async () => {},
+    prewarmX: async ({ proxyUrl, profileKey }) => { observed.prewarm.push({ proxyUrl, profileKey }); },
   });
   t.after(async () => {
     assert.equal(observed.closes, 1, "browser profile was not closed");
@@ -88,15 +92,23 @@ async function fixture(t, platform) {
   return { signup, observed };
 }
 
-test("X native browser onboarding completes TextVerified phone signup", async t => {
-  const { signup, observed } = await fixture(t, "x");
-  const result = await signup.signup("x", { phoneNumber: "7402160620" }, "http://proxy.invalid:8080", "x-profile");
+test("X signup prewarms and reuses one stable global sticky exit and waits for the async shell", async t => {
+  const { signup, observed } = await fixture(t, "x", { delayed: true });
+  const proxy = "http://user-rotate:pass@p.webshare.io:80";
+  const result = await signup.signup("x", { phoneNumber: "7402160620" }, proxy, "x-profile");
   assert.equal(result.ok, true);
   assert.equal(result.session.auth_token, "auth");
   assert.equal(result.session.ct0, "csrf");
   assert.equal(result.signup_egress_ip, "192.0.2.1");
   assert.ok(observed.navigations.includes("https://api.ipify.org/"));
   assert.equal(observed.launches, 1);
+  assert.equal(observed.prewarm.length, 1);
+  assert.equal(observed.prewarm[0].profileKey, "x-profile");
+  assert.equal(observed.prewarm[0].proxyUrl, observed.sessions[0].proxyUrl);
+  assert.match(observed.prewarm[0].proxyUrl, /^http:\/\/user-\d{6}:pass@p\.webshare\.io\/$/);
+  assert.equal(signupProxyURL(proxy, "x-profile"), signupProxyURL(proxy, "x-profile"));
+  assert.notEqual(signupProxyURL(proxy, "x-profile"), signupProxyURL(proxy, "other-profile"));
+  assert.equal(signupProxyURL("http://user-us-1234:pass@p.webshare.io:80", "x-profile"), "http://user-us-1234:pass@p.webshare.io/");
 });
 
 test("Reddit native browser onboarding uses the registration CAPTCHA hook and email verification", async t => {

@@ -6,7 +6,7 @@
 +Local changes are recorded in PATCHES.md and patches/interactive-x.patch. UPSTREAM.json records the original bytes; PATCHED.json records shipped source bytes. Rebase the small patch on an upstream release with interactive X holds, run all fixtures, regenerate both manifests, and remove the patch when upstream supplies the same contract. Do not edit the external source repository from this checkout.
 --- /dev/null
 +++ b/PATCHES.md
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,17 @@
 +# Local interactive X patch
 +
 +Source is pinned to social-login v0.2.20 at `11e2ffafe3e7f32f531af7b08b677430af0bf7d4`. `UPSTREAM.json` contains the original file hashes; `PATCHED.json` lists every distributed tracked byte. `patches/interactive-x.patch` reconstructs modified and added files from the upstream snapshot. Source carries upstream comments, and NOTICE.md explains the absence of an upstream LICENSE file.
@@ -18,6 +18,8 @@
 +Native helper support uses explicit `CAP_BROWSER_EXECUTABLE_PATH`, loopback `HOST`, and `SOCIAL_LOGIN_MANAGED=1` stdin EOF shutdown. Native readiness requires Xvfb only on Linux. No login-time browser download is introduced.
 +
 +Local X and Reddit native browser onboarding uses the same persistent profiles, sticky proxies, bounded attempts and browser cleanup. Its disposable mailbox adapter uses [mail.tm](https://mail.tm/) through the caller's sticky HTTP/SOCKS5 proxy, parses only matching X/Reddit OTP or confirmation messages, and exports only validated authenticated cookies. `account_signup: 1` and `signup_platforms` advertise this contract.
++
++For X, a Webshare rotating username (`-rotate`) is converted to a profile-derived numeric global sticky session so prewarm and signup share one exit IP. Signup first prewarms that persistent profile on `x.com` with mouse and scroll dwell, then reopens the same profile and exit, waits up to 45 seconds for X's asynchronous `Continue with phone` shell, and verifies the actual public egress before submitting a phone number.
 +
 +Run `node scripts/verify-social-login.mjs`, `npm ci --ignore-scripts --prefix third_party/social-login`, and `npm test --prefix third_party/social-login`. Every X route in `interactive-x.test.js` is intercepted, so the fixtures never contact the provider. Native generated resources additionally require `scripts/verify-x-login-runtime.mjs`. Linux Chromium fixture acceptance runs in `x-browser-runtime.yml`; installed macOS/Windows acceptance and one bounded opt-in live burner test remain release gates.
 +
@@ -1431,6 +1433,27 @@
 +    },
 +  };
 +}
+--- a/src/proxy/parse.js
++++ b/src/proxy/parse.js
+@@ -1,4 +1,18 @@
++import crypto from "node:crypto";
+ import { ServiceError } from "../http/errors.js";
++
++// A Webshare rotating username gives a new exit on every connection, which
++// breaks multi-step signup risk checks. For one profile, replace -rotate with
++// a numeric sticky session ID so prewarm and signup share one global exit.
++export function signupProxyURL(rawProxy, profileKey) {
++  const url = new URL(rawProxy);
++  const username = decodeURIComponent(url.username || "");
++  if (url.hostname !== "p.webshare.io" || !/-rotate$/i.test(username)) return url.href;
++  const digest = crypto.createHash("sha256").update(`x-signup\0${profileKey}`).digest();
++  const sessionID = 100000 + (digest.readUInt32BE(0) % 900000);
++  url.username = username.replace(/-rotate$/i, `-${sessionID}`);
++  return url.href;
++}
+ 
+ export function parseProxyURL(raw) {
+   if (!raw) return undefined;
 --- a/src/runtime/browser-holds.js
 +++ b/src/runtime/browser-holds.js
 @@ -41,7 +41,7 @@
@@ -1877,7 +1900,7 @@
      let limited = X_RATE_LIMIT_RE.test(await bodyText());
  
      // Optional interstitial: X asks to re-enter the username/email/phone to
-@@ -1099,98 +1277,79 @@
+@@ -1099,116 +1277,99 @@
        limited = limited || X_RATE_LIMIT_RE.test(await bodyText());
      }
  
@@ -2043,10 +2066,44 @@
    } finally {
 -    await close();
 +    if (!parked) await close();
++  }
++}
++
++async function prewarmXSession(proxyUrl, profileKey, signal) {
++  if (signal?.aborted) throw signal.reason || new Error("prewarm aborted");
++  const { page, close, persistent } = await openLoginSession({ proxyUrl, profileKey, stealth: true });
++  const abort = () => { void close("prewarm_aborted"); };
++  signal?.addEventListener("abort", abort, { once: true });
++  try {
++    await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: 60000 });
++    await humanWarm(page);
++    return { persistent, finalUrl: page.url() };
++  } finally {
++    signal?.removeEventListener("abort", abort);
++    await close("prewarm_complete");
    }
  }
  
-@@ -2259,6 +2418,11 @@
+ async function prewarmX(proxyUrl, profileKey, signal) {
+-  return withProfileLock(profileKey, async () => {
+-    if (signal?.aborted) throw signal.reason || new Error("prewarm aborted");
+-    const { page, close, persistent } = await openLoginSession({ proxyUrl, profileKey, stealth: true });
+-    const abort = () => { void close("prewarm_aborted"); };
+-    signal?.addEventListener("abort", abort, { once: true });
+-    try {
+-      await page.goto("https://x.com/", { waitUntil: "domcontentloaded", timeout: 60000 });
+-      await humanWarm(page);
+-      return { persistent, finalUrl: page.url() };
+-    } finally {
+-      signal?.removeEventListener("abort", abort);
+-      await close("prewarm_complete");
+-    }
+-  });
++  return withProfileLock(profileKey, () => prewarmXSession(proxyUrl, profileKey, signal));
+ }
+ 
+ const LINKEDIN_CODE_RE = /verification code|security code|enter (?:the |your )?(?:pin|code)|we (?:sent|emailed|texted).{0,80}(?:code|pin)|check your (?:email|phone|messages)/i;
+@@ -2259,6 +2420,11 @@
    Math.max(1, parseInt(process.env.REDDIT_CAPSOLVER_ATTEMPTS || "3", 10) || 3),
  );
  
@@ -2058,7 +2115,7 @@
  function redditCookieMap(cookies) {
    const map = {};
    for (const c of cookies) {
-@@ -2281,12 +2445,81 @@
+@@ -2281,12 +2447,81 @@
    };
  }
  
@@ -2143,7 +2200,7 @@
      isEnterprise: true,
      minScore: 0.9,
      isSession: true,
-@@ -2502,6 +2735,7 @@
+@@ -2502,6 +2737,7 @@
  // CapSolver, fall back to the warmed-profile in-page click path.
  // Returns the reddit_session + token_v2 cookies the Go client reuses.
  async function loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
@@ -2151,7 +2208,7 @@
    const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey });
    try {
      const bodyText = () => page.locator("body").innerText().catch(() => "");
-@@ -2664,8 +2898,8 @@
+@@ -2664,8 +2900,8 @@
        loginLinkedIn({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey),
    },
    x: {
@@ -2162,7 +2219,7 @@
    },
    tiktok: {
      run: ({ username, password, verificationCode }, proxyUrl, profileKey) =>
-@@ -2679,6 +2913,28 @@
+@@ -2679,6 +2915,29 @@
  
  export { classifyLinkedInScreen, isHardProxyTunnelError, shouldReuseLinkedInSession };
  export const hasBrowserLoginRecipe = (platform) => Boolean(BROWSER_LOGIN_RECIPES[platform]);
@@ -2181,6 +2238,7 @@
 +        solveRedditCaptcha: CAPSOLVER_API_KEY ? capsolverSolveRedditEnterprise : undefined,
 +        clearPreloginCaptcha: CAPSOLVER_API_KEY ? clearRedditPreloginCaptcha : undefined,
 +        applySolverCookies: applyCapsolverSessionCookies,
++        prewarmX: prewarmXSession,
 +      });
 +      return signup.signup(platform, input, proxyUrl, profileKey, signal);
 +    });
@@ -2191,7 +2249,7 @@
  
  async function runBrowserLogin(platform, input, proxyUrl, profileKey, signal) {
    const recipe = BROWSER_LOGIN_RECIPES[platform];
-@@ -2710,7 +2966,7 @@
+@@ -2710,7 +2969,7 @@
      };
    }
    const cancelled = () => Boolean(signal?.aborted);
@@ -2200,7 +2258,7 @@
    if (cancelled()) {
      admission.release();
      throw new AdmissionError("request_cancelled", "request cancelled before browser login");
-@@ -2719,7 +2975,22 @@
+@@ -2719,7 +2978,22 @@
    const recipeFlight = withProfileLock(profileKey, () => {
      currentLoginBudget()?.check();
      if (input.challengeHold) currentLoginBudget()?.bind(() => input.challengeHold.close("cancelled"));
@@ -2224,7 +2282,7 @@
    })
      .finally(admission.release);
    const flight = recipeFlight;
-@@ -2736,15 +3007,15 @@
+@@ -2736,15 +3010,15 @@
    const reasons = [];
    let processCount = -1;
    if (!accepting) reasons.push("admission_closed");
@@ -2243,7 +2301,7 @@
      const { stdout } = await execFileAsync("ps", ["-e", "-o", "pid="], { timeout: 1500 });
      processCount = stdout.trim() ? stdout.trim().split(/\n/).length : 0;
      if (processCount >= MAX_PROCESSES) reasons.push("process_threshold");
-@@ -2794,11 +3065,21 @@
+@@ -2794,11 +3068,21 @@
    discoverLinkedInVoyagerQueryIDs,
    linkedinQueryIDCache,
    runBrowserLogin,
@@ -2265,7 +2323,7 @@
    loginRedditViaCapSolver,
    xClick,
    launchPersistentContextWithRecovery,
-@@ -2818,10 +3099,12 @@
+@@ -2818,10 +3102,12 @@
      return () => { BROWSER_LOGIN_RECIPES[platform] = previous; };
    },
    reset() {
@@ -2567,9 +2625,10 @@
  
 --- /dev/null
 +++ b/src/signup/signup.js
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,275 @@
 +import { MailTmMailbox } from "../email/mailtm.js";
 +import { createTextVerifiedPhone } from "../phone/textverified.js";
++import { signupProxyURL } from "../proxy/parse.js";
 +import { credentialSubmission, currentLoginBudget, loginSleep } from "../runtime/login-budget.js";
 +import { advanceSignupState, randomSignupDetails, redditSignupCookies, SIGNUP_SELECTORS, xSignupCookies } from "./state.js";
 +
@@ -2603,14 +2662,19 @@
 +  }
 +}
 +
-+async function button(page, patterns, { required = false, charge = false } = {}) {
-+  for (const pattern of patterns) {
-+    const locator = page.getByRole("button", { name: pattern }).first();
-+    if (await locator.count().catch(() => 0) && !await locator.isDisabled().catch(() => false)) {
-+      if (charge) credentialSubmission();
-+      await locator.click({ timeout: 10_000 });
-+      return true;
++async function button(page, patterns, { required = false, charge = false, waitMs = 0 } = {}) {
++  const deadline = Date.now() + timeout(waitMs);
++  for (;;) {
++    for (const pattern of patterns) {
++      const locator = page.getByRole("button", { name: pattern }).first();
++      if (await locator.count().catch(() => 0) && !await locator.isDisabled().catch(() => false)) {
++        if (charge) credentialSubmission();
++        await locator.click({ timeout: 10_000 });
++        return true;
++      }
 +    }
++    if (Date.now() >= deadline) break;
++    await loginSleep(200);
 +  }
 +  if (required) {
 +    const submit = page.locator('button[type="submit"], input[type="submit"]').first();
@@ -2684,19 +2748,20 @@
 +}
 +
 +export class AccountSignup {
-+  constructor({ openSession, mailFactory = MailTmMailbox.create, phoneFactory = createTextVerifiedPhone, solveRedditCaptcha, clearPreloginCaptcha, applySolverCookies }) {
++  constructor({ openSession, mailFactory = MailTmMailbox.create, phoneFactory = createTextVerifiedPhone, solveRedditCaptcha, clearPreloginCaptcha, applySolverCookies, prewarmX }) {
 +    this.openSession = openSession;
 +    this.mailFactory = mailFactory;
 +    this.phoneFactory = phoneFactory;
 +    this.solveRedditCaptcha = solveRedditCaptcha;
 +    this.clearPreloginCaptcha = clearPreloginCaptcha;
 +    this.applySolverCookies = applySolverCookies;
++    this.prewarmX = prewarmX;
 +  }
 +
 +  async signup(platform, input, proxyUrl, profileKey, signal) {
 +    if (!proxyUrl) throw new Error("sticky proxy is required for signup");
 +    const details = randomSignupDetails();
-+    if (platform === "x") return this.#x({ details, input, proxyUrl, profileKey });
++    if (platform === "x") return this.#x({ details, input, proxyUrl, profileKey, signal });
 +    const mailbox = await this.mailFactory({
 +      proxyUrl,
 +      signal: currentLoginBudget()?.signal || signal,
@@ -2706,9 +2771,13 @@
 +    throw new Error("unsupported signup platform");
 +  }
 +
-+  async #x({ details, input, proxyUrl, profileKey }) {
++  async #x({ details, input, proxyUrl, profileKey, signal }) {
 +    let state = advanceSignupState("start", "form");
-+    const session = await this.openSession({ proxyUrl, profileKey, stealth: true });
++    const signupProxy = signupProxyURL(proxyUrl, profileKey);
++    // Warm the same persistent profile and sticky exit before opening the
++    // signup shell, as S'more does for X login, so X sees a returning device.
++    if (this.prewarmX) await this.prewarmX({ proxyUrl: signupProxy, profileKey, signal });
++    const session = await this.openSession({ proxyUrl: signupProxy, profileKey, stealth: true });
 +    const { context, page, close } = session;
 +    try {
 +      await page.goto("https://api.ipify.org", { waitUntil: "domcontentloaded", timeout: timeout(30_000) });
@@ -2716,7 +2785,7 @@
 +      if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(signupEgressIP)) throw new Error("signup public egress check failed");
 +      const phone = await this.phoneFactory({ context, input });
 +      await page.goto("https://x.com/i/flow/signup", { waitUntil: "domcontentloaded", timeout: timeout(60_000) });
-+      if (!await button(page, [/^continue with phone$/i], { required: true })) return failure(page, "x", "signup_form_unavailable");
++      if (!await button(page, [/^continue with phone$/i], { required: true, waitMs: 45_000 })) return failure(page, "x", "signup_form_unavailable");
 +      const phoneField = await field(page, 'input[type="tel"], input[name="phone"], input[name="phone_number"]', 30_000);
 +      if (!phoneField) return failure(page, "x", "signup_form_unavailable");
 +      await type(phoneField, phone.phoneNumber);
@@ -3259,7 +3328,7 @@
    platform, profile_key: key, username: "", password: "",
 --- /dev/null
 +++ b/test/signup-browser.test.js
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,141 @@
 +import assert from "node:assert/strict";
 +import fs from "node:fs";
 +import os from "node:os";
@@ -3268,6 +3337,7 @@
 +import { chromium } from "playwright";
 +import { AccountSignup } from "../src/signup/signup.js";
 +import { TextVerifiedPhone } from "../src/phone/textverified.js";
++import { signupProxyURL } from "../src/proxy/parse.js";
 +
 +const base = fs.mkdtempSync(path.join(os.tmpdir(), "native-browser-onboarding-"));
 +const launch = chromium.launchPersistentContext.bind(chromium);
@@ -3276,17 +3346,18 @@
 +
 +test.after(() => fs.rmSync(base, { recursive: true, force: true }));
 +
-+function xPage() {
-+  return `<html><body><main>
-+    <button onclick="showPhone()">Continue with phone</button>
-+  </main><script>
-+    function showPhone(){document.querySelector('main').innerHTML='<input name="phone" type="tel"><button onclick="showOTP()">Continue</button>'}
-+    function showOTP(){document.querySelector('main').innerHTML='<input name="code"><button onclick="showIdentity()">Create a new account</button>'}
-+    function showIdentity(){document.querySelector('main').innerHTML='<form onsubmit="showInterests(event)"><input name="name"><input name="username"><input name="password" type="password"><button>Continue</button></form>'}
-+    function showInterests(event){event.preventDefault();document.querySelector('main').innerHTML='<button>Technology</button><button>Science</button><button>Business & Finance</button><button onclick="showFollows()">Continue</button>'}
-+    function showFollows(){document.querySelector('main').innerHTML='<button onclick="showFollowsTwo()">Continue</button>'}
-+    function showFollowsTwo(){document.querySelector('main').innerHTML='<button onclick="finishSignup()">Continue</button>'}
-+    async function finishSignup(){await window.finishX();document.querySelector('main').innerHTML='Done'}
++function xPage({ delayed = false } = {}) {
++  return `<html><body><main id="root"></main><script>
++    function root(){return document.getElementById('root')}
++    function showHome(){root().innerHTML='<button onclick="showPhone()">Continue with phone</button>'}
++    function showPhone(){root().innerHTML='<input name="phone" type="tel"><button onclick="showOTP()">Continue</button>'}
++    function showOTP(){root().innerHTML='<input name="code"><button onclick="showIdentity()">Create a new account</button>'}
++    function showIdentity(){root().innerHTML='<form onsubmit="showInterests(event)"><input name="name"><input name="username"><input name="password" type="password"><button>Continue</button></form>'}
++    function showInterests(event){event.preventDefault();root().innerHTML='<button>Technology</button><button>Science</button><button>Business & Finance</button><button onclick="showFollows()">Continue</button>'}
++    function showFollows(){root().innerHTML='<button onclick="showFollowsTwo()">Continue</button>'}
++    function showFollowsTwo(){root().innerHTML='<button onclick="finishSignup()">Continue</button>'}
++    async function finishSignup(){await window.finishX();root().innerHTML='Done'}
++    ${delayed ? "setTimeout(showHome, 700)" : "showHome()"}
 +  </script></body></html>`;
 +}
 +
@@ -3300,11 +3371,12 @@
 +  </script></body></html>`;
 +}
 +
-+async function fixture(t, platform) {
-+  const observed = { closes: 0, launches: 0, navigations: [], solver: 0 };
++async function fixture(t, platform, { delayed = false } = {}) {
++  const observed = { closes: 0, launches: 0, navigations: [], solver: 0, prewarm: [], sessions: [] };
 +  const dir = path.join(base, `${platform}-${sequence++}`);
-+  const openSession = async () => {
++  const openSession = async (options = {}) => {
 +    observed.launches++;
++    observed.sessions.push(options);
 +    const context = await launch(dir, { headless: true });
 +    context.once("close", () => observed.closes++);
 +    await context.exposeFunction("finishX", () => context.addCookies([
@@ -3320,7 +3392,7 @@
 +      if (route.request().isNavigationRequest()) observed.navigations.push(url);
 +      let body = "<html><body>Home</body></html>";
 +      if (url === "https://api.ipify.org/") body = "<html><body>192.0.2.1</body></html>";
-+      else if (platform === "x") body = xPage();
++      else if (platform === "x") body = xPage({ delayed });
 +      else if (url.includes("/register")) body = redditPage();
 +      await route.fulfill({ contentType: "text/html", body });
 +    });
@@ -3343,6 +3415,7 @@
 +      return { token: "captcha-token", cookies: null };
 +    },
 +    applySolverCookies: async () => {},
++    prewarmX: async ({ proxyUrl, profileKey }) => { observed.prewarm.push({ proxyUrl, profileKey }); },
 +  });
 +  t.after(async () => {
 +    assert.equal(observed.closes, 1, "browser profile was not closed");
@@ -3350,15 +3423,23 @@
 +  return { signup, observed };
 +}
 +
-+test("X native browser onboarding completes TextVerified phone signup", async t => {
-+  const { signup, observed } = await fixture(t, "x");
-+  const result = await signup.signup("x", { phoneNumber: "7402160620" }, "http://proxy.invalid:8080", "x-profile");
++test("X signup prewarms and reuses one stable global sticky exit and waits for the async shell", async t => {
++  const { signup, observed } = await fixture(t, "x", { delayed: true });
++  const proxy = "http://user-rotate:pass@p.webshare.io:80";
++  const result = await signup.signup("x", { phoneNumber: "7402160620" }, proxy, "x-profile");
 +  assert.equal(result.ok, true);
 +  assert.equal(result.session.auth_token, "auth");
 +  assert.equal(result.session.ct0, "csrf");
 +  assert.equal(result.signup_egress_ip, "192.0.2.1");
 +  assert.ok(observed.navigations.includes("https://api.ipify.org/"));
 +  assert.equal(observed.launches, 1);
++  assert.equal(observed.prewarm.length, 1);
++  assert.equal(observed.prewarm[0].profileKey, "x-profile");
++  assert.equal(observed.prewarm[0].proxyUrl, observed.sessions[0].proxyUrl);
++  assert.match(observed.prewarm[0].proxyUrl, /^http:\/\/user-\d{6}:pass@p\.webshare\.io\/$/);
++  assert.equal(signupProxyURL(proxy, "x-profile"), signupProxyURL(proxy, "x-profile"));
++  assert.notEqual(signupProxyURL(proxy, "x-profile"), signupProxyURL(proxy, "other-profile"));
++  assert.equal(signupProxyURL("http://user-us-1234:pass@p.webshare.io:80", "x-profile"), "http://user-us-1234:pass@p.webshare.io/");
 +});
 +
 +test("Reddit native browser onboarding uses the registration CAPTCHA hook and email verification", async t => {
