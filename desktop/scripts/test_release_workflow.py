@@ -50,7 +50,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('python desktop/scripts/sign-windows-bundle.py', text)
         self.assertIn('} finally {', text)
         self.assertIn('Remove-Item -LiteralPath $certPath -DeleteKey', text)
-        self.assertIn("if ($certPath -and (Test-Path -LiteralPath $certPath))", text)
+        self.assertIn("if ($identityImported -and (Test-Path -LiteralPath $certPath))", text)
         self.assertNotIn('SCARLETT_SIGNING_REHEARSAL', text)
         self.assertNotIn('SCARLETT_SIGNING_IDENTITIES', text)
 
