@@ -54,7 +54,6 @@ SITES = [
     ('desktop/README.md', r'Claude CLI ' + SEMVER, 'claude'),
     ('desktop/README.md', r'`open-agent-api` v' + SEMVER, 'modelApi'),
     ('go.mod', r'github\.com/teslashibe/open-agent-api v' + SEMVER, 'modelApi'),
-    ('desktop/scripts/camp-linux-assemble.sh', r"open-agent-api\.git 'refs/tags/v" + SEMVER + r"\^\{\}'", 'modelApi'),
 ]
 
 

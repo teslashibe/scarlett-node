@@ -31,11 +31,7 @@ cd "$ROOT"
 
 python3 desktop/scripts/release-manifest.py check-version "$RELEASE_VERSION"
 
-MODEL_API_COMMIT="$(git ls-remote https://github.com/teslashibe/open-agent-api.git 'refs/tags/v0.1.32^{}' | cut -f1)"
-if [[ "$MODEL_API_COMMIT" != "3a2559dbe65c85a051de40e2bbafc2639fb99e73" ]]; then
-  echo "Unexpected open-agent-api v0.1.32 commit: $MODEL_API_COMMIT" >&2
-  exit 1
-fi
+MODEL_API_COMMIT="$(python3 desktop/scripts/release-manifest.py resolve-model-api-commit)"
 
 if [[ "${BUILD_HEADLESS_LINUX:-0}" == "1" ]]; then
   HEADLESS_LINUX="$INPUTS_DIR/headless-linux-amd64"
@@ -93,8 +89,8 @@ python3 desktop/scripts/release-manifest.py assemble \
   --darwin-arm64 "$INPUTS_DIR/signed-darwin-arm64" \
   --darwin-amd64 "$INPUTS_DIR/signed-darwin-amd64" \
   --windows-amd64 "$INPUTS_DIR/signed-windows-amd64" \
-  "${HEADLESS_ARGS[@]}" \
-  "${SIGNATURES_ARG[@]}" \
+  ${HEADLESS_ARGS[@]+"${HEADLESS_ARGS[@]}"} \
+  ${SIGNATURES_ARG[@]+"${SIGNATURES_ARG[@]}"} \
   --output "$OUTPUT_DIR"
 
 echo "Camp release assembled in $OUTPUT_DIR"

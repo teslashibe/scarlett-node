@@ -1,7 +1,10 @@
-"""Static release-script contracts: zero GitHub Actions, secrets only at import, strict cleanup."""
+"""Release-script contracts, including fail-closed assembly before signing."""
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -12,6 +15,60 @@ CAMP_LINUX = SCRIPTS / 'camp-linux-assemble.sh'
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('bash'), 'Bash is required for the Linux assembler regression')
+    def test_linux_assembler_stops_on_resolution_failure_and_forwards_success(self):
+        with tempfile.TemporaryDirectory(prefix='scarlett assembler ') as temp:
+            folder = Path(temp)
+            binaries = folder / 'bin'
+            binaries.mkdir()
+            python = binaries / 'python3'
+            python.write_text('''#!/bin/sh
+printf '%s\\n' "$2" >> "$CALLS"
+case "$2" in
+  check-version) exit 0 ;;
+  resolve-model-api-commit) printf '%s\\n' "$RESOLVED_COMMIT"; exit "$RESOLVE_EXIT" ;;
+  assemble) printf '%s\\n' "$@" > "$ASSEMBLY_ARGS"; exit 0 ;;
+  *) exit 99 ;;
+esac
+''')
+            python.chmod(0o755)
+            git = binaries / 'git'
+            git.write_text('#!/bin/sh\nprintf called > "$GIT_MARKER"\nexit 98\n')
+            git.chmod(0o755)
+            calls = folder / 'calls'
+            assembly = folder / 'assembly'
+            marker = folder / 'git-called'
+            env = {'PATH': str(binaries) + os.pathsep + os.defpath,
+                   'RELEASE_VERSION': '0.1.30', 'NODE_COMMIT': 'a1' * 20,
+                   'PROVENANCE_URI': 'camp://capybara-delivery/synthetic-test',
+                   'INPUTS_DIR': str(folder / 'inputs'), 'OUTPUT_DIR': str(folder / 'output'),
+                   'CALLS': str(calls), 'ASSEMBLY_ARGS': str(assembly), 'GIT_MARKER': str(marker),
+                   'RESOLVED_COMMIT': 'c1' * 20, 'RESOLVE_EXIT': '17', 'TMPDIR': str(folder)}
+            failed = subprocess.run([shutil.which('bash'), str(CAMP_LINUX)], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(failed.returncode, 17, failed.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ['check-version', 'resolve-model-api-commit'])
+            self.assertFalse(assembly.exists())
+            self.assertFalse(marker.exists(), 'The assembler must not invoke git')
+            calls.unlink()
+            env['RESOLVE_EXIT'] = '0'
+            passed = subprocess.run([shutil.which('bash'), str(CAMP_LINUX)], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ['check-version', 'resolve-model-api-commit', 'assemble'], passed.stdout + passed.stderr)
+            args = assembly.read_text().splitlines()
+            self.assertEqual(args[args.index('--model-api-commit') + 1], env['RESOLVED_COMMIT'])
+            self.assertFalse(marker.exists(), 'The assembler must not invoke git')
+            for platform in ['linux-amd64', 'darwin-arm64', 'darwin-amd64']:
+                (folder / 'inputs' / ('headless-' + platform)).mkdir(parents=True)
+            with_headless = subprocess.run([shutil.which('bash'), str(CAMP_LINUX)], env=env,
+                                          capture_output=True, text=True, timeout=10)
+            self.assertEqual(with_headless.returncode, 0, with_headless.stderr)
+            args = assembly.read_text().splitlines()
+            for platform in ['linux-amd64', 'darwin-arm64', 'darwin-amd64']:
+                self.assertEqual(args[args.index('--headless-' + platform) + 1],
+                                 str(folder / 'inputs' / ('headless-' + platform)))
+
     def test_zero_github_actions_workflows(self):
         self.assertFalse((ROOT / '.github' / 'workflows').exists(),
                          '.github/workflows must not exist; releases run through Camp native scripts')
@@ -59,8 +116,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(os.access(CAMP_LINUX, os.X_OK), 'camp-linux-assemble.sh must be executable')
         text = CAMP_LINUX.read_text(encoding='utf-8')
         self.assertIn('release-manifest.py check-version "$RELEASE_VERSION"', text)
-        self.assertIn("open-agent-api.git 'refs/tags/v0.1.32^{}'", text)
-        self.assertIn('3a2559dbe65c85a051de40e2bbafc2639fb99e73', text)
+        self.assertIn('MODEL_API_COMMIT="$(python3 desktop/scripts/release-manifest.py resolve-model-api-commit)"', text)
+        self.assertNotIn('git ls-remote', text)
         self.assertIn('scripts/package.sh "$RELEASE_VERSION"', text)
         self.assertIn('scripts/test-install.sh', text)
         self.assertIn('npx --no-install tauri signer sign --app-version "$RELEASE_VERSION"', text)

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
 
 spec = importlib.util.spec_from_file_location('release_manifest', Path(__file__).with_name('release-manifest.py'))
 release = importlib.util.module_from_spec(spec)
@@ -29,6 +30,81 @@ PUBLISHER_SIGNATURE_FIELDS = {'status', 'publisher', 'certificateSha1', 'certifi
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+class ModelAPIReleaseTagTests(unittest.TestCase):
+    def setUp(self):
+        self.tag_sha = 'b3' * 20
+        self.ref = {'ref': 'refs/tags/v' + release.MODEL_API_VERSION,
+                    'object': {'type': 'tag', 'sha': self.tag_sha,
+                               'url': 'https://untrusted.invalid/ignored'}}
+        self.tag = {'sha': self.tag_sha, 'tag': 'v' + release.MODEL_API_VERSION,
+                    'object': {'type': 'commit', 'sha': release.MODEL_API_COMMIT}}
+
+    def test_cli_prints_only_the_verified_pinned_commit(self):
+        with mock.patch.object(release, 'model_api_github_json', side_effect=[self.ref, self.tag]) as fetch:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                release.main(['resolve-model-api-commit'])
+        self.assertEqual(output.getvalue(), release.MODEL_API_COMMIT + '\n')
+        self.assertEqual(fetch.call_args_list, [
+            mock.call('/git/ref/tags/v' + release.MODEL_API_VERSION),
+            mock.call('/git/tags/' + self.tag_sha),
+        ])
+
+    def test_moved_tag_never_prints_a_commit(self):
+        self.tag['object']['sha'] = 'a1' * 20
+        with mock.patch.object(release, 'model_api_github_json', side_effect=[self.ref, self.tag]):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), self.assertRaises(ValueError):
+                release.main(['resolve-model-api-commit'])
+        self.assertEqual(output.getvalue(), '')
+
+    def test_ref_must_name_the_expected_annotated_tag(self):
+        for ref in [[], {}, {'ref': 'refs/tags/other', 'object': self.ref['object']},
+                    {'ref': self.ref['ref'], 'object': {'type': 'commit', 'sha': release.MODEL_API_COMMIT}},
+                    {'ref': self.ref['ref'], 'object': {'type': 'tag', 'sha': '../other'}}]:
+            with self.subTest(ref=ref), mock.patch.object(release, 'model_api_github_json', return_value=ref) as fetch:
+                with self.assertRaises((ValueError, AttributeError)):
+                    release.resolve_model_api_commit()
+                self.assertEqual(fetch.call_count, 1)
+
+    def test_tag_identity_and_commit_type_are_required(self):
+        for field, value in [('sha', 'a1' * 20), ('tag', 'other'),
+                             ('object', {'type': 'tree', 'sha': release.MODEL_API_COMMIT}),
+                             ('object', None)]:
+            tag = {**self.tag, field: value}
+            with self.subTest(field=field, value=value):
+                with mock.patch.object(release, 'model_api_github_json', side_effect=[self.ref, tag]):
+                    with self.assertRaises(ValueError):
+                        release.resolve_model_api_commit()
+
+    def test_transport_failure_is_not_retried_or_replaced_by_the_pin(self):
+        error = urllib.error.HTTPError('https://api.github.com', 403, 'Forbidden', {}, None)
+        with mock.patch.object(release, 'model_api_github_json', side_effect=error) as fetch:
+            with self.assertRaises(urllib.error.HTTPError):
+                release.resolve_model_api_commit()
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_metadata_fetch_is_bounded_and_requires_an_object(self):
+        for data in [b'x' * 65537, b'[]', b'not-json']:
+            with self.subTest(bytes=len(data)), mock.patch.object(release.urllib.request, 'build_opener') as build:
+                response = build.return_value.open.return_value.__enter__.return_value
+                response.read.return_value = data
+                with self.assertRaises(ValueError):
+                    release.model_api_github_json('/git/ref/tags/v' + release.MODEL_API_VERSION)
+                response.read.assert_called_once_with(65537)
+                request = build.return_value.open.call_args.args[0]
+                self.assertEqual(request.full_url, 'https://api.github.com/repos/teslashibe/open-agent-api/git/ref/tags/v' + release.MODEL_API_VERSION)
+                self.assertEqual(build.return_value.open.call_args.kwargs, {'timeout': 20})
+                self.assertFalse(request.has_header('Authorization'))
+
+    def test_redirects_are_refused(self):
+        opener = release.urllib.request.build_opener(release.NoRedirect())
+        with self.assertRaises(urllib.error.HTTPError):
+            opener.error('http',
+                release.urllib.request.Request('https://api.github.com/repos/teslashibe/open-agent-api'),
+                io.BytesIO(), 302, 'Moved', {'location': 'http://untrusted.invalid/tag'})
 
 
 class ReleaseFixture(unittest.TestCase):
