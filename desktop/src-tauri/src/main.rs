@@ -455,7 +455,6 @@ async fn reconnect_reddit(
 #[tauri::command]
 async fn start_x_login(
     window: WebviewWindow,
-    node: State<'_, Arc<Node>>,
     id: String,
     concurrency: u8,
     reconnect: bool,
@@ -464,6 +463,7 @@ async fn start_x_login(
     aged: Option<bool>,
 ) -> node::Result<node::XLoginStatus> {
     local_window(&window)?;
+    let node = window.state::<Arc<Node>>();
     node.start_x_login(id, concurrency, reconnect, username, password, aged)
         .await
 }
