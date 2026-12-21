@@ -379,30 +379,34 @@ together with its certificate in a reviewed pull request. The download publisher
 and the download page carry reviewed copies of the four hashes. Private keys never
 enter the repository; they exist only as `release-signing` environment secrets.
 
-`.github/workflows/desktop-release.yml` is the release path. It runs only by
-manual dispatch on `main`, with a `version` input that must equal
-`tauri.conf.json`, a read-only token and no caches. Its `sign` job uses the
-`release-signing` environment on macos-15, macos-15-intel and windows-2025: it
-builds the runtime with the same `build-complete-runtime.sh` as PR CI, builds the
-unsigned app, imports the key (the secrets are visible to that step alone), signs,
-removes the key in an `always()` cleanup and, on Mac, runs
-`smoke-macos-dmg.sh`: it checks the DMG digest against the signer's evidence,
-verifies the DMG and the packaged app and sidecars against their pinned designated
-requirements, then launches the app from the DMG. The Mac legs and a
-`headless_linux` job also build and test the headless bundles. `updater_sign`
-(ubuntu-latest, `release-signing`) signs the three installers and three bundles
-with the updater's minisign key (`SCARLETT_UPDATER_MINISIGN_KEY` and
-`SCARLETT_UPDATER_MINISIGN_PASSWORD`, visible to that one step) through the
-pinned `tauri signer sign --app-version`, then verifies every signature against
-the pinned keys; without the secret the release simply has no updater signatures.
-The `assemble` job has no
-secrets. It runs `release-manifest.py`, which checks every evidence file and component manifest against
-`identities.json` and the installer SHA-256, verifies the updater signatures,
-then writes `release/` (`manifest.json` with `notes` and, when signed, `updates`;
-`provenance.json`; `changelog.json`; `Scarlett-Node-<version>-{darwin-arm64.dmg,
+Releases run through the committed Camp native release scripts rather than
+GitHub Actions (`.github/workflows/` is intentionally absent):
+
+- `desktop/scripts/camp-mac-release.sh` validates `RELEASE_VERSION` against
+  `tauri.conf.json`, builds the complete runtime with `build-complete-runtime.sh`,
+  builds the unsigned `.app`, imports the pinned `self-signed-stable` PKCS#12
+  identity into a temporary keychain via `import-macos-identity.sh` (deleted in
+  an `EXIT` trap and verified absent from `security list-keychains -d user`),
+  signs the `.app` and `.dmg` with `sign-macos-bundle.py`, runs
+  `smoke-macos-dmg.sh`, and builds/tests the headless macOS bundle.
+- `desktop/scripts/camp-windows-release.ps1` validates `RELEASE_VERSION`, runs
+  `build-complete-runtime.sh win32-x64`, builds the unsigned Windows executable,
+  imports the pinned PKCS#12 identity without `-Exportable` via
+  `import-windows-identity.ps1` (removed with `-DeleteKey` in a `finally` block
+  and verified absent), and runs `sign-windows-bundle.py`.
+- `desktop/scripts/camp-linux-assemble.sh` resolves the pinned `open-agent-api`
+  tag commit, optionally builds/tests `headless-linux-amd64` and signs all six
+  artifacts with `tauri signer sign --app-version` + `release-manifest.py verify-signatures`,
+  and runs `release-manifest.py assemble` with Camp delivery provenance URIs
+  (`camp://capybara-delivery/...` or `https://camp*.makesmores.com/...`).
+
+`release-manifest.py` checks every evidence file and component manifest against
+`identities.json` and the installer SHA-256, verifies updater signatures when
+present, and writes `release/` (`manifest.json` with `notes` and, when signed,
+`updates`; `provenance.json`; `changelog.json`; `Scarlett-Node-<version>-{darwin-arm64.dmg,
 darwin-amd64.dmg,windows-amd64.exe}` and the signed headless bundles, the set the
 publisher accepts) beside `SHA256SUMS`, `evidence/` (including
-`release-notes.md` for the GitHub release) and, when unsigned, `headless/`.
+`release-notes.md`), and, when unsigned, `headless/`.
 The release runbook is [`docs/RELEASE.md`](../docs/RELEASE.md).
 
 On Windows the key is imported by `desktop/scripts/import-windows-identity.ps1`

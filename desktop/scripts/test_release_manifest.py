@@ -487,3 +487,21 @@ class SignedUpdateTests(ReleaseFixture):
         with mock.patch.object(release.signing_identities, 'updater_keys', lambda _: []):
             self.rejected('pinned updater keys', headless=self.headless, signatures=self.signatures)
         self.rejected('all three', headless={'linux-amd64': self.headless['linux-amd64']}, signatures=self.signatures)
+
+    def test_camp_delivery_provenance_uris_accepted_and_invalid_rejected(self):
+        for uri in (
+            'camp://capybara-delivery/release-0.1.30-run1',
+            'https://camp.makesmores.com/deliveries/scarlett-node/0.1.30',
+            'https://camp-api.makesmores.com/v1/deliveries/run_123.45',
+        ):
+            with self.subTest(uri=uri):
+                out = self.folder / ('out-' + sha(uri.encode())[:8])
+                _, provenance = self.assemble(workflow_run=uri, output=out)
+                self.assertEqual(provenance['workflowRun'], uri)
+        for bad in (
+            'http://camp.makesmores.com/deliveries/1',
+            'camp://other-service/release-1',
+            'https://evil.example/actions/runs/1/attempts/1',
+        ):
+            with self.subTest(bad=bad):
+                self.rejected('workflow', workflow_run=bad)

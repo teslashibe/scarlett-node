@@ -5,10 +5,12 @@ for browser login. A verification code continues the retained browser page.
 No TOTP seed is required. Source, license and patch provenance live in
 `third_party/social-login`; `scripts/verify-social-login.mjs` validates the pins.
 
-Signed desktop and headless builds use the interactive helper at Scarlett Node
-revision `191c5e949f5de825068327e153146944beedd7d3`. Preparation verifies the
-archive checksum and source manifest before installing dependencies. A change
-to the development snapshot alone cannot add endpoints to installed helpers.
+Signed desktop and headless builds package the reviewed local `third_party/social-login`
+snapshot after running `scripts/verify-social-login.mjs`, excluding `patches`, `test`,
+`src/signup`, `src/email`, and `src/phone`. X interactive logins attach to Chrome over a
+zero-`Runtime.enable` isolated-world raw CDP client (`src/runtime/raw-cdp.js`) with
+per-proxy `TZ` geo-alignment and an SSRF-guarded local CDP proxy bridge. When launched
+with `SOCIAL_LOGIN_MANAGED=1`, `/v1/signup` and `/v1/signup/bounded` return `404`.
 
 ## Development snapshot only
 

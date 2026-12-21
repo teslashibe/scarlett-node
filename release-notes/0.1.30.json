@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.30",
+  "date": "2026-12-20",
+  "title": "Zero-Runtime.enable raw CDP X login and Camp native release pipeline",
+  "highlights": [
+    "Replace Playwright connectOverCDP for X logins with a zero-Runtime.enable isolated-world raw CDP client and per-proxy timezone geo-alignment",
+    "Add SSRF target guards to the local CDP proxy bridge and package the reviewed local third_party/social-login runtime without signup/email/phone modules",
+    "Replace GitHub Actions workflows with native Camp release scripts for macOS, Windows, and Linux release assembly"
+  ]
+}

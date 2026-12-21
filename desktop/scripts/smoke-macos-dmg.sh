@@ -23,7 +23,7 @@ if [[ "$(uname -s)" != Darwin || "$dmg" != /*.dmg || ! -f "$dmg" || "$work" != /
   echo 'Run on a Mac with an absolute DMG and a new absolute work directory' >&2
   exit 2
 fi
-if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+if [[ "${GITHUB_ACTIONS:-}" != true && "${SCARLETT_DISPOSABLE_RUNNER:-}" != 1 ]]; then
   echo 'The launch smoke creates app state; run it only on a disposable CI runner' >&2
   exit 2
 fi

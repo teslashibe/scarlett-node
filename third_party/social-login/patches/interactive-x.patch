@@ -1272,7 +1272,7 @@
 +}
 --- /dev/null
 +++ b/src/proxy/bridge.js
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,233 @@
 +import http from "node:http";
 +import net from "node:net";
 +import tls from "node:tls";
@@ -1322,6 +1322,74 @@
 +  };
 +}
 +
++function isBlockedIPv4(ip) {
++  const parts = ip.split(".").map(Number);
++  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
++  const [a, b] = parts;
++  if (a === 0 || a === 10 || a === 127) return true;
++  if (a === 100 && b >= 64 && b <= 127) return true;
++  if (a === 169 && b === 254) return true;
++  if (a === 172 && b >= 16 && b <= 31) return true;
++  if (a === 192 && b === 168) return true;
++  if (a >= 224) return true;
++  return false;
++}
++
++function isBlockedIPv6(ip) {
++  const normalized = ip.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
++  if (normalized === "::" || normalized === "::1") return true;
++  if (normalized.startsWith("::ffff:")) {
++    const mapped = normalized.slice(7);
++    if (net.isIPv4(mapped)) return isBlockedIPv4(mapped);
++    const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
++    if (hexMatch) {
++      const hi = parseInt(hexMatch[1], 16);
++      const lo = parseInt(hexMatch[2], 16);
++      return isBlockedIPv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
++    }
++  }
++  const firstHextet = normalized.split(":")[0];
++  if (firstHextet) {
++    const val = parseInt(firstHextet, 16);
++    if (Number.isInteger(val)) {
++      if ((val & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
++      if ((val & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
++      if ((val & 0xff00) === 0xff00) return true; // ff00::/8 multicast
++    }
++  }
++  return false;
++}
++
++export function isAllowedProxyTarget(target, { allowLocal = process.env.SOCIAL_LOGIN_ALLOW_LOCAL_PROXY_TARGETS === "1" } = {}) {
++  let destination;
++  try {
++    destination = new URL(`http://${target}`);
++  } catch {
++    return false;
++  }
++  const port = Number(destination.port || 0);
++  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
++  const host = destination.hostname.toLowerCase().replace(/\.$/, "");
++  if (!host) return false;
++  if (allowLocal) return true;
++  if (
++    host === "localhost" ||
++    host.endsWith(".localhost") ||
++    host.endsWith(".local") ||
++    host.endsWith(".internal") ||
++    host.endsWith(".cluster.local") ||
++    host === "metadata.google.internal" ||
++    host === "instance-data"
++  ) {
++    return false;
++  }
++  const stripped = host.replace(/^\[|\]$/g, "");
++  const ipVersion = net.isIP(stripped);
++  if (ipVersion === 4) return !isBlockedIPv4(stripped);
++  if (ipVersion === 6) return !isBlockedIPv6(stripped);
++  return true;
++}
++
 +async function socksTunnel(proxy, target) {
 +  const destination = new URL(`http://${target}`);
 +  const socket = net.connect({ host: proxy.hostname, port: Number(proxy.port || 1080) });
@@ -1330,26 +1398,26 @@
 +  const read = reader.read;
 +  let established = false;
 +  try {
-+  const username = Buffer.from(decodeURIComponent(proxy.username || ""));
-+  const password = Buffer.from(decodeURIComponent(proxy.password || ""));
-+  socket.write(Buffer.from(username.length ? [5, 2, 0, 2] : [5, 1, 0]));
-+  const greeting = await read(2);
-+  if (greeting[0] !== 5) throw new Error("invalid SOCKS5 proxy response");
-+  if (greeting[1] === 2) {
-+    socket.write(Buffer.concat([Buffer.from([1, username.length]), username, Buffer.from([password.length]), password]));
-+    const auth = await read(2);
-+    if (auth[1] !== 0) throw new Error("SOCKS5 authentication failed");
-+  } else if (greeting[1] !== 0) throw new Error("unsupported SOCKS5 authentication");
-+  const host = Buffer.from(destination.hostname);
-+  const port = Number(destination.port || 80);
-+  socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, Buffer.from([port >> 8, port & 255])]));
-+  const header = await read(4);
-+  if (header[1] !== 0) throw new Error(`SOCKS5 connect failed (${header[1]})`);
-+  const remaining = header[3] === 1 ? 4 : header[3] === 4 ? 16 : (await read(1))[0];
-+  await read(remaining + 2);
-+  reader.finish();
-+  established = true;
-+  return socket;
++    const username = Buffer.from(decodeURIComponent(proxy.username || ""));
++    const password = Buffer.from(decodeURIComponent(proxy.password || ""));
++    socket.write(Buffer.from(username.length ? [5, 2, 0, 2] : [5, 1, 0]));
++    const greeting = await read(2);
++    if (greeting[0] !== 5) throw new Error("invalid SOCKS5 proxy response");
++    if (greeting[1] === 2) {
++      socket.write(Buffer.concat([Buffer.from([1, username.length]), username, Buffer.from([password.length]), password]));
++      const auth = await read(2);
++      if (auth[1] !== 0) throw new Error("SOCKS5 authentication failed");
++    } else if (greeting[1] !== 0) throw new Error("unsupported SOCKS5 authentication");
++    const host = Buffer.from(destination.hostname);
++    const port = Number(destination.port || 80);
++    socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, Buffer.from([port >> 8, port & 255])]));
++    const header = await read(4);
++    if (header[1] !== 0) throw new Error(`SOCKS5 connect failed (${header[1]})`);
++    const remaining = header[3] === 1 ? 4 : header[3] === 4 ? 16 : (await read(1))[0];
++    await read(remaining + 2);
++    reader.finish();
++    established = true;
++    return socket;
 +  } finally {
 +    if (!established) {
 +      reader.finish();
@@ -1397,6 +1465,9 @@
 +// exact per-account network affinity for every tunneled request.
 +export async function startCDPProxyBridge(rawProxy) {
 +  const proxy = new URL(rawProxy);
++  if (!["http:", "https:", "socks5:"].includes(proxy.protocol)) {
++    throw new Error("unsupported CDP proxy scheme");
++  }
 +  const sockets = new Set();
 +  const server = http.createServer((request, response) => {
 +    response.writeHead(405);
@@ -1406,6 +1477,10 @@
 +    sockets.add(client);
 +    client.once("close", () => sockets.delete(client));
 +    client.on("error", () => {});
++    if (!isAllowedProxyTarget(request.url)) {
++      client.end("HTTP/1.1 403 Forbidden\r\n\r\n");
++      return;
++    }
 +    let upstream;
 +    try {
 +      upstream = await tunnel(proxy, request.url);
@@ -1430,6 +1505,159 @@
 +      if (server.listening) await new Promise(resolve => server.close(resolve));
 +    },
 +  };
++}
+--- /dev/null
++++ b/src/proxy/timezone.js
+@@ -0,0 +1,150 @@
++import net from "node:net";
++import tls from "node:tls";
++import { startCDPProxyBridge } from "./bridge.js";
++
++const IANA_TZ_RE = /^[A-Za-z_]+\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?$/;
++const MAX_TZ_CACHE = 256;
++const tzCache = new Map();
++
++function tzCacheKey(rawProxyUrl) {
++  try {
++    const u = new URL(rawProxyUrl);
++    return `${u.protocol}//${u.username}@${u.host}`;
++  } catch {
++    return "";
++  }
++}
++
++function fallbackTimezone(rawProxyUrl) {
++  try {
++    const u = new URL(rawProxyUrl);
++    if (/-us-/i.test(decodeURIComponent(u.username || ""))) return "America/New_York";
++  } catch {}
++  return "";
++}
++
++function isSyntheticProxyHost(rawProxyUrl) {
++  try {
++    const host = new URL(rawProxyUrl).hostname.toLowerCase();
++    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host.endsWith(".example") || host.endsWith(".invalid");
++  } catch {
++    return true;
++  }
++}
++
++function probeIpinfoTimezone(bridgeUrl, timeoutMs = 2500) {
++  return new Promise((resolve) => {
++    let settled = false;
++    let tcp;
++    let tlsSock;
++    const done = (tz) => {
++      if (settled) return;
++      settled = true;
++      clearTimeout(timer);
++      try { tlsSock?.destroy(); } catch {}
++      try { tcp?.destroy(); } catch {}
++      resolve(tz);
++    };
++    const timer = setTimeout(() => done(""), timeoutMs);
++    try {
++      const bridge = new URL(bridgeUrl);
++      tcp = net.connect({ host: bridge.hostname, port: Number(bridge.port) }, () => {
++        tcp.write("CONNECT ipinfo.io:443 HTTP/1.1\r\nHost: ipinfo.io:443\r\n\r\n");
++      });
++      tcp.on("error", () => done(""));
++      let headBuf = Buffer.alloc(0);
++      const onConnectData = (chunk) => {
++        headBuf = Buffer.concat([headBuf, chunk]);
++        const end = headBuf.indexOf("\r\n\r\n");
++        if (end < 0) {
++          if (headBuf.length > 8192) done("");
++          return;
++        }
++        tcp.off("data", onConnectData);
++        const status = Number(headBuf.toString("utf8", 0, end).split("\r\n")[0].split(" ")[1]);
++        if (status !== 200) {
++          done("");
++          return;
++        }
++        const extra = headBuf.subarray(end + 4);
++        if (extra.length) tcp.unshift(extra);
++        tlsSock = tls.connect({ socket: tcp, servername: "ipinfo.io" }, () => {
++          tlsSock.write("GET /json HTTP/1.1\r\nHost: ipinfo.io\r\nUser-Agent: curl/8.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
++        });
++        tlsSock.on("error", () => done(""));
++        let bodyBuf = Buffer.alloc(0);
++        tlsSock.on("data", (d) => {
++          bodyBuf = Buffer.concat([bodyBuf, d]);
++          if (bodyBuf.length > 65536) done("");
++        });
++        tlsSock.on("end", () => {
++          try {
++            const raw = bodyBuf.toString("utf8");
++            const idx = raw.indexOf("\r\n\r\n");
++            if (idx < 0) { done(""); return; }
++            let body = raw.slice(idx + 4).trim();
++            // Handle chunked transfer encoding if present.
++            const firstBrace = body.indexOf("{");
++            const lastBrace = body.lastIndexOf("}");
++            if (firstBrace >= 0 && lastBrace > firstBrace) body = body.slice(firstBrace, lastBrace + 1);
++            const parsed = JSON.parse(body);
++            const tz = typeof parsed?.timezone === "string" ? parsed.timezone.trim() : "";
++            done(IANA_TZ_RE.test(tz) ? tz : "");
++          } catch {
++            done("");
++          }
++        });
++      };
++      tcp.on("data", onConnectData);
++    } catch {
++      done("");
++    }
++  });
++}
++
++export async function resolveTimezoneForProxy(
++  proxyUrl,
++  { bridgeUrl = "", timeoutMs = 2500, startBridge = startCDPProxyBridge, probe = probeIpinfoTimezone } = {},
++) {
++  if (!proxyUrl) return "";
++  if (process.env.SOCIAL_LOGIN_SKIP_TZ_PROBE === "1" || isSyntheticProxyHost(proxyUrl)) {
++    return fallbackTimezone(proxyUrl);
++  }
++  const key = tzCacheKey(proxyUrl);
++  if (key && tzCache.has(key)) return tzCache.get(key);
++
++  let tempBridge = null;
++  let detected = "";
++  try {
++    let activeBridgeUrl = bridgeUrl;
++    if (!activeBridgeUrl) {
++      tempBridge = await startBridge(proxyUrl);
++      activeBridgeUrl = tempBridge?.url || "";
++    }
++    if (activeBridgeUrl) {
++      const raw = await probe(activeBridgeUrl, timeoutMs);
++      const trimmed = typeof raw === "string" ? raw.trim() : "";
++      detected = IANA_TZ_RE.test(trimmed) ? trimmed : "";
++    }
++  } catch {
++    detected = "";
++  } finally {
++    if (tempBridge) await tempBridge.close().catch(() => {});
++  }
++
++  const tz = detected || fallbackTimezone(proxyUrl);
++  if (key && tz) {
++    if (tzCache.size >= MAX_TZ_CACHE) tzCache.delete(tzCache.keys().next().value);
++    tzCache.set(key, tz);
++  }
++  return tz;
++}
++
++export async function resolveProxyTimezone(bridgeUrl, rawProxyUrl, opts = {}) {
++  if (!bridgeUrl || !rawProxyUrl) return "";
++  return resolveTimezoneForProxy(rawProxyUrl, { ...opts, bridgeUrl });
++}
++
++export function clearTimezoneCache() {
++  tzCache.clear();
 +}
 --- a/src/runtime/browser-holds.js
 +++ b/src/runtime/browser-holds.js
@@ -1496,7 +1724,7 @@
  import os from "node:os";
  import { chromium } from "playwright";
  import { currentLoginBudget, credentialSubmission, loginSleep } from "./login-budget.js";
-+import { AccountSignup } from "../signup/signup.js";
++import { connectRawCDPSession, resolveProxyTimezone } from "./raw-cdp.js";
 +import { startCDPProxyBridge } from "../proxy/bridge.js";
 +import { clearRedditNativeCaptcha } from "../platforms/reddit-native-captcha.js";
  
@@ -1557,7 +1785,7 @@
    ? { viewport: { width: 1280, height: 900 }, locale: "en-US" }
    : { userAgent: UA, viewport: { width: 1280, height: 900 }, locale: "en-US" };
  
-@@ -475,15 +487,106 @@
+@@ -475,15 +487,205 @@
    try { patch(window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype); } catch {}
  }
  
@@ -1566,6 +1794,12 @@
 -// (warmed cookies + a stable device identity); otherwise it falls back to an
 -// ephemeral context. The webdriver flag is hidden in both cases; stealth
 -// sessions additionally mask the SwiftShader WebGL renderer.
+-async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
++const X_SCREEN = (process.env.CAP_SCREEN_SIZE || "1280x1024").match(/^(\d{3,4})x(\d{3,4})$/) || [null, "1280", "1024"];
++function realChromeRuntime() {
++  return Boolean(BROWSER_CHANNEL || BROWSER_EXECUTABLE) && !HEADLESS;
++}
++
 +function cdpBrowserExecutable() {
 +  if (BROWSER_EXECUTABLE) return BROWSER_EXECUTABLE;
 +  const system = process.platform === "darwin"
@@ -1574,76 +1808,170 @@
 +  return fs.existsSync(system) ? system : chromium.executablePath();
 +}
 +
-+function cdpBrowserArgs({ port, dir, proxyUrl, headless = HEADLESS, platform = process.platform, noSandbox = process.env.CAP_NO_SANDBOX }) {
++function cdpBrowserArgs({
++  port = 0,
++  dir,
++  proxyUrl = "",
++  headless = HEADLESS,
++  platform = process.platform,
++  noSandbox = process.env.CAP_NO_SANDBOX,
++} = {}) {
 +  const args = [
 +    `--remote-debugging-port=${port}`,
++    "--remote-debugging-address=127.0.0.1",
 +    `--user-data-dir=${dir}`,
 +    "--no-first-run",
 +    "--no-default-browser-check",
 +  ];
-+  if (proxyUrl) args.push(`--proxy-server=${proxyUrl}`);
-+  if (headless) args.push("--headless=new");
-+  if (platform === "linux" && noSandbox !== "false") args.push("--no-sandbox");
++  if ((platform === "linux" && noSandbox !== "false") || noSandbox === "true") {
++    args.unshift("--no-sandbox");
++    args.push("--password-store=basic", "--disable-dev-shm-usage");
++  }
++  if (headless) {
++    args.push("--headless=new");
++  } else if (realChromeRuntime()) {
++    args.push("--window-position=0,0", `--window-size=${X_SCREEN[1]},${X_SCREEN[2]}`);
++  }
++  if (process.env.CAP_DISABLE_BLINK_FLAGS !== "false") {
++    args.push("--disable-blink-features=AutomationControlled");
++  }
++  if (proxyUrl) {
++    args.push(
++      `--proxy-server=${proxyUrl}`,
++      "--proxy-bypass-list=<-loopback>",
++      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
++    );
++  }
++  if (EXTRA_CHROME_ARGS.length) args.push(...EXTRA_CHROME_ARGS);
 +  return args;
 +}
 +
-+// openCDPSession starts a dedicated persistent Chrome profile and attaches to
-+// it through Chrome's supported DevTools protocol instead of Playwright's
-+// launch flags. X's Castle flow currently rejects Playwright-launched Chrome
-+// even when the same account works in an attached browser session.
++function signalChromeProcess(child, signal) {
++  if (!child || child.exitCode !== null || child.signalCode !== null) return;
++  try {
++    if (process.platform !== "win32" && child.pid) {
++      process.kill(-child.pid, signal);
++      return;
++    }
++  } catch (error) {
++    if (error?.code === "ESRCH") return;
++  }
++  try { child.kill(signal); } catch {}
++}
++
++function readDevToolsActivePort(dir) {
++  try {
++    const firstLine = fs.readFileSync(path.join(dir, "DevToolsActivePort"), "utf8").split(/\r?\n/)[0]?.trim();
++    const port = Number.parseInt(firstLine, 10);
++    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
++  } catch {
++    return 0;
++  }
++}
++
++let rawCDPConnector = connectRawCDPSession;
++
++// openCDPSessionBrowser starts a dedicated persistent Chrome profile and
++// attaches to it through a zero-Runtime.enable isolated-world CDP client
++// instead of Playwright's launch flags or connectOverCDP (which sends
++// Runtime.enable and triggers Castle's CDP detector on proxied X logins).
 +async function openCDPSessionBrowser({ proxyUrl, profileKey }) {
 +  const budget = currentLoginBudget();
-+  const dir = profileKey && PROFILE_BASE
-+    ? path.join(PROFILE_BASE, sanitizeProfileKey(profileKey))
-+    : path.join(os.tmpdir(), `social-login-cdp-${crypto.randomUUID()}`);
-+  fs.mkdirSync(dir, { recursive: true });
-+  const listener = net.createServer();
-+  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
-+  const port = listener.address().port;
-+  await new Promise(resolve => listener.close(resolve));
-+  let proxyBridge;
-+  let effectiveProxy = proxyUrl;
++  budget?.use("browser");
++  const persistent = Boolean(profileKey && PROFILE_BASE);
++  let dir;
++  if (persistent) {
++    dir = path.join(PROFILE_BASE, sanitizeProfileKey(profileKey));
++    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
++    clearStaleProfileLocks(dir);
++    fs.rmSync(path.join(dir, "DevToolsActivePort"), { force: true });
++  } else {
++    dir = fs.mkdtempSync(path.join(os.tmpdir(), "social-login-x-cdp-"));
++    try { fs.chmodSync(dir, 0o700); } catch {}
++  }
++  // Chrome takes no proxy credentials on its command line. The loopback bridge
++  // injects credentials upstream while supporting http:, https:, and socks5:.
++  let bridge;
++  let proxyTZ = "";
 +  if (proxyUrl) {
-+    const parsedProxy = new URL(proxyUrl);
-+    if (parsedProxy.username || parsedProxy.password) {
-+      proxyBridge = await startCDPProxyBridge(proxyUrl);
-+      effectiveProxy = proxyBridge.url;
++    try {
++      bridge = await startCDPProxyBridge(proxyUrl);
++      proxyTZ = await resolveProxyTimezone(bridge.url, proxyUrl);
++    } catch (error) {
++      await bridge?.close().catch(() => {});
++      if (!persistent) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
++      throw error;
 +    }
 +  }
-+  const args = cdpBrowserArgs({ port, dir, proxyUrl: effectiveProxy });
-+
++  const args = cdpBrowserArgs({ port: 0, dir, proxyUrl: bridge?.url || "" });
 +  const executable = cdpBrowserExecutable();
-+  budget?.use("browser");
-+  const child = spawn(executable, args, { detached: true, stdio: "ignore" });
-+  let browser;
++  const childEnv = proxyTZ ? { ...process.env, TZ: proxyTZ } : process.env;
++  let child;
++  let rawSession;
++  let session;
++  let launchError;
++  const bounded = async (operation, ms) => {
++    let timer;
++    try {
++      await Promise.race([operation, new Promise(resolve => { timer = setTimeout(resolve, ms); })]);
++    } finally { clearTimeout(timer); }
++  };
++  const onProcessExit = () => signalChromeProcess(child, "SIGKILL");
++  const stopChrome = async () => {
++    process.off("exit", onProcessExit);
++    if (!child || child.exitCode !== null || child.signalCode !== null) return;
++    const exited = new Promise(resolve => child.once("exit", resolve));
++    signalChromeProcess(child, "SIGTERM");
++    await bounded(exited, 3000);
++    if (child.exitCode === null && child.signalCode === null) {
++      signalChromeProcess(child, "SIGKILL");
++      await bounded(exited, 1000);
++    }
++  };
++  const cleanup = async () => {
++    try { if (rawSession) await bounded(rawSession.close().catch(() => {}), 3000); }
++    finally {
++      await stopChrome();
++      try { await bridge?.close(); }
++      finally { if (!persistent) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
++    }
++  };
 +  try {
++    child = spawn(executable, args, { detached: process.platform !== "win32", stdio: "ignore", env: childEnv });
++    process.once("exit", onProcessExit);
++    child.once("error", error => { launchError = error; });
 +    const started = Date.now();
++    let port = 0;
 +    for (;;) {
 +      budget?.check();
-+      try {
-+        const response = await fetch(`http://127.0.0.1:${port}/json/version`);
-+        if (response.ok) break;
-+      } catch {}
++      if (launchError) throw launchError;
++      if (child.exitCode !== null || child.signalCode !== null) throw new Error("Chrome exited before CDP was ready");
++      if (!port) port = readDevToolsActivePort(dir);
++      if (port) {
++        try {
++          const response = await fetch(`http://127.0.0.1:${port}/json/version`);
++          if (response.ok) break;
++        } catch {}
++      }
 +      if (Date.now() - started > 15000) throw new Error("Chrome CDP endpoint did not start");
-+      await new Promise(resolve => setTimeout(resolve, 200));
++      await new Promise(resolve => setTimeout(resolve, 100));
 +    }
-+    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-+    const context = browser.contexts()[0];
-+    const session = trackSession({
-+      context,
-+      persistent: Boolean(profileKey && PROFILE_BASE),
-+      rawClose: async () => {
-+        await browser.close().catch(() => {});
-+        child.kill("SIGTERM");
-+        await proxyBridge?.close();
-+      },
++    rawSession = await rawCDPConnector({
++      port,
++      viewport: { width: Number(X_SCREEN[1]) || 1280, height: Number(X_SCREEN[2]) || 1024 },
 +    });
-+    session.page = context.pages()[0] || await context.newPage();
++    session = trackSession({
++      context: rawSession.context,
++      page: rawSession.page,
++      persistent,
++      browserProcess: child,
++      rawClose: cleanup,
++    });
++    budget?.check();
 +    return session;
 +  } catch (error) {
-+    if (browser) await browser.close().catch(() => {});
-+    child.kill("SIGTERM");
-+    await proxyBridge?.close();
++    if (session) await session.close("launch_failed").catch(() => {});
++    else await cleanup().catch(() => {});
 +    throw error;
 +  }
 +}
@@ -1652,8 +1980,8 @@
 +
 +// openLoginSession returns { context, page, close }. X uses a CDP-attached
 +// browser; the other recipes use Playwright's persistent or ephemeral context.
- async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false }) {
-+  if (stealth) return cdpSessionOpener({ proxyUrl, profileKey });
++async function openLoginSession({ proxyUrl, profileKey, stealth = false, loadCapsolverExt = false, cdp = false }) {
++  if (cdp || stealth) return cdpSessionOpener({ proxyUrl, profileKey });
 +  return openPlaywrightLoginSession({ proxyUrl, profileKey, stealth, loadCapsolverExt });
 +}
 +
@@ -1669,7 +1997,7 @@
      timeout: budget ? budget.timeout(30_000) : 30_000,
    });
    const launch = async (fn) => {
-@@ -513,7 +616,7 @@
+@@ -513,7 +715,7 @@
      budget?.check();
      const hideWebdriver = () => Object.defineProperty(navigator, "webdriver", { get: () => undefined });
      await session.context.addInitScript(hideWebdriver);
@@ -1678,7 +2006,7 @@
      session.page = session.context.pages()[0] || await session.context.newPage();
      budget?.check();
      return session;
-@@ -787,6 +890,10 @@
+@@ -787,6 +989,10 @@
  // explicitly so the caller can tell the user to retry later instead of
  // surfacing a generic credential failure.
  const X_RATE_LIMIT_RE = /temporarily limited your login|try again later/i;
@@ -1689,25 +2017,28 @@
  // X's new-device confirmation-code screen. Detected by on-screen copy so the
  // challenge is recognized even when the input selector varies by flow variant.
  const X_CODE_CHALLENGE_RE = /security code|sent you a code|enter the code|confirmation code|check your email|we sent|verification code/i;
-@@ -885,9 +992,14 @@
+@@ -884,10 +1090,16 @@
+ // behavioral keystroke signals its anti-bot edge expects — on real input
  // events. page.fill() sets the value without firing those, so the button stays
  // effectively dead. Clear first, then type.
- async function xType(locator, value) {
+-async function xType(locator, value) {
 -  await locator.click({ timeout: 8000 }).catch(() => {});
 -  try { await locator.fill(""); } catch {}
 -  await locator.pressSequentially(value, { delay: 55 });
++async function xType(locator, value, deadline = Infinity) {
++  const remaining = () => Math.max(1, deadline - Date.now());
 +  for (let attempt = 0; attempt < 2; attempt++) {
-+    await locator.click({ timeout: 8000 });
-+    await locator.page().waitForTimeout(200);
-+    try { await locator.fill(""); } catch {}
-+    await locator.pressSequentially(value, { delay: attempt === 0 ? 120 : 240 });
-+    if (await locator.inputValue() === value) return;
++    await locator.click({ timeout: Math.min(8000, remaining()) }).catch(() => {});
++    try { await locator.fill("", Number.isFinite(deadline) ? { timeout: remaining() } : {}); } catch {}
++    await locator.pressSequentially(value, { delay: attempt === 0 ? 55 : 120, ...(Number.isFinite(deadline) ? { timeout: remaining() } : {}) });
++    if (typeof locator.inputValue !== "function") return;
++    const current = await locator.inputValue(Number.isFinite(deadline) ? { timeout: Math.min(2000, remaining()) } : {}).catch(() => value);
++    if (current === value || attempt === 1) return;
 +  }
-+  throw new Error("X input did not accept the full value");
  }
  
  // humanWarm simulates a returning user idling on a page: small mouse moves,
-@@ -918,12 +1030,64 @@
+@@ -918,12 +1130,64 @@
  // base page outside #layers — scoping only to the modal there silently finds
  // nothing, so the step is skipped and the login stalls. Returns null if neither
  // scope yields a visible field within the timeouts.
@@ -1776,7 +2107,7 @@
  }
  
  // xClick clicks the first enabled button in `scope` matching any pattern,
-@@ -936,7 +1100,7 @@
+@@ -936,7 +1200,7 @@
      for (const re of patterns) {
        const btn = root.getByRole("button", { name: re }).first();
        if (await btn.count().catch(() => 0)) {
@@ -1785,7 +2116,7 @@
          beforeSubmit();
          try { await btn.click({ timeout: 8000 }); return true; } catch { currentLoginBudget()?.check(); }
        }
-@@ -996,17 +1160,35 @@
+@@ -996,17 +1260,35 @@
    }
  }
  
@@ -1828,7 +2159,7 @@
      // shows "We've temporarily limited your login" at the username step when the
      // session looks freshly automated (no warm cookies, instant deep-link to the
      // login flow, no human input cadence). To get past it we (1) dwell on the
-@@ -1015,8 +1197,14 @@
+@@ -1015,8 +1297,14 @@
      // "Sign in" affordance like a human, falling back to a direct nav only if the
      // link can't be found.
      let reachedLogin = false;
@@ -1845,7 +2176,7 @@
  
      // Try to enter the flow organically via the "Sign in" link/button.
      for (const re of [/^sign in$/i, /^log in$/i]) {
-@@ -1048,20 +1236,9 @@
+@@ -1048,20 +1336,9 @@
      // Step 1 — username/email. The current flow redirects to
      // /i/jf/onboarding/web and labels the field name="username_or_email"; older
      // variants use name="text". Accept both.
@@ -1869,7 +2200,7 @@
      // Small human beat before the first keystroke so the username step isn't
      // entered the instant the field renders.
      await page.mouse.move(200 + Math.random() * 300, 200 + Math.random() * 200, { steps: 5 }).catch(() => {});
-@@ -1070,6 +1247,7 @@
+@@ -1070,6 +1347,7 @@
      await xClick(page, modal, [/^next$/i, /^continue$/i, /^log in$/i]);
      await page.waitForTimeout(2500);
  
@@ -1877,7 +2208,7 @@
      let limited = X_RATE_LIMIT_RE.test(await bodyText());
  
      // Optional interstitial: X asks to re-enter the username/email/phone to
-@@ -1099,98 +1277,79 @@
+@@ -1099,98 +1377,79 @@
        limited = limited || X_RATE_LIMIT_RE.test(await bodyText());
      }
  
@@ -2046,7 +2377,7 @@
    }
  }
  
-@@ -2259,6 +2418,11 @@
+@@ -2259,6 +2518,11 @@
    Math.max(1, parseInt(process.env.REDDIT_CAPSOLVER_ATTEMPTS || "3", 10) || 3),
  );
  
@@ -2058,7 +2389,7 @@
  function redditCookieMap(cookies) {
    const map = {};
    for (const c of cookies) {
-@@ -2281,12 +2445,81 @@
+@@ -2281,12 +2545,81 @@
    };
  }
  
@@ -2143,7 +2474,7 @@
      isEnterprise: true,
      minScore: 0.9,
      isSession: true,
-@@ -2502,6 +2735,7 @@
+@@ -2502,6 +2835,7 @@
  // CapSolver, fall back to the warmed-profile in-page click path.
  // Returns the reddit_session + token_v2 cookies the Go client reuses.
  async function loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
@@ -2151,7 +2482,7 @@
    const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey });
    try {
      const bodyText = () => page.locator("body").innerText().catch(() => "");
-@@ -2664,8 +2898,8 @@
+@@ -2664,8 +2998,8 @@
        loginLinkedIn({ username, password, verificationCode, challengeHold }, proxyUrl, profileKey),
    },
    x: {
@@ -2162,7 +2493,7 @@
    },
    tiktok: {
      run: ({ username, password, verificationCode }, proxyUrl, profileKey) =>
-@@ -2679,6 +2913,28 @@
+@@ -2679,6 +3013,29 @@
  
  export { classifyLinkedInScreen, isHardProxyTunnelError, shouldReuseLinkedInSession };
  export const hasBrowserLoginRecipe = (platform) => Boolean(BROWSER_LOGIN_RECIPES[platform]);
@@ -2174,8 +2505,9 @@
 +  const release = await acquireAdmission(cancelled, signal);
 +  try {
 +    if (cancelled()) throw new AdmissionError("request_cancelled", "request cancelled before browser signup");
-+    return await withProfileLock(profileKey, () => {
++    return await withProfileLock(profileKey, async () => {
 +      currentLoginBudget()?.check();
++      const { AccountSignup } = await import("../signup/signup.js");
 +      const signup = new AccountSignup({
 +        openSession: openLoginSession,
 +        solveRedditCaptcha: CAPSOLVER_API_KEY ? capsolverSolveRedditEnterprise : undefined,
@@ -2191,7 +2523,7 @@
  
  async function runBrowserLogin(platform, input, proxyUrl, profileKey, signal) {
    const recipe = BROWSER_LOGIN_RECIPES[platform];
-@@ -2710,7 +2966,7 @@
+@@ -2710,7 +3067,7 @@
      };
    }
    const cancelled = () => Boolean(signal?.aborted);
@@ -2200,7 +2532,7 @@
    if (cancelled()) {
      admission.release();
      throw new AdmissionError("request_cancelled", "request cancelled before browser login");
-@@ -2719,7 +2975,22 @@
+@@ -2719,7 +3076,22 @@
    const recipeFlight = withProfileLock(profileKey, () => {
      currentLoginBudget()?.check();
      if (input.challengeHold) currentLoginBudget()?.bind(() => input.challengeHold.close("cancelled"));
@@ -2224,7 +2556,7 @@
    })
      .finally(admission.release);
    const flight = recipeFlight;
-@@ -2736,15 +3007,15 @@
+@@ -2736,15 +3108,15 @@
    const reasons = [];
    let processCount = -1;
    if (!accepting) reasons.push("admission_closed");
@@ -2243,7 +2575,7 @@
      const { stdout } = await execFileAsync("ps", ["-e", "-o", "pid="], { timeout: 1500 });
      processCount = stdout.trim() ? stdout.trim().split(/\n/).length : 0;
      if (processCount >= MAX_PROCESSES) reasons.push("process_threshold");
-@@ -2794,11 +3065,21 @@
+@@ -2794,11 +3166,29 @@
    discoverLinkedInVoyagerQueryIDs,
    linkedinQueryIDCache,
    runBrowserLogin,
@@ -2254,18 +2586,26 @@
    runProfileHarvest,
    openLoginSession,
 +  openPlaywrightLoginSession,
++  openCDPSessionBrowser,
 +  cdpBrowserExecutable,
 +  cdpBrowserArgs,
++  signalChromeProcess,
++  readDevToolsActivePort,
 +  normalizeRedditUsername,
 +  setCDPSessionOpener(opener) {
 +    const previous = cdpSessionOpener;
 +    cdpSessionOpener = opener;
 +    return () => { cdpSessionOpener = previous; };
 +  },
++  setRawCDPConnector(connector) {
++    const previous = rawCDPConnector;
++    rawCDPConnector = connector;
++    return () => { rawCDPConnector = previous; };
++  },
    loginRedditViaCapSolver,
    xClick,
    launchPersistentContextWithRecovery,
-@@ -2818,10 +3099,12 @@
+@@ -2818,10 +3208,12 @@
      return () => { BROWSER_LOGIN_RECIPES[platform] = previous; };
    },
    reset() {
@@ -2321,13 +2661,483 @@
    get signal() { return this.#controller.signal; }
    markIncomplete() { this.attempts.complete = false; }
    follow(signal) {
+--- /dev/null
++++ b/src/runtime/raw-cdp.js
+@@ -0,0 +1,464 @@
++import { EventEmitter } from "node:events";
++import { setTimeout as sleep } from "node:timers/promises";
++
++export { resolveProxyTimezone, resolveTimezoneForProxy } from "../proxy/timezone.js";
++
++export function parseSelectorSpec(selector) {
++  let css = String(selector || "").trim();
++  let requireVisible = false;
++  let requireEnabled = false;
++  if (/:visible\b/.test(css)) {
++    requireVisible = true;
++    css = css.replace(/:visible\b/g, "");
++  }
++  if (/:enabled\b/.test(css)) {
++    requireEnabled = true;
++    css = css.replace(/:enabled\b/g, "");
++  }
++  css = css.trim();
++  return { css, requireVisible, requireEnabled };
++}
++
++function buildQueryExpression(steps, index) {
++  return `(() => {
++    const isVis = (el) => {
++      if (!el || el.nodeType !== 1) return false;
++      const r = el.getBoundingClientRect();
++      if (r.width <= 0 || r.height <= 0) return false;
++      const s = getComputedStyle(el);
++      return s.display !== "none" && s.visibility !== "hidden";
++    };
++    const isEn = (el) => !el.disabled && el.getAttribute("aria-disabled") !== "true";
++    const steps = ${JSON.stringify(steps)};
++    let roots = [document];
++    for (const step of steps) {
++      const next = [];
++      for (const root of roots) {
++        if (!root || typeof root.querySelectorAll !== "function") continue;
++        if (step.kind === "css") {
++          let list = [];
++          try { list = [...root.querySelectorAll(step.css)]; } catch { list = []; }
++          for (const el of list) {
++            if (step.requireVisible && !isVis(el)) continue;
++            if (step.requireEnabled && !isEn(el)) continue;
++            if (!next.includes(el)) next.push(el);
++          }
++        } else if (step.kind === "role") {
++          const roleSel = step.role === "link"
++            ? 'a[href], [role="link"]'
++            : step.role === "button"
++              ? 'button, input[type="submit"], input[type="button"], [role="button"]'
++              : \`[role="\${step.role}"]\`;
++          let list = [];
++          try { list = [...root.querySelectorAll(roleSel)]; } catch { list = []; }
++          const re = step.patternSource !== null ? new RegExp(step.patternSource, step.patternFlags || "") : null;
++          for (const el of list) {
++            const label = (el.getAttribute("aria-label") || el.innerText || el.textContent || el.getAttribute("value") || "").replace(/\\s+/g, " ").trim();
++            if (re && !re.test(label)) continue;
++            if (step.exactText !== null && label !== step.exactText) continue;
++            if (!next.includes(el)) next.push(el);
++          }
++        }
++      }
++      roots = next;
++    }
++    const idx = ${JSON.stringify(index)};
++    if (idx === null) return roots;
++    return roots[idx] ? [roots[idx]] : [];
++  })()`;
++}
++
++// Raw CDP client over Node's built-in WebSocket that NEVER calls Runtime.enable.
++// DOM queries run inside Page.createIsolatedWorld so Castle's V8 stack-getter
++// CDP detector never observes a debugger attachment in X's main world.
++export async function connectRawCDPSession({ port, viewport = { width: 1280, height: 1024 } }) {
++  const listRes = await fetch(`http://127.0.0.1:${port}/json/list`);
++  if (!listRes.ok) throw new Error(`CDP target list failed (${listRes.status})`);
++  let targets = await listRes.json();
++  let target = Array.isArray(targets) ? targets.find(t => t.type === "page" && t.webSocketDebuggerUrl) : null;
++  if (!target) {
++    const newRes = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" }).catch(() => null);
++    if (newRes?.ok) target = await newRes.json();
++  }
++  if (!target?.webSocketDebuggerUrl) throw new Error("CDP page target unavailable");
++
++  const ws = new WebSocket(target.webSocketDebuggerUrl);
++  await new Promise((resolve, reject) => {
++    const onOpen = () => { cleanup(); resolve(); };
++    const onErr = (ev) => { cleanup(); reject(new Error(ev?.message || "CDP WebSocket connection failed")); };
++    const cleanup = () => {
++      ws.removeEventListener("open", onOpen);
++      ws.removeEventListener("error", onErr);
++    };
++    ws.addEventListener("open", onOpen);
++    ws.addEventListener("error", onErr);
++  });
++
++  const context = new EventEmitter();
++  let closed = false;
++  let nextId = 1;
++  let currentUrl = String(target.url || "about:blank");
++  let lastMouseX = 200;
++  let lastMouseY = 200;
++  const pending = new Map();
++  const domContentWaiters = new Set();
++
++  const rejectAll = (err) => {
++    for (const [, p] of pending) p.reject(err);
++    pending.clear();
++  };
++
++  ws.addEventListener("message", (ev) => {
++    let msg;
++    try { msg = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString()); } catch { return; }
++    if (msg.id && pending.has(msg.id)) {
++      const entry = pending.get(msg.id);
++      pending.delete(msg.id);
++      if (msg.error) entry.reject(new Error(msg.error.message || "CDP command failed"));
++      else entry.resolve(msg.result);
++      return;
++    }
++    if (msg.method === "Page.frameNavigated" && msg.params?.frame && !msg.params.frame.parentId) {
++      currentUrl = String(msg.params.frame.url || currentUrl);
++    } else if (msg.method === "Page.navigatedWithinDocument" && msg.params?.url) {
++      currentUrl = String(msg.params.url);
++    } else if (msg.method === "Page.domContentEventFired") {
++      for (const resolve of domContentWaiters) resolve();
++      domContentWaiters.clear();
++    }
++  });
++
++  ws.addEventListener("close", () => {
++    if (closed) return;
++    closed = true;
++    rejectAll(new Error("CDP WebSocket closed"));
++    context.emit("close");
++  });
++  ws.addEventListener("error", () => {});
++
++  const send = (method, params = {}) => {
++    if (closed) return Promise.reject(new Error("CDP session closed"));
++    const id = nextId++;
++    ws.send(JSON.stringify({ id, method, params }));
++    return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
++  };
++
++  // Page.enable ONLY — NEVER call Runtime.enable!
++  await send("Page.enable");
++
++  const evalIsolated = async (expression) => {
++    for (let attempt = 0; attempt < 2; attempt++) {
++      try {
++        const tree = await send("Page.getFrameTree");
++        const frameId = tree?.frameTree?.frame?.id;
++        if (!frameId) throw new Error("CDP main frame unavailable");
++        const world = await send("Page.createIsolatedWorld", {
++          frameId,
++          worldName: "sl_iso",
++          grantUniveralAccess: true,
++        });
++        const res = await send("Runtime.evaluate", {
++          expression,
++          contextId: world.executionContextId,
++          returnByValue: true,
++          awaitPromise: true,
++        });
++        if (res?.exceptionDetails) {
++          throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || "isolated evaluation failed");
++        }
++        return res?.result?.value;
++      } catch (err) {
++        if (attempt === 0 && /Cannot find context|Execution context was destroyed|No frame for given id/i.test(String(err?.message || ""))) {
++          await sleep(100);
++          continue;
++        }
++        throw err;
++      }
++    }
++  };
++
++  const refreshUrl = async () => {
++    try {
++      const href = await evalIsolated("location.href");
++      if (typeof href === "string" && href) currentUrl = href;
++    } catch {}
++    return currentUrl;
++  };
++
++  const waitForDomReady = async (timeoutMs, firedPromise) => {
++    const deadline = Date.now() + timeoutMs;
++    let settled = false;
++    firedPromise.then(() => { settled = true; });
++    while (Date.now() < deadline) {
++      if (settled) {
++        await refreshUrl();
++        return;
++      }
++      try {
++        const state = await evalIsolated(`({ href: location.href, ready: document.readyState })`);
++        if (state?.href) currentUrl = state.href;
++        if (state?.ready === "interactive" || state?.ready === "complete") {
++          if (state.href && state.href !== "about:blank") return;
++        }
++      } catch {}
++      await sleep(Math.min(150, Math.max(1, deadline - Date.now())));
++    }
++    const err = new Error(`Timeout ${timeoutMs}ms exceeded`);
++    err.name = "TimeoutError";
++    throw err;
++  };
++
++  const dispatchClickAt = async (x, y) => {
++    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0 });
++    lastMouseX = x;
++    lastMouseY = y;
++    await sleep(45 + Math.floor(Math.random() * 40));
++    await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
++    await sleep(55 + Math.floor(Math.random() * 45));
++    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
++  };
++
++  const dispatchKey = async (key) => {
++    if (key === "Enter") {
++      await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r" });
++      await sleep(25);
++      await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
++      return;
++    }
++    if (key === "Backspace") {
++      await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
++      await sleep(20);
++      await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
++      return;
++    }
++    await send("Input.dispatchKeyEvent", { type: "keyDown", key, text: key, unmodifiedText: key });
++    await sleep(25 + Math.floor(Math.random() * 30));
++    await send("Input.dispatchKeyEvent", { type: "keyUp", key });
++  };
++
++  const typeText = async (text, delay = 55) => {
++    const baseDelay = Math.max(55, Number(delay) || 55);
++    for (const ch of String(text || "")) {
++      await send("Input.dispatchKeyEvent", { type: "keyDown", key: ch, text: ch, unmodifiedText: ch });
++      await sleep(25 + Math.floor(Math.random() * 35));
++      await send("Input.dispatchKeyEvent", { type: "keyUp", key: ch });
++      await sleep(baseDelay + Math.floor(Math.random() * 45));
++    }
++  };
++
++  const makeLocator = (steps, index = null) => ({
++    locator(subSelector) {
++      const spec = parseSelectorSpec(subSelector);
++      const baseSteps = index === null ? steps : steps;
++      return makeLocator([...baseSteps, { kind: "css", ...spec }], null);
++    },
++    getByRole(role, { name } = {}) {
++      let patternSource = null;
++      let patternFlags = "";
++      let exactText = null;
++      if (name instanceof RegExp) {
++        patternSource = name.source;
++        patternFlags = name.flags;
++      } else if (typeof name === "string") {
++        exactText = name;
++      }
++      return makeLocator([...steps, { kind: "role", role, patternSource, patternFlags, exactText }], null);
++    },
++    first() {
++      return makeLocator(steps, 0);
++    },
++    nth(i) {
++      return makeLocator(steps, i);
++    },
++    async count() {
++      const expr = `(${buildQueryExpression(steps, index)}).length`;
++      return Number(await evalIsolated(expr)) || 0;
++    },
++    async innerText() {
++      const idx = index === null ? 0 : index;
++      const expr = `(() => { const el = (${buildQueryExpression(steps, idx)})[0]; return el ? String(el.innerText || "") : ""; })()`;
++      return String((await evalIsolated(expr)) ?? "");
++    },
++    async isVisible() {
++      const idx = index === null ? 0 : index;
++      const expr = `(() => {
++        const el = (${buildQueryExpression(steps, idx)})[0];
++        if (!el) return false;
++        const r = el.getBoundingClientRect();
++        if (r.width <= 0 || r.height <= 0) return false;
++        const s = getComputedStyle(el);
++        return s.display !== "none" && s.visibility !== "hidden";
++      })()`;
++      return Boolean(await evalIsolated(expr));
++    },
++    async isEnabled() {
++      const idx = index === null ? 0 : index;
++      const expr = `(() => {
++        const el = (${buildQueryExpression(steps, idx)})[0];
++        return Boolean(el && !el.disabled && el.getAttribute("aria-disabled") !== "true");
++      })()`;
++      return Boolean(await evalIsolated(expr));
++    },
++    async evaluate(fn, arg) {
++      const idx = index === null ? 0 : index;
++      const argCode = arg === undefined ? "" : `, ${JSON.stringify(arg)}`;
++      const expr = `(() => {
++        const el = (${buildQueryExpression(steps, idx)})[0];
++        if (!el) throw new Error("element not found");
++        return (${fn.toString()})(el${argCode});
++      })()`;
++      return evalIsolated(expr);
++    },
++    async inputValue() {
++      const idx = index === null ? 0 : index;
++      const expr = `(() => {
++        const el = (${buildQueryExpression(steps, idx)})[0];
++        return el ? String(el.value ?? "") : "";
++      })()`;
++      return String((await evalIsolated(expr)) ?? "");
++    },
++    async click({ timeout = 8000 } = {}) {
++      const idx = index === null ? 0 : index;
++      const deadline = Date.now() + timeout;
++      while (Date.now() < deadline) {
++        const box = await evalIsolated(`(() => {
++          const el = (${buildQueryExpression(steps, idx)})[0];
++          if (!el) return null;
++          let r = el.getBoundingClientRect();
++          if (r.width <= 0 || r.height <= 0) return null;
++          if (r.top < 0 || r.bottom > window.innerHeight) {
++            el.scrollIntoView({ block: "center", inline: "center" });
++            r = el.getBoundingClientRect();
++          }
++          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
++        })()`).catch(() => null);
++        if (box) {
++          await dispatchClickAt(box.x, box.y);
++          return;
++        }
++        await sleep(Math.min(100, Math.max(1, deadline - Date.now())));
++      }
++      const err = new Error(`Timeout ${timeout}ms waiting for clickable element`);
++      err.name = "TimeoutError";
++      throw err;
++    },
++    async fill(value = "") {
++      const idx = index === null ? 0 : index;
++      const info = await evalIsolated(`(() => {
++        const el = (${buildQueryExpression(steps, idx)})[0];
++        if (!el) return null;
++        el.focus();
++        const hadValue = Boolean(el.value);
++        if (hadValue && typeof el.select === "function") el.select();
++        return { hadValue };
++      })()`);
++      if (info?.hadValue) {
++        await dispatchKey("Backspace");
++        await sleep(50);
++      }
++      if (value) await typeText(String(value), 55);
++    },
++    async pressSequentially(text, { delay = 55 } = {}) {
++      const idx = index === null ? 0 : index;
++      await evalIsolated(`(() => {
++        const el = (${buildQueryExpression(steps, idx)})[0];
++        if (el) el.focus();
++      })()`).catch(() => {});
++      await typeText(text, delay);
++      // Let React/Jetfuel state and Castle keystroke telemetry settle before clicking Continue.
++      await sleep(900);
++    },
++  });
++
++  context.cookies = async (urls) => {
++    const params = Array.isArray(urls) && urls.length ? { urls } : {};
++    const res = await send("Network.getCookies", params);
++    return Array.isArray(res?.cookies) ? res.cookies : [];
++  };
++
++  const page = {
++    url: () => currentUrl,
++    viewportSize: () => viewport,
++    waitForTimeout: (ms) => sleep(Math.max(0, Number(ms) || 0)),
++    async evaluate(fn, ...args) {
++      const serialized = args.map(a => JSON.stringify(a)).join(", ");
++      const expr = typeof fn === "function" ? `(${fn.toString()})(${serialized})` : String(fn);
++      return evalIsolated(expr);
++    },
++    async goto(url, { timeout = 60000 } = {}) {
++      let resolveFired;
++      const fired = new Promise(resolve => { resolveFired = resolve; });
++      domContentWaiters.add(resolveFired);
++      try {
++        const nav = await send("Page.navigate", { url });
++        if (nav?.errorText && nav.errorText !== "net::ERR_ABORTED") {
++          throw new Error(`page.goto: ${nav.errorText} at ${url}`);
++        }
++        await waitForDomReady(timeout, fired);
++        return { status: () => 200, url: () => currentUrl };
++      } finally {
++        domContentWaiters.delete(resolveFired);
++      }
++    },
++    async reload({ timeout = 60000 } = {}) {
++      let resolveFired;
++      const fired = new Promise(resolve => { resolveFired = resolve; });
++      domContentWaiters.add(resolveFired);
++      try {
++        await send("Page.reload", {});
++        await waitForDomReady(timeout, fired);
++      } finally {
++        domContentWaiters.delete(resolveFired);
++      }
++    },
++    mouse: {
++      async move(x, y, { steps = 1 } = {}) {
++        const count = Math.max(1, Number(steps) || 1);
++        const startX = lastMouseX;
++        const startY = lastMouseY;
++        for (let i = 1; i <= count; i++) {
++          const nx = Math.round(startX + ((x - startX) * i) / count);
++          const ny = Math.round(startY + ((y - startY) * i) / count);
++          await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: nx, y: ny, buttons: 0 });
++          lastMouseX = nx;
++          lastMouseY = ny;
++          if (count > 1) await sleep(15);
++        }
++      },
++      async wheel(deltaX, deltaY) {
++        await send("Input.dispatchMouseEvent", {
++          type: "mouseWheel",
++          x: lastMouseX || 400,
++          y: lastMouseY || 360,
++          deltaX: Number(deltaX) || 0,
++          deltaY: Number(deltaY) || 0,
++        });
++      },
++    },
++    keyboard: {
++      press: (key) => dispatchKey(key),
++    },
++    locator: (selector) => makeLocator([{ kind: "css", ...parseSelectorSpec(selector) }], null),
++    getByRole: (role, opts = {}) => {
++      let patternSource = null;
++      let patternFlags = "";
++      let exactText = null;
++      if (opts.name instanceof RegExp) {
++        patternSource = opts.name.source;
++        patternFlags = opts.name.flags;
++      } else if (typeof opts.name === "string") {
++        exactText = opts.name;
++      }
++      return makeLocator([{ kind: "role", role, patternSource, patternFlags, exactText }], null);
++    },
++  };
++
++  const close = async () => {
++    if (closed) return;
++    closed = true;
++    try { ws.close(); } catch {}
++    rejectAll(new Error("CDP session closed"));
++  };
++
++  return { context, page, close };
++}
 --- a/src/server.js
 +++ b/src/server.js
-@@ -86,6 +86,15 @@
+@@ -86,6 +86,18 @@
          const { status, result } = await activeService.login(request, controller.signal);
          return json(res, status, success(result));
        }
 +      if (req.method === "POST" && (req.url === "/v1/signup" || req.url === "/v1/signup/bounded")) {
++        if (process.env.SOCIAL_LOGIN_MANAGED === "1") {
++          return json(res, 404, failure("not_found", "route not found"));
++        }
 +        authorize(req, token);
 +        const request = await readJSON(req);
 +        if (req.url === "/v1/signup/bounded" && !request.budget) {
@@ -2339,7 +3149,7 @@
        if (req.method === "POST" && req.url === "/v1/profiles/prewarm") {
          authorize(req, token);
          return json(res, 200, success(await activeService.prewarm(await readJSON(req), controller.signal)));
-@@ -96,7 +105,7 @@
+@@ -96,7 +108,7 @@
        }
        if (req.method === "POST" && req.url === "/v1/challenges/cancel") {
          authorize(req, token);
@@ -2348,7 +3158,7 @@
        }
        const profile = req.method === "DELETE" ? profileDeleteParameters(req.url) : undefined;
        if (profile) {
-@@ -115,7 +124,6 @@
+@@ -115,7 +127,6 @@
          console.error(JSON.stringify({
            event: "unhandled_login_error",
            name: error?.name,
@@ -2356,7 +3166,7 @@
            code: error?.code,
          }));
        }
-@@ -148,7 +156,11 @@
+@@ -148,7 +159,11 @@
  }
  
  if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

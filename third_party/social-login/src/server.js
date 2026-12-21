@@ -87,6 +87,9 @@ export function createServer(activeService = service, token = bearerToken) {
         return json(res, status, success(result));
       }
       if (req.method === "POST" && (req.url === "/v1/signup" || req.url === "/v1/signup/bounded")) {
+        if (process.env.SOCIAL_LOGIN_MANAGED === "1") {
+          return json(res, 404, failure("not_found", "route not found"));
+        }
         authorize(req, token);
         const request = await readJSON(req);
         if (req.url === "/v1/signup/bounded" && !request.budget) {
