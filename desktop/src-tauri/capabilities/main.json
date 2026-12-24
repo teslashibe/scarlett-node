@@ -5,6 +5,7 @@
     "main"
   ],
   "permissions": [
+    "allow-manage-connections",
     "allow-desktop-status",
     "allow-desktop-diagnostics",
     "allow-claude-status",

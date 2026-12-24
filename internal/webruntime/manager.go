@@ -58,7 +58,7 @@ type Config struct {
 	// Resolver resolves page-chosen names; default net.DefaultResolver.
 	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	// UpstreamProxy is SCARLETT_WEB_EGRESS_PROXY; the egress proxy then
-	// reaches every checked address through it with CONNECT <ip>:<port>.
+	// uses CONNECT with a checked IP or a name at a supported gateway.
 	UpstreamProxy *url.URL
 	// UpstreamAuthorization is its Proxy-Authorization value, as config.WebProxy
 	// holds it; userinfo in UpstreamProxy is used when this is empty.

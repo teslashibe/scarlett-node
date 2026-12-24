@@ -366,7 +366,7 @@ export function statusText(s: Snapshot): string {
     ? "Paused · finishing accepted work"
     : "Running";
 }
-function observedHealth(s: Snapshot, a: Account): AccountHealth | undefined {
+export function observedHealth(s: Snapshot, a: Account): AccountHealth | undefined {
   return s.observation?.accounts?.find(
     (h) => h.id === a.id && h.service === a.service &&
       (!a.username || !h.username || a.username.toLowerCase() === h.username.toLowerCase()),
@@ -493,7 +493,7 @@ export function xLoginMessage(result: XLoginStatus): string {
  return ({restart_login:"This login expired or was restarted. Start a new login",cooldown:`X requested a cooldown${result.retry_after ? ` of ${result.retry_after} seconds` : ""}. Wait before starting another login`,verification_failed:"X could not verify the requested account. Your saved session was kept",account_changed:"The account changed during login. Your saved session was kept",duplicate_account:errorMessage("duplicate_account"),identity_mismatch:"This login belongs to a different X account. Add it as a new account",runtime_unavailable:"Browser login is unavailable in this build. Use browser import or cookie paste",login_busy:"Another X login is already running",invalid_input:"Check the local account ID, username and verification code"} as Record<string,string>)[result.code || ""] || "X login could not finish. Your saved session was kept";
 }
 
-function readSucceeded(r: ReadResult): boolean {
+export function readSucceeded(r: ReadResult): boolean {
   return r.served && !r.code && !r.gate && r.http >= 200 && r.http < 300;
 }
 

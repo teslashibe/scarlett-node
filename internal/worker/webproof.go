@@ -18,28 +18,30 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 	"github.com/teslashibe/scarlett-node/internal/diagnostics"
 	"github.com/teslashibe/scarlett-node/internal/process"
+	"github.com/teslashibe/scarlett-node/internal/webproxy"
 )
 
 var netResolver = net.DefaultResolver
 
 // webHopInput is the stdin of `scarlett-prover relay-web` for one hop. The
-// helper dials IP (or asks the proxy to CONNECT to it), never a hostname, and
-// uses URL only for SNI, certificate checks and the request line.
+// helper always receives the checked target IP. In hostname mode only the
+// checked gateway IP is dialed and the canonical hop URL supplies CONNECT.
 type webHopInput struct {
 	Verifier         string `json:"verifier"`
 	VerifierCA       string `json:"verifier_ca_file,omitempty"`
 	PlaintextFixture bool   `json:"plaintext_fixture,omitempty"`
 	// Token is empty only before the accept, with Predial (one-shot) or on
 	// the daemon: the helper then waits for it.
-	Token     string          `json:"token,omitempty"`
-	Predial   bool            `json:"predial,omitempty"`
-	Hop       int             `json:"hop"`
-	URL       string          `json:"url"`
-	IP        string          `json:"ip"`
-	Port      int             `json:"port"`
-	Proxy     *webProxyInput  `json:"proxy,omitempty"`
-	Payload   json.RawMessage `json:"payload"`
-	TimeoutMS int64           `json:"timeout_ms"`
+	Token         string          `json:"token,omitempty"`
+	Predial       bool            `json:"predial,omitempty"`
+	Hop           int             `json:"hop"`
+	URL           string          `json:"url"`
+	IP            string          `json:"ip"`
+	Port          int             `json:"port"`
+	Proxy         *webProxyInput  `json:"proxy,omitempty"`
+	ProxyHostname bool            `json:"proxy_hostname,omitempty"`
+	Payload       json.RawMessage `json:"payload"`
+	TimeoutMS     int64           `json:"timeout_ms"`
 	// NodeHeaders is present exactly for web-browser-v1 jobs.
 	NodeHeaders *webNodeHeaders `json:"node_headers,omitempty"`
 }
@@ -60,6 +62,31 @@ type webProxyInput struct {
 	Host          string `json:"host"`
 	Port          int    `json:"port"`
 	Authorization string `json:"authorization,omitempty"`
+}
+
+// setWebProxy is shared by pre-dial, regular hops, redirects and browser
+// re-fetches. Do not fall back to a direct connection on gateway failure.
+func (w Web) setWebProxy(ctx context.Context, in *webHopInput) bool {
+	p := w.Config.WebEgressProxy
+	if p == nil {
+		return true
+	}
+	host := p.Host
+	if gateway := webproxy.Gateway(host); gateway != "" {
+		lookup, cancel := context.WithTimeout(ctx, webLookupLimit)
+		defer cancel()
+		addrs, err := w.resolver()(lookup, gateway)
+		if err != nil {
+			return false
+		}
+		addr, ok := w.egress().pickWebAddr(lookup, addrs)
+		if !ok || lookup.Err() != nil {
+			return false
+		}
+		host, in.ProxyHostname = addr.String(), true
+	}
+	in.Proxy = &webProxyInput{Host: host, Port: p.Port, Authorization: p.Authorization}
+	return true
 }
 
 // The helper's one stderr classification line on failure. Anything else is a
@@ -96,8 +123,9 @@ func (w Web) prove(ctx context.Context, plan webPlan, token string, hop int, url
 	exchange := hop + 1
 	endEncode := diagnostics.Start(ctx, "request_encode", exchange)
 	in := webHopInput{Verifier: c.Verifier, VerifierCA: c.VerifierCA, PlaintextFixture: c.VerifierPlaintextFixture, Token: token, Hop: hop, URL: url, IP: addr.String(), Port: 443, Payload: plan.raw, TimeoutMS: budget.Milliseconds(), NodeHeaders: headers}
-	if p := c.WebEgressProxy; p != nil {
-		in.Proxy = &webProxyInput{Host: p.Host, Port: p.Port, Authorization: p.Authorization}
+	if !w.setWebProxy(ctx, &in) {
+		endEncode("error")
+		return webHopOutcome{code: "web_proxy_failed"}
 	}
 	input, err := json.Marshal(in)
 	endEncode(diagnosticOutcome(ctx, err))
@@ -338,8 +366,8 @@ func (p *WebPredial) start(ctx context.Context, w Web, plan webPlan, deadline ti
 		return
 	}
 	in := webHopInput{Verifier: c.Verifier, VerifierCA: c.VerifierCA, PlaintextFixture: c.VerifierPlaintextFixture, Hop: 0, URL: plan.URL, IP: addr.String(), Port: 443, Payload: plan.raw, TimeoutMS: budget.Milliseconds()}
-	if proxy := c.WebEgressProxy; proxy != nil {
-		in.Proxy = &webProxyInput{Host: proxy.Host, Port: proxy.Port, Authorization: proxy.Authorization}
+	if !w.setWebProxy(ctx, &in) {
+		return
 	}
 	var run predialRun
 	if d := daemonFor(c); d != nil {

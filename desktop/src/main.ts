@@ -1,5 +1,8 @@
 import { listen } from "@tauri-apps/api/event";
 import "./styles.css";
+import "./workspace.css";
+import { setupRedditLogin } from "./reddit-login.ts";
+import { setupOperator } from "./operator.ts";
 import { layout, revealControl } from "./layout.ts";
 import { api } from "./api.ts";
 import { scheduleXLoginExpiry } from "./x-login-expiry.ts";
@@ -8,10 +11,7 @@ import { relayResumeConfirmation } from "./relay-resume.ts";
 import { failureNotice, updatedBanner, updateSummary, updateToast, validVersion, type UpdateAction, type UpdateStatus } from "./update.ts";
 import { availableNetworkSlots, diagnosticsNote, localCapacity, renderDiagnostics, webPagesServed, xDiagnostics, type Diagnostics } from "./diagnostics.ts";
 import {
-  accountHealth,
-  readHealth,
   searchSummary,
-  accountTitle,
   validWebConcurrency,
   validWebBrowserConcurrency,
   canConnectCodex,
@@ -23,8 +23,6 @@ import {
   externalRuntime,
   drainingAccounts,
   journalNote,
-  needsXReimport,
-  needsRedditReconnect,
   relayState,
   statusPredates,
   MAX_X_CONCURRENCY,
@@ -46,7 +44,6 @@ import {
   redditLoginMessage,
   type RedditLoginStatus,
   type RedditBatchResponse,
-  type Preferences,
   type ClaudeStatus,
   type Snapshot,
 } from "./model.ts";
@@ -56,8 +53,7 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T;
 const restoreAccountFocus = (account: Account) => {
   const title = document.getElementById(`account-${account.service}-${account.id}`);
-  const remove = title?.closest(".account-row")?.querySelector<HTMLButtonElement>("button[data-remove]");
-  (remove ?? $("accounts-heading")).focus();
+  (title ?? $("accounts-heading")).focus();
 };
 const confirmRemoval = accountRemovalConfirmation({
   dialog: $<HTMLDialogElement>("remove-account-dialog"),
@@ -89,9 +85,6 @@ let mutationEpoch = 0;
 let claudePolling = false;
 let browserProfilesAvailable = false;
 let preferencesAvailable = false;
-// The saved settings the form does not edit (update mode, resume on launch,
-// web pages).
-let savedPreferences: Preferences | undefined;
 let updateStatus: UpdateStatus | undefined;
 let updatePolling = false;
 let acknowledged = false;
@@ -116,10 +109,17 @@ const setMetric = (id: string, metric: Metric) => {
   setText($(id), metric.value);
   setText($(`${id}-note`), metric.note);
 };
+let noticeTimer: number | undefined;
 const notice = (text: string, error = false) => {
   const n = $("notice");
   n.textContent = text;
   n.hidden = !text;
+  window.clearTimeout(noticeTimer);
+  if (!error && text !== "Working…") noticeTimer = window.setTimeout(() => { n.hidden = true; }, 6500);
+  if ($<HTMLDialogElement>("connect-dialog").open) {
+    $("connect-feedback").textContent = text;
+    $("connect-feedback").hidden = !text;
+  }
   n.className = error ? "notice error" : "notice";
 };
 const requestQuit = () => {
@@ -134,6 +134,34 @@ document.addEventListener("keydown", (event) => {
     if (!event.repeat) requestQuit();
   }
 }, true);
+const xLoginActive = () => xLoginBusy || !!xLoginPending || xLoginCancelling;
+const redditLogin = setupRedditLogin({
+  blocked: () => busy || xLoginActive() || !snapshot?.accounts_available,
+  reconnect: () => redditReconnect?.id,
+  saved: async (id) => {
+    mutationEpoch++;
+    reimported.set("reddit_read:" + id, Date.now());
+    endRedditReconnect();
+    operator.connected();
+    notice("Reddit account verified and saved on this device");
+    await refresh(true);
+  },
+});
+const operator = setupOperator({
+  remove: (a) => {
+    if (busy) return;
+    void confirmRemoval(a).then((confirmed) => {
+      if (confirmed) void act(
+        () => api.remove(a.service, a.id),
+        "Account removed. Accepted jobs can finish. Saved credentials remain on this device",
+      ).finally(() => restoreAccountFocus(a));
+    });
+  },
+  reconnect: (a) => a.service === "reddit_read" ? startRedditReconnect(a) : startReimport(a),
+  clear: () => { endReimport(); endRedditReconnect(); },
+  loginActive: () => xLoginActive() || redditLogin.active() || redditLoginBusy || redditLoginPending !== null || redditBatchBusy,
+  refresh: async () => { mutationEpoch++; await refresh(true); },
+});
 function render(s: Snapshot) {
   snapshot = s;
   const accounts = s.accounts.filter((a) => a.service === "x_read" || a.service === "reddit_read");
@@ -156,6 +184,7 @@ function render(s: Snapshot) {
   for (const id of ["background", "saved-api-port", "x-concurrency", "web-concurrency"]) $(id).toggleAttribute("disabled", busy || !preferencesAvailable);
   // A device whose browser is off (Windows in this release) has no browser pages to set.
   $("web-browser-concurrency").toggleAttribute("disabled", busy || !preferencesAvailable || s.web_browser === false);
+  for (const id of ["save-web", "web-preset"]) $(id).toggleAttribute("disabled", busy || !preferencesAvailable);
   $("preferences-form").querySelector("button")!.toggleAttribute("disabled", busy || !preferencesAvailable);
   $("autostart").toggleAttribute("disabled", busy || !autostartAvailable);
   $("serve-web").toggleAttribute("disabled", busy || !preferencesAvailable);
@@ -208,6 +237,7 @@ function render(s: Snapshot) {
         : local?.running
           ? "Quit and reopen Scarlett before starting X or Reddit network jobs"
           : journalNote(s) || servingNote(s);
+  $("runtime-note").hidden = $("runtime-note").textContent === servingNote(s);
   $("start").toggleAttribute("disabled", busy || !canStart(s));
   const controllable = s.supervised || externalRuntime(s);
   const paused = s.observation?.drain_requested;
@@ -238,93 +268,15 @@ function render(s: Snapshot) {
   const summary = searchSummary(s, reimported);
   setText($("search-summary"), summary);
   $("search-summary").hidden = !summary;
-  // Rows are rebuilt off-screen and swapped in only when they changed, so the
-  // 3 s poll does not drop keyboard focus or a click that is in progress.
-  const rows = document.createElement("div");
-  for (const a of accounts) {
-    const row = document.createElement("div");
-    row.className = "account-row";
-    row.dataset.account = `${a.service}:${a.id}:${a.concurrency}`;
-    const text = document.createElement("div");
-    text.className = "account-copy";
-    const mark = document.createElement("span");
-    mark.className = "provider-mark";
-    mark.setAttribute("aria-hidden", "true");
-    mark.textContent = a.service === "x_read" ? "X" : a.service === "reddit_read" ? "R" : "C";
-    const title = document.createElement("strong");
-    title.id = `account-${a.service}-${a.id}`;
-    title.textContent = accountTitle(s, a);
-    const state = document.createElement("p");
-    const waiting = reimported.has(`${a.service}:${a.id}`);
-    const expiredX = !waiting && needsXReimport(s, a);
-    const expiredReddit = !waiting && needsRedditReconnect(s, a);
-    state.textContent = waiting ? "Waiting for the node to check the new login" : accountHealth(s, a);
-    text.append(title, state);
-    if (!waiting) {
-      for (const { label, detail, tone } of readHealth(s, a)) {
-        const line = document.createElement("p");
-        line.className = "read-health";
-        const badge = document.createElement("b");
-        badge.dataset.tone = tone;
-        badge.textContent = label;
-        line.append(badge, " ", detail);
-        text.append(line);
-      }
-    }
-    const actions = document.createElement("div");
-    actions.className = "actions";
-    if (expiredX || expiredReddit) {
-      const again = document.createElement("button");
-      again.type = "button";
-      again.textContent = expiredReddit ? "Reconnect Reddit account" : "Import X account again";
-      // Several rows can offer this; the row title tells them apart.
-      again.setAttribute("aria-describedby", title.id);
-      again.disabled = busy;
-      again.addEventListener("click", () => expiredReddit ? startRedditReconnect(a) : startReimport(a));
-      actions.append(again);
-    }
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "quiet";
-    remove.textContent = "Remove";
-    remove.disabled = busy;
-    remove.dataset.remove = "";
-    remove.setAttribute("aria-describedby", title.id);
-    remove.addEventListener("click", () => {
-      if (busy) return;
-      void confirmRemoval(a).then((confirmed) => {
-        if (confirmed)
-          void act(
-            () => api.remove(a.service, a.id),
-            "Account removed from the saved list. The node stops new work for it when it picks up the change; accepted jobs can finish. Saved credentials remain on this device",
-          ).finally(() => restoreAccountFocus(a));
-      });
-    });
-    actions.append(remove);
-    row.append(mark, text, actions);
-    rows.append(row);
-  }
-  for (const health of draining) {
-    const row = document.createElement("div");
-    row.className = "account-row";
-    const text = document.createElement("p");
-    text.textContent = `${health.service === "codex" ? "Codex" : health.service === "reddit_read" ? "Reddit" : "X"} · ${health.id} · removed from new work · ${health.in_flight ?? 0} jobs finishing`;
-    row.append(text);
-    rows.append(row);
-  }
-  if (rows.innerHTML !== $("accounts").innerHTML)
-    $("accounts").replaceChildren(...rows.childNodes);
-  const xCount = accounts.filter((a) => a.service === "x_read").length;
-  const redditCount = accounts.filter((a) => a.service === "reddit_read").length;
-  $("account-note").textContent = s.accounts_available
-    ? `${xCount} X · ${redditCount} Reddit accounts`
-    : "Unavailable in this node build";
+  $("draining").textContent = draining.map(a => `${a.id} · removed from new work · ${a.in_flight ?? 0} jobs finishing`).join(" · ");
+  operator.render(s, busy, reimported);
   $("codex-form")
     .querySelector("button[type=submit]")!
     .toggleAttribute("disabled", busy || !canConnectCodex(s));
   $("x-form")
     .querySelector("button[type=submit]")!
     .toggleAttribute("disabled", busy || !s.accounts_available);
+  $("reddit-window-start").toggleAttribute("disabled", busy || !s.accounts_available);
   $("reddit-form")
     .querySelector("button[type=submit]")!
     .toggleAttribute("disabled", busy || !s.accounts_available);
@@ -332,7 +284,7 @@ function render(s: Snapshot) {
   $("codex-note").textContent = codexNote(s);
 }
 async function refresh(afterMutation = false) {
-  // Model connection controls are hidden in the X-only desktop UI.
+  // Model connection controls are hidden in the account workspace.
   if (!$("local-api-panel").closest<HTMLElement>("section")!.hidden) void refreshClaude();
   void refreshDiagnostics();
   void refreshUpdate();
@@ -391,13 +343,15 @@ async function refreshDiagnostics() {
   renderDiagnostics($("diagnostics-history"), diagnostics);
 }
 async function act(fn: () => Promise<void>, success: string) {
-  if (busy) return;
+  if (busy || xLoginActive() || redditLogin.active()) return;
   busy = true;
   mutationEpoch++;
   if (snapshot) render(snapshot);
+  const fromDialog = $<HTMLDialogElement>("connect-dialog").open;
   notice("Working…");
   try {
     await fn();
+    if (fromDialog) operator.connected();
     notice(success);
   } catch (e) {
     notice(errorMessage(e), true);
@@ -681,7 +635,6 @@ window.addEventListener("pagehide", () => {
 });
 async function loadPreferences() {
   const settings = await api.preferences();
-  savedPreferences = settings;
   $<HTMLInputElement>("api-port").value = String(settings.local_api_port);
   $<HTMLInputElement>("saved-api-port").value = String(settings.local_api_port);
   $<HTMLInputElement>("background").checked = settings.background;
@@ -701,21 +654,39 @@ $("preferences-form").addEventListener("submit", event => {
   const port = Number($<HTMLInputElement>("saved-api-port").value);
   const background = $<HTMLInputElement>("background").checked;
   const xConcurrency = Number($<HTMLInputElement>("x-concurrency").value);
-  const webConcurrency = Number($<HTMLSelectElement>("web-concurrency").value);
-  const webBrowserConcurrency = Number($<HTMLSelectElement>("web-browser-concurrency").value);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) { notice("Choose a local port between 1024 and 65535", true); return; }
   if (!Number.isInteger(xConcurrency) || xConcurrency < 1 || xConcurrency > MAX_X_CONCURRENCY) { notice(`Choose an X and Reddit job limit between 1 and ${MAX_X_CONCURRENCY}`, true); return; }
-  if (!validWebConcurrency(webConcurrency)) { notice("Choose how many web pages to load at once", true); return; }
-  if (!validWebBrowserConcurrency(webBrowserConcurrency)) { notice("Choose how many browser pages to load at once", true); return; }
   void act(async () => {
-    const current = await api.preferences().catch(() => savedPreferences);
-    await api.savePreferences({schema: 1, local_api_port: port, background, x_concurrency: xConcurrency,
-      updates: current?.updates ?? "notify", resume_serving: current?.resume_serving ?? false,
-      serve_web: current?.serve_web ?? true, web_concurrency: webConcurrency, web_browser_concurrency: webBrowserConcurrency});
+    const current = await api.preferences();
+    const next = {...current, local_api_port: port, background, x_concurrency: xConcurrency};
+    await api.savePreferences(next);
     if (!snapshot?.local_api?.running) $<HTMLInputElement>("api-port").value = String(port);
   }, background
     ? "Preferences saved. Closing the window keeps Scarlett running"
     : "Preferences saved. Closing the window quits Scarlett");
+});
+$("web-preset").addEventListener("click", () => {
+  $<HTMLSelectElement>("web-concurrency").value = "8";
+  $<HTMLSelectElement>("web-browser-concurrency").value = "4";
+  notice("Save web limits to apply this preset at the next start");
+});
+$("web-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const webConcurrency = Number($<HTMLSelectElement>("web-concurrency").value);
+  const webBrowserConcurrency = Number($<HTMLSelectElement>("web-browser-concurrency").value);
+  if (!validWebConcurrency(webConcurrency) || !validWebBrowserConcurrency(webBrowserConcurrency)) {
+    notice("Choose a valid web and browser limit", true);
+    return;
+  }
+  if (webConcurrency && webBrowserConcurrency > webConcurrency) {
+    notice("Browser pages must fit within the total web limit", true);
+    return;
+  }
+  void act(async () => {
+    const current = await api.preferences();
+    const next = {...current, web_concurrency: webConcurrency, web_browser_concurrency: webBrowserConcurrency};
+    await api.savePreferences(next);
+  }, "Web limits saved for the next node start");
 });
 $("serve-web").addEventListener("change", () => {
   const input = $<HTMLInputElement>("serve-web");
@@ -726,7 +697,7 @@ $("serve-web").addEventListener("change", () => {
     finally {
       // Show what is saved, whether or not the change was.
       const saved = await api.preferences().catch(() => undefined);
-      if (saved) { savedPreferences = saved; input.checked = saved.serve_web; }
+      if (saved) input.checked = saved.serve_web;
     }
   }, webServingSaved(enabled, !!snapshot?.supervised));
 });
@@ -875,7 +846,7 @@ function startRedditReconnect(a: Account) {
   $("reddit-reconnect").hidden = false;
   revealControl($("reddit-form"));
   $("reddit-form").scrollIntoView({ block: "start" });
-  $<HTMLTextAreaElement>("reddit-session").focus();
+  $("reddit-window-start").focus();
   if (snapshot) render(snapshot);
 }
 function endRedditReconnect() {
@@ -887,23 +858,8 @@ function endRedditReconnect() {
   redditReconnect = undefined;
   $("reddit-reconnect").hidden = true;
 }
-$("reddit-reconnect-cancel").addEventListener("click", () => {
-  const id = redditReconnect?.id;
-  endRedditReconnect();
-  if (snapshot) render(snapshot);
-  const origin = $("accounts").querySelector<HTMLButtonElement>(`button[aria-describedby="account-reddit_read-${id}"]`);
-  (origin ?? $("reddit-id")).focus();
-});
-$("x-reimport-cancel").addEventListener("click", () => {
-  const id = reimport?.id;
-  endReimport();
-  if (snapshot) render(snapshot);
-  // Return focus to the row button that started the re-import.
-  const origin = $("accounts").querySelector<HTMLButtonElement>(
-    `button[aria-describedby="account-x_read-${id}"]`,
-  );
-  (origin ?? $("x-id")).focus();
-});
+for (const id of ["reddit-reconnect-cancel", "x-reimport-cancel"])
+  $(id).addEventListener("click", () => $("close-connect").click());
 
 let xLoginPending: XLoginStatus | null = null;
 let xLoginBusy = false;
@@ -930,19 +886,28 @@ function renderXLogin(result?: XLoginStatus) {
   $("x-login-code").focus();
  }
  $("x-login-cancel").hidden = !pending && !xLoginBusy;
+ $("reddit-panel").inert = xLoginActive();
  $("x-login-start").toggleAttribute("disabled", xLoginBusy || xLoginCancelling || pending);
  $("x-login-continue").toggleAttribute("disabled", xLoginBusy || xLoginCancelling);
  $("x-login-cancel").toggleAttribute("disabled", xLoginCancelling);
  for (const id of ["x-login-id", "x-login-capacity", "x-login-reconnect", "x-login-username", "x-login-password"]) $(id).toggleAttribute("disabled", pending || xLoginBusy || xLoginCancelling);
 }
 async function runXLogin(action: () => Promise<XLoginStatus>) {
- if (xLoginBusy || xLoginCancelling) return;
+ if (busy || redditLogin.active() || xLoginBusy || xLoginCancelling) return;
  xLoginBusy = true;
  const version = ++xLoginVersion;
  $("x-login-note").textContent = "Waiting for the browser login";
  renderXLogin();
- try { const result = await action(); if (version === xLoginVersion) renderXLogin(result); } catch (error) { if (version === xLoginVersion) { xLoginPending = null; $("x-login-note").textContent = errorMessage(error); } }
- finally { if (version === xLoginVersion) { xLoginBusy = false; renderXLogin(); await refresh(); } }
+ try { const result = await action(); if (version === xLoginVersion) {
+   renderXLogin(result);
+   if (result.status === "updated") {
+    mutationEpoch++;
+    reimported.set("x_read:" + $<HTMLInputElement>("x-login-id").value, Date.now());
+    operator.connected();
+    notice(xLoginMessage(result));
+   }
+ } } catch (error) { if (version === xLoginVersion) { xLoginPending = null; $("x-login-note").textContent = errorMessage(error); } }
+ finally { if (version === xLoginVersion) { xLoginBusy = false; renderXLogin(); await refresh(true); } }
 }
 $("x-login-form").addEventListener("submit", (event) => {
  event.preventDefault();

@@ -480,3 +480,71 @@ func TestProxyHostRules(t *testing.T) {
 		t.Fatal("zoned literal accepted")
 	}
 }
+
+func TestBrowserGatewayConnect(t *testing.T) {
+	for _, host := range []string{"p.webshare.io", "gate.decodo.com"} {
+		t.Run(host, func(t *testing.T) {
+			observed := make(chan string, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				observed <- r.Method + " " + r.RequestURI + " " + r.Host
+				w.WriteHeader(403)
+			}))
+			defer server.Close()
+			f := &fakeNet{target: server.Listener.Addr().String(), answers: func(name string, n int) []netip.Addr {
+				if name == host+"." {
+					return []netip.Addr{netip.MustParseAddr("1.1.1.1")}
+				}
+				if name == "site.example" {
+					return []netip.Addr{publicV4}
+				}
+				return nil
+			}}
+			p, _ := newTestProxy(t, f, &url.URL{Scheme: "http", Host: host + ":7000"}, 10)
+			status, c := connect(t, p.URL(), "SITE.example.:443")
+			c.Close()
+			if status != 502 {
+				t.Fatalf("gateway refusal %d", status)
+			}
+			if status, _ := absolute(t, p.URL(), "http://site.example/path"); status != 502 {
+				t.Fatalf("plain refusal %d", status)
+			}
+			for _, port := range []string{"443", "80"} {
+				authority := "site.example:" + port
+				select {
+				case got := <-observed:
+					if got != "CONNECT "+authority+" "+authority {
+						t.Fatal(got)
+					}
+				default:
+					t.Fatal("missing upstream request")
+				}
+			}
+			_, dials := f.calls()
+			if strings.Join(dials, ",") != "1.1.1.1:7000,1.1.1.1:7000" {
+				t.Fatalf("unexpected local dial or fallback %v", dials)
+			}
+		})
+	}
+}
+
+func TestBrowserGatewayGuard(t *testing.T) {
+	for _, bad := range []string{"site.example", "gate.decodo.com."} {
+		f := &fakeNet{answers: func(name string, n int) []netip.Addr {
+			if name == bad {
+				return []netip.Addr{publicV4, netip.MustParseAddr("169.254.169.254")}
+			}
+			return []netip.Addr{publicV4}
+		}}
+		p, _ := newTestProxy(t, f, &url.URL{Scheme: "http", Host: "gate.decodo.com:7000"}, 10)
+		for _, addr := range []string{"site.example:443", "127.0x01:443", "93.184.215.14:443", "localhost:443", "router.local:443", "[::1]:443", "site.example:8443"} {
+			status, c := connect(t, p.URL(), addr)
+			c.Close()
+			if status != 403 {
+				t.Fatalf("accepted %q (%d)", addr, status)
+			}
+		}
+		if _, dials := f.calls(); len(dials) != 0 {
+			t.Fatal("unsafe dial")
+		}
+	}
+}

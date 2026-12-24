@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/teslashibe/scarlett-node/internal/attempts"
 	"github.com/teslashibe/scarlett-node/internal/localfs"
+	"github.com/teslashibe/scarlett-node/internal/webproxy"
 	"hash/fnv"
 	"io"
 	"net"
@@ -261,7 +262,11 @@ func Load() (Config, error) {
 				return c, err
 			}
 			c.WebEgressProxy = proxy
-		} else if raw := privateProxyFile(c.StateDir, "web-egress-proxy"); raw != "" {
+		} else if raw, readErr := readPrivateProxy(c.StateDir, "web-egress-proxy"); readErr != nil {
+			// Never silently fall back to direct web requests when the operator's
+			// previously configured proxy can no longer be read.
+			return c, errors.New("cannot read private web egress proxy")
+		} else if raw != "" {
 			proxy, err := ParseWebProxy(raw)
 			if err != nil {
 				return c, errors.New("invalid state-dir web egress proxy file; use http://[user:pass@]host:port")
@@ -581,7 +586,22 @@ func (WebProxy) GoString() string { return "config.WebProxy{}" }
 // with the port required and no path, query or fragment. Errors never repeat
 // the value, which may hold credentials.
 func ParseWebProxy(raw string) (*WebProxy, error) {
-	return parseProxy(raw, "SCARLETT_WEB_EGRESS_PROXY", false)
+	p, err := parseProxy(raw, "SCARLETT_WEB_EGRESS_PROXY", false)
+	if err != nil {
+		return nil, err
+	}
+	// Decodo's single backconnect endpoint requires user/password auth.
+	// Pass the full username through unchanged, including any location options.
+	if webproxy.Gateway(p.Host) == webproxy.Decodo && p.Port == 7000 {
+		u, err := url.Parse(raw)
+		if err != nil || u.User == nil || strings.Contains(u.User.Username(), ":") {
+			return nil, errors.New("invalid Decodo proxy credentials")
+		}
+		if password, ok := u.User.Password(); !ok || password == "" {
+			return nil, errors.New("missing Decodo proxy password")
+		}
+	}
+	return p, nil
 }
 
 func parseProxy(raw, setting string, allowSOCKS5 bool) (*WebProxy, error) {
@@ -675,24 +695,31 @@ func XEgressProxyURL(stateDir string, accountID ...string) string {
 // One trailing newline is allowed; any other line break, an oversized file,
 // a symlink or a shared file is refused. Missing or empty means no proxy.
 func privateProxyFile(stateDir, name string) string {
+	value, _ := readPrivateProxy(stateDir, name)
+	return value
+}
+
+func readPrivateProxy(stateDir, name string) (string, error) {
 	if stateDir == "" || name == "" {
-		return ""
+		return "", nil
 	}
-	path := filepath.Join(stateDir, name)
-	file, err := localfs.OpenPrivate(path)
+	file, err := localfs.OpenPrivate(filepath.Join(stateDir, name))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, 4097))
 	if err != nil || len(raw) > 4096 {
-		return ""
+		return "", errors.New("unreadable proxy file")
 	}
 	text := strings.TrimSuffix(string(raw), "\n")
-	if text == "" || strings.ContainsAny(text, "\r\n") {
-		return ""
+	if strings.ContainsAny(text, "\r\n") {
+		return "", errors.New("invalid proxy file")
 	}
-	return text
+	return text, nil
 }
 
 // URL returns the proxy as the http://[user:pass@]host:port URL the prover and
@@ -796,3 +823,6 @@ func (c Config) Enabled(kind string) bool {
 	}
 	return false
 }
+
+// ParseSocialProxy validates a private desktop proxy using the service parser.
+func ParseSocialProxy(value string) (*WebProxy, error) { return parseXProxy(value) }

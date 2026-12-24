@@ -678,3 +678,57 @@ func TestWebRunPageTooLarge(t *testing.T) {
 		t.Fatal("limits")
 	}
 }
+
+func TestWebGatewayChecksEveryHop(t *testing.T) {
+	ResetRelayHaltForTests()
+	t.Cleanup(ResetRelayHaltForTests)
+	for _, host := range []string{"p.webshare.io", "gate.decodo.com"} {
+		t.Run(host, func(t *testing.T) {
+			c := webConfig()
+			c.WebEgressProxy = &config.WebProxy{Host: host, Port: 7000, Authorization: "Basic dGVzdDp0ZXN0"}
+			answers := map[string][]netip.Addr{host + ".": addrs("1.1.1.1")}
+			for k, v := range publicAnswers {
+				answers[k] = v
+			}
+			run := runWeb(t, "web-chain", webFixtureLease(t), c, answers)
+			if run.code != "" || len(run.inputs) != 3 || len(run.asked) != 6 {
+				t.Fatalf("chain %s, inputs %d, lookups %v", run.code, len(run.inputs), run.asked)
+			}
+			for i, in := range run.inputs {
+				if !in.ProxyHostname || in.Proxy == nil || in.Proxy.Host != "1.1.1.1" || in.Proxy.Port != 7000 || in.Proxy.Authorization != c.WebEgressProxy.Authorization || run.asked[i*2+1] != host+"." || in.IP == "1.1.1.1" {
+					t.Fatalf("bad gateway at hop %d", i)
+				}
+			}
+			answers[host+"."] = addrs("1.1.1.1", "10.1.2.3")
+			run = runWeb(t, "web-final", webFixtureLease(t), c, answers)
+			if run.code != "web_proxy_failed" || len(run.inputs) != 0 {
+				t.Fatalf("unsafe gateway: %s", run.code)
+			}
+			answers["example.com"] = addrs("93.184.215.14", "::1")
+			run = runWeb(t, "web-final", webFixtureLease(t), c, answers)
+			if run.code != "web_egress_denied" || len(run.inputs) != 0 || len(run.asked) != 1 {
+				t.Fatalf("unsafe site: %s", run.code)
+			}
+		})
+	}
+}
+
+func TestWebGatewayPredial(t *testing.T) {
+	ResetRelayHaltForTests()
+	t.Cleanup(ResetRelayHaltForTests)
+	_, _, log := useWebDaemon(t, "web-final")
+	webDaemonEnabled.Store(false)
+	w := webWorkerFor(map[string][]netip.Addr{"example.com": publicAnswers["example.com"], "gate.decodo.com.": addrs("1.1.1.1")})
+	w.Config.WebEgressProxy = &config.WebProxy{Host: "gate.decodo.com", Port: 7000}
+	p := w.StartPredial(context.Background(), webOffer(t))
+	if p == nil {
+		t.Fatal("missing pre-dial")
+	}
+	defer p.Cancel()
+	lines := eventually(t, log, 1)
+	data, _ := json.Marshal(lines[0]["input"])
+	var in webHopInput
+	if json.Unmarshal(data, &in) != nil || !in.ProxyHostname || in.Proxy == nil || in.Proxy.Host != "1.1.1.1" || in.IP != "93.184.215.14" || in.Token != "" {
+		t.Fatal("unsafe pre-dial")
+	}
+}

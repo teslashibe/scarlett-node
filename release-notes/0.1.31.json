@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.31",
+  "date": "2026-12-24",
+  "title": "Web proxy support for Webshare and Decodo",
+  "highlights": [
+    "Send website names to Webshare and Decodo for web requests, redirects and browser page loads",
+    "Check the site and proxy gateway for private addresses before connecting",
+    "Stop web requests if the configured proxy file cannot be read"
+  ]
+}

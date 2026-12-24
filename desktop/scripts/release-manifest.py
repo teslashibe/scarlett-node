@@ -29,6 +29,7 @@ The new output directory receives:
   headless/   unsigned headless bundles (GitHub release assets only)
 
   release-manifest.py check-version 0.1.1
+  release-manifest.py resolve-model-api-commit
   release-manifest.py assemble --version 0.1.1 --channel stable \\
       --node-commit <GITHUB_SHA> --model-api-commit <open-agent-api v0.1.32 commit> \\
       --workflow-run https://github.com/<owner>/<repo>/actions/runs/<id>/attempts/<n> \\
@@ -45,6 +46,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import signing_identities  # noqa: E402
@@ -117,6 +119,47 @@ def read_json(path, limit=1048576):
     if path.stat().st_size > limit:
         raise ValueError('Release record is too large')
     return json.loads(path.read_text(encoding='utf-8'))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, newurl):
+        return None
+
+
+def model_api_github_json(path):
+    """Read public tag metadata from the fixed repository, without credentials."""
+    request = urllib.request.Request(
+        'https://api.github.com/repos/teslashibe/open-agent-api' + path,
+        headers={'Accept': 'application/vnd.github+json',
+                 'User-Agent': 'scarlett-node-release',
+                 'X-GitHub-Api-Version': '2022-11-28'},
+    )
+    with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+        body = response.read(65537)
+    if len(body) > 65536:
+        raise ValueError('Model API tag response exceeds the metadata limit')
+    value = json.loads(body)
+    if not isinstance(value, dict):
+        raise ValueError('Model API tag response must be an object')
+    return value
+
+
+def resolve_model_api_commit():
+    """Require the reviewed annotated release tag to name the pinned commit."""
+    tag_name = 'v' + MODEL_API_VERSION
+    ref = model_api_github_json('/git/ref/tags/' + tag_name)
+    obj = ref.get('object')
+    if (ref.get('ref') != 'refs/tags/' + tag_name or not isinstance(obj, dict)
+            or obj.get('type') != 'tag' or not isinstance(obj.get('sha'), str)
+            or not COMMIT.fullmatch(obj['sha'])):
+        raise ValueError('Model API release must have the expected annotated tag')
+    tag = model_api_github_json('/git/tags/' + obj['sha'])
+    target = tag.get('object')
+    if (tag.get('sha') != obj['sha'] or tag.get('tag') != tag_name
+            or not isinstance(target, dict) or target.get('type') != 'commit'
+            or target.get('sha') != MODEL_API_COMMIT):
+        raise ValueError('Model API release tag does not resolve to the reviewed commit')
+    return MODEL_API_COMMIT
 
 
 def app_versions():
@@ -497,6 +540,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     version = commands.add_parser('check-version', help='require the reviewed desktop version')
     version.add_argument('version')
+    commands.add_parser('resolve-model-api-commit', help='verify the pinned release tag through the GitHub API')
     build = commands.add_parser('assemble', help='verify signed outputs and write the release layout')
     build.add_argument('--version', required=True)
     build.add_argument('--channel', required=True, choices=CHANNELS)
@@ -517,6 +561,9 @@ def main(argv=None):
     history.add_argument('--version', required=True)
     history.add_argument('--output', required=True, type=Path)
     args = parser.parse_args(argv)
+    if args.command == 'resolve-model-api-commit':
+        print(resolve_model_api_commit())
+        return
     if args.command == 'check-version':
         print('Release version %s matches the reviewed desktop version and has release notes' % check_version(args.version))
         return

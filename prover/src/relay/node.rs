@@ -6,7 +6,7 @@
 //! only cryptographic act is to place its cookie and CSRF values into the one
 //! request record the verifier sealed and finish that record's tag.
 //!
-//! A web hop is the same session to the address the node checked, with
+//! A web hop is the same session to the target the node checked, with
 //! nothing hidden: the supplier sends the canonical request for the hop,
 //! still checks the opened record against it, and learns only the hop's
 //! status and next URL, never the page. A `web-browser-v1` hop's request
@@ -260,6 +260,9 @@ pub struct WebRequest {
     pub ip: String,
     pub port: u16,
     pub proxy: Option<dial::Proxy>,
+    // Set only for a supported remote gateway with a pinned public IP.
+    #[serde(default)]
+    pub proxy_hostname: bool,
     pub payload: serde_json::Value,
     /// Required for a `web-browser-v1` job and refused otherwise; `null` is
     /// refused too. Its values are never printed.
@@ -379,6 +382,12 @@ fn validate_hop(request: &WebRequest) -> Result<(Vec<u8>, IpAddr, Duration)> {
     let ip: IpAddr = request.ip.parse().ok().context("target must be an IP address literal")?;
     if !public_address(ip) {
         bail!("target address is not public");
+    }
+    if request.proxy_hostname {
+        let gateway = request.proxy.as_ref().context("hostname mode requires a web proxy")?;
+        if !matches!(gateway.scheme.as_deref(), None | Some("http")) || !gateway.host.parse::<IpAddr>().is_ok_and(public_address) {
+            bail!("hostname mode requires a checked public HTTP gateway");
+        }
     }
     if request.port != 443 {
         bail!("target port must be 443");
@@ -645,7 +654,17 @@ async fn connect_target(hop: &Hop, trace: &Trace) -> Result<TcpStream, WebError>
         .measure(Phase::XTcpConnect, async {
             for (attempt, limit) in CONNECT_ATTEMPTS.into_iter().enumerate() {
                 let until = (tokio::time::Instant::now() + limit).min(hop.deadline);
-                match tokio::time::timeout_at(until, dial::target(hop.ip, request.port, request.proxy.as_ref())).await {
+                let connect = async {
+                    if request.proxy_hostname {
+                        // validate_hop required a proxy. Never let missing configuration
+                        // turn a provider lookup into a local direct DNS dial.
+                        let proxy = request.proxy.as_ref().expect("validated gateway");
+                        dial::hostname(webpolicy::url_host(&request.url), request.port, Some(proxy)).await
+                    } else {
+                        dial::target(hop.ip, request.port, request.proxy.as_ref()).await
+                    }
+                };
+                match tokio::time::timeout_at(until, connect).await {
                     Ok(Ok(server)) => return Ok(server),
                     Ok(Err(dial::Error::Connect(error))) => {
                         return Err(WebError { class: "connect_failed", error });
@@ -1484,6 +1503,53 @@ mod tests {
             "payload": {"type":"web.fetch","proof_mode":"relay","proof_policy":"web-relay-v1","url":"https://example.com/","max_redirects":5,"max_response_bytes":67108864,"headers":vectors["default_headers"]},
             "timeout_ms": 1000
         })
+    }
+
+    #[test]
+    fn web_hostname_mode_requires_checked_gateway_and_site() {
+        let mut input = web_input();
+        input["proxy_hostname"] = true.into();
+        for proxy in [
+            serde_json::Value::Null,
+            serde_json::json!({"host":"gate.decodo.com","port":7000}),
+            serde_json::json!({"host":"127.0.0.1","port":7000}),
+            serde_json::json!({"host":"::ffff:10.1.2.3","port":7000}),
+            serde_json::json!({"host":"1.1.1.1","port":7000,"scheme":"socks5"}),
+        ] {
+            input["proxy"] = proxy;
+            assert!(validate_hop(&serde_json::from_value(input.clone()).unwrap()).is_err());
+        }
+        input["proxy"] = serde_json::json!({"host":"1.1.1.1","port":7000});
+        assert!(validate_hop(&serde_json::from_value(input.clone()).unwrap()).is_ok());
+        input["ip"] = "169.254.169.254".into();
+        assert!(validate_hop(&serde_json::from_value(input).unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn web_gateway_uses_the_canonical_redirect_name_on_the_wire() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut input = web_input();
+        input["hop"] = 1.into();
+        input["url"] = "https://cdn.example.net/page?q=private".into();
+        input["proxy_hostname"] = true.into();
+        input["proxy"] = serde_json::json!({"host":"1.1.1.1","port":proxy.local_addr().unwrap().port()});
+        let mut hop = Hop::prepare(serde_json::from_value(input).unwrap()).ok().unwrap();
+        // Redirect the already validated proxy socket to the loopback fixture.
+        hop.request.proxy.as_mut().unwrap().host = "127.0.0.1".into();
+        let listen = async {
+            let (mut socket, _) = proxy.accept().await.unwrap();
+            let mut reply = BufReader::new(&mut socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(reply.read_line(&mut head).await.unwrap() > 0);
+            }
+            assert_eq!(head, "CONNECT cdn.example.net:443 HTTP/1.1\r\nHost: cdn.example.net:443\r\n\r\n");
+            socket.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await.unwrap();
+        };
+        let trace = Trace::new();
+        let ((), result) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(listen, connect_target(&hop, &trace)) }).await.unwrap();
+        assert_eq!(result.unwrap_err().class, "proxy_failed");
     }
 
     async fn web_class(input: &serde_json::Value) -> (&'static str, String) {

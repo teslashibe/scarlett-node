@@ -6,14 +6,16 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/teslashibe/scarlett-node/internal/webproxy"
 )
 
 // A web job dials whatever host a buyer names, from the operator's own network.
 // The egress guard is what keeps that to the public internet: every address a
-// hop host resolves to must pass, and the prover then dials exactly the checked
-// address (directly, or as the CONNECT target of the local proxy), so a second
-// DNS answer can never redirect the connection. Go is authoritative here; the
-// prover's own address check is only a backstop.
+// hop host resolves to must pass. Direct and custom-proxy connections pin
+// that address. For a supported remote gateway we also check and pin the
+// gateway itself, the only local socket. The provider must enforce public
+// destinations when it resolves the name remotely. The prover checks the input again.
 
 var deniedWebIPv4 = prefixes(
 	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
@@ -283,23 +285,5 @@ func (g *WebEgress) Allowed(ctx context.Context, addr netip.Addr) bool {
 // first IPv4 address, else the first IPv6 address. Any denied address refuses
 // the hop, so a host cannot mix a public answer with a private one.
 func (g *WebEgress) pickWebAddr(ctx context.Context, addrs []netip.Addr) (netip.Addr, bool) {
-	if len(addrs) == 0 {
-		return netip.Addr{}, false
-	}
-	var v4, v6 netip.Addr
-	for _, a := range addrs {
-		if !g.Allowed(ctx, a) {
-			return netip.Addr{}, false
-		}
-		a = a.Unmap()
-		if a.Is4() && !v4.IsValid() {
-			v4 = a
-		} else if a.Is6() && !v6.IsValid() {
-			v6 = a
-		}
-	}
-	if v4.IsValid() {
-		return v4, true
-	}
-	return v6, v6.IsValid()
+	return webproxy.Pick(ctx, g, addrs)
 }

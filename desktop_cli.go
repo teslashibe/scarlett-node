@@ -26,6 +26,12 @@ import (
 // Desktop helpers have no coordinator calls except explicit run. The renderer
 // cannot supply their binary paths; its native bridge selects bundled sidecars.
 func desktopCommand(args []string, owner io.Reader, out io.Writer) error {
+	if len(args) == 1 && args[0] == "connections" {
+		return desktopConnections(owner, out)
+	}
+	if len(args) == 1 && args[0] == "reddit-login" {
+		return redditWindowLoginCommand(owner, out)
+	}
 	if len(args) == 1 && args[0] == "x-login" {
 		return xLoginCommand(owner, out)
 	}
