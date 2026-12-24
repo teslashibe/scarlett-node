@@ -107,7 +107,7 @@ func echoServer(t *testing.T) string {
 func newTestProxy(t *testing.T, f *fakeNet, upstream *url.URL, tunnels int) (*egressProxy, *ProxyStats) {
 	t.Helper()
 	stats := &ProxyStats{}
-	p, err := newEgressProxy(testGuard{}, f.resolve, upstream, "", tunnels, stats)
+	p, err := newEgressProxy(testGuard{}, f.resolve, upstream, "", nil, "", tunnels, stats)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,5 +546,46 @@ func TestBrowserGatewayGuard(t *testing.T) {
 		if _, dials := f.calls(); len(dials) != 0 {
 			t.Fatal("unsafe dial")
 		}
+	}
+}
+
+func TestBrowserGatewayPair(t *testing.T) {
+	seen := make(chan string, 6)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.RequestURI + " " + r.Header.Get("Proxy-Authorization")
+		w.WriteHeader(403)
+	}))
+	defer srv.Close()
+	f := &fakeNet{target: srv.Listener.Addr().String(), answers: func(host string, n int) []netip.Addr {
+		switch host {
+		case "p.webshare.io.":
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}
+		case "gate.decodo.com.":
+			return []netip.Addr{netip.MustParseAddr("8.8.8.8")}
+		}
+		return []netip.Addr{publicV4}
+	}}
+	first := &url.URL{Scheme: "http", Host: "p.webshare.io:80"}
+	second := &url.URL{Scheme: "http", Host: "gate.decodo.com:7000"}
+	p, err := newEgressProxy(testGuard{}, f.resolve, first, "Basic first", second, "Basic second", 10, &ProxyStats{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.dial = f.dial
+	defer p.Close()
+	for _, host := range []string{"site.example", "www.site.example", "another.example"} {
+		status, c := connect(t, p.URL(), host+":443")
+		c.Close()
+		auth := "Basic second"
+		if host == "another.example" {
+			auth = "Basic first"
+		}
+		if status != 502 || len(seen) != 1 || <-seen != host+":443 "+auth {
+			t.Fatal("wrong authorization or fallback for", host)
+		}
+	}
+	_, dials := f.calls()
+	if strings.Join(dials, ",") != "8.8.8.8:7000,8.8.8.8:7000,1.1.1.1:80" {
+		t.Fatal("wrong proxy destination")
 	}
 }

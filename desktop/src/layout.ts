@@ -78,10 +78,10 @@ export const layout = `
  </div></section>
  <section data-view="routes" class="page" hidden><div class="inner">
  <div class="group"><div class="spread"><h2>Proxy settings</h2><button id="reload-routes" class="btn">${icon("reset",14)}Refresh</button></div>
- <p class="gap">Each cell pairs a local ID with its sticky session number. Different numbers can share an exit IP.</p>
+ <p class="gap">Choose Webshare, Decodo or both for each source</p>
  <p class="space small" id="route-status" role="status"></p>
  <div id="route-shared" class="callout space warn" hidden><div class="spread wrap"><span id="route-shared-note"></span><button class="btn" id="review-routes">Review shared routes</button></div></div>
- <div id="route-current" class="callout space"></div></div><div id="route-boards"></div>
+ <div id="route-current" hidden class="callout space"></div></div><div id="route-boards"></div>
  </div></section>
  <section data-view="activity" class="page" hidden><div class="inner">
  <div class="group"><h2>Activity</h2><p id="work" class="muted"></p><p id="x-proofs" hidden></p>
@@ -171,7 +171,7 @@ export const layout = `
           </form>
         </details>
         <details id="reddit-panel" class="connection">
-          <summary aria-label="Sign in to Reddit"><span class="provider-mark" aria-hidden="true">${logo("r")}</span><span>Sign in to Reddit<span class="method-note">Open Chrome through Webshare or paste a saved session</span></span></summary>
+          <summary aria-label="Sign in to Reddit"><span class="provider-mark" aria-hidden="true">${logo("r")}</span><span>Sign in to Reddit<span class="method-note">Open Chrome through your proxy or paste a saved session</span></span></summary>
           <form id="reddit-form" class="connection-body">
             <div id="reddit-reconnect" class="reimport" hidden><strong id="reddit-reconnect-title"></strong><p>Sign in to the same Reddit account to keep its route, local ID and job limit.</p><button id="reddit-reconnect-cancel" type="button" class="quiet">Cancel reconnect</button></div>
             <label>Local Reddit account ID<input id="reddit-id" autocomplete="off" pattern="[a-z0-9_-]{1,32}" maxlength="32" placeholder="r01" required></label><p class="route-hint" id="reddit-hint"></p><input id="reddit-capacity" type="hidden" value="1">
@@ -228,10 +228,21 @@ export const layout = `
 <dialog id="proxy-dialog" aria-labelledby="proxy-title">
  <div class="spread dialoghead"><h2 id="proxy-title">Connection</h2><button class="iconbtn" id="proxy-close" aria-label="Close">${icon("close")}</button></div>
  <form class="dialogbody" id="proxy-form">
- <p id="proxy-help"></p>
- <label class="field">Connection<select id="route-type"><option value="proxy">Replace proxy</option><option value="direct">Use direct connection</option></select></label>
- <label class="field" id="region-label">Webshare location<select id="region"><option value="keep">As supplied in the URL</option><option value="gb">United Kingdom (GB)</option></select></label>
- <label class="field" id="endpoint-label">Proxy URL<input type="password" id="endpoint" autocomplete="off" spellcheck="false" required maxlength="4096"></label>
+ <label class="field">Provider<select id="route-type">
+   <option value="webshare">Webshare</option><option value="decodo">Decodo</option>
+   <option value="both">Webshare + Decodo</option><option id="custom-proxy" value="custom">Custom HTTP proxy</option>
+   <option value="direct">Direct connection</option>
+ </select></label>
+ <p id="proxy-help" class="small"></p>
+ <div id="webshare-fields" class="gateway-fields">
+  <label class="line" id="keep-webshare-label"><input id="keep-webshare" type="checkbox">Use saved Webshare connection</label>
+  <label class="field" id="endpoint-label"><span id="endpoint-title">Webshare URL</span><input type="password" id="endpoint" autocomplete="off" spellcheck="false" required maxlength="4096" placeholder="http://username:password@p.webshare.io:80"></label>
+  <label class="field" id="region-label">Webshare location<select id="region"><option value="keep">As supplied in the URL</option><option value="gb">United Kingdom (GB)</option></select></label>
+ </div>
+ <div id="decodo-fields" class="gateway-fields">
+  <label class="line" id="keep-decodo-label"><input id="keep-decodo" type="checkbox">Use saved Decodo connection</label>
+  <label class="field" id="decodo-label">Decodo URL<input type="password" id="decodo-endpoint" autocomplete="off" spellcheck="false" required maxlength="4096" placeholder="http://user-name:password@gate.decodo.com:7000"></label>
+ </div>
  <div class="callout space" id="proxy-feedback" role="status">Preview the change before saving.</div>
  <div class="actions space"><button id="proxy-preview" class="btn" type="submit">Preview</button><button type="button" class="btn primary" id="proxy-save" disabled>Save route</button></div>
  </form>

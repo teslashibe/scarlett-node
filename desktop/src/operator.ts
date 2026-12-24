@@ -230,7 +230,7 @@ export function setupOperator(controls: Controls) {
    <div class="block">
     <div class="spread"><h3>Connection</h3><button id="detail-route" class="link">View routes ${icon("arrow", 13)}</button></div>
     <div class="detailrow spread"><span>${routeSource(route)}</span><span class="mono">${routeText(route)}</span></div>
-    ${route?.kind === "webshare" ? `<p class="muted">Webshare${route.uk ? " · United Kingdom" : ""}</p>` : ""}
+    ${route?.kind === "decodo" ? '<p class="muted">Decodo</p>' : route?.kind === "webshare" ? `<p class="muted">Webshare${route.uk ? " · United Kingdom" : ""}</p>` : ""}
     ${route?.conflict ? `<p class="gold">Shares a session with ${escape(route.conflict)}</p>` : ""}
    </div>
    <div class="block"><h3>Recent reads</h3>

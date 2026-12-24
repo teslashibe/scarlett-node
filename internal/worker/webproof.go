@@ -71,6 +71,15 @@ func (w Web) setWebProxy(ctx context.Context, in *webHopInput) bool {
 	if p == nil {
 		return true
 	}
+	if p.Second != nil {
+		canonical, site, err := canonicalWebURL(in.URL)
+		if err != nil || canonical != in.URL {
+			return false
+		}
+		if webproxy.UseSecond(site) {
+			p = p.Second
+		}
+	}
 	host := p.Host
 	if gateway := webproxy.Gateway(host); gateway != "" {
 		lookup, cancel := context.WithTimeout(ctx, webLookupLimit)

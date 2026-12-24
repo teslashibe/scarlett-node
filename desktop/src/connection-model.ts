@@ -7,6 +7,7 @@ export type Route = {
   number: number;
   uk: boolean;
   kind: string;
+  second?: string;
   override: boolean;
   saved: boolean;
   conflict: string;
@@ -19,7 +20,7 @@ export type Request =
   | { action: "reddit_finish"; id: string }
   | { action: "discard"; batch: number }
   | { action: "import" | "repair"; batch: number; index: number }
-  | { action: "preview" | "save"; service: Service; endpoint: string; direct: boolean; uk: boolean };
+  | { action: "preview" | "save"; service: Service; endpoint: string; second?: string; keep?: string; keepSecond?: string; direct: boolean; uk: boolean };
 export function provider(s: string) {
   return s === "reddit_read" ? "Reddit" : s === "x_read" ? "X" : s === "web" ? "Web pages" : "Unknown";
 }
@@ -33,7 +34,7 @@ export function webshareEndpoint(raw: string) {
 export function routeText(r?: Route) {
   if (!r) return "Unknown";
   if (r.kind === "unknown") return "Unknown";
-  if (r.kind === "decodo" && r.service === "web") return "Decodo";
+  if (r.kind === "decodo") return "Decodo";
   return r.kind === "webshare"
     ? "WS " + (r.number || "Rotate")
     : r.kind === "direct"
@@ -42,7 +43,21 @@ export function routeText(r?: Route) {
         ? "Proxy"
         : "Unknown";
 }
+export function providerName(kind?: string) {
+  switch (kind) {
+    case "webshare": return "Webshare";
+    case "decodo": return "Decodo";
+    case "direct": return "Direct";
+    case "custom": return "Custom proxy";
+    default: return "Unknown";
+  }
+}
+export function providerOrder(mode: string, base?: Route) {
+  if (mode === "both") return base?.kind === "decodo" ? ["decodo", "webshare"] : ["webshare", "decodo"];
+  return mode === "direct" ? [] : [mode];
+}
 export function routeDescription(r?: Route) {
+  if (r?.second) return providerName(r.kind) + " + " + providerName(r.second);
   if (r?.kind !== "webshare") return routeText(r);
   const location = r.uk ? " · United Kingdom" : "";
   const assignment = r.number ? "Session " + r.number : r.service === "web" ? "Hostname" : "Rotating";

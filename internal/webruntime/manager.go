@@ -63,6 +63,8 @@ type Config struct {
 	// UpstreamAuthorization is its Proxy-Authorization value, as config.WebProxy
 	// holds it; userinfo in UpstreamProxy is used when this is empty.
 	UpstreamAuthorization string
+	SecondProxy           *url.URL
+	SecondAuthorization   string
 	// Capacity is browser pages at once, 1–4; 0 picks 1 below 16 GiB of
 	// physical memory and 2 otherwise.
 	Capacity int
@@ -1130,7 +1132,7 @@ func (m *Manager) startHelper(ctx context.Context) (*helper, error) {
 			m.cleanup(h)
 		}
 	}()
-	if h.proxy, err = newEgressProxy(m.cfg.Guard, m.cfg.Resolver, m.cfg.UpstreamProxy, m.cfg.UpstreamAuthorization, 32*capacity+16, &m.stats); err != nil {
+	if h.proxy, err = newEgressProxy(m.cfg.Guard, m.cfg.Resolver, m.cfg.UpstreamProxy, m.cfg.UpstreamAuthorization, m.cfg.SecondProxy, m.cfg.SecondAuthorization, 32*capacity+16, &m.stats); err != nil {
 		return nil, errors.New("egress proxy unavailable")
 	}
 	if h.deny, err = newDenyListener(&m.stats); err != nil {

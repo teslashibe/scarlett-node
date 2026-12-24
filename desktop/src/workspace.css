@@ -1399,3 +1399,21 @@ textarea {
 #reddit-window-note:empty {
   display: none;
 }
+
+#route-status:empty { display: none; }
+.provider-tag {
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--edge);
+  background: var(--inset);
+  border-radius: 6px;
+  padding: 3px 8px;
+}
+.assignment-list { margin-top: 12px; }
+.assignment-list summary { color: var(--muted); font-size: 13px; cursor: pointer; }
+.assignment-list summary:hover { color: var(--text); }
+.gateway-fields { margin-top: 16px; }
+.gateway-fields .line { font-size: 13px; }
+#proxy-dialog input::placeholder { font-size: 12px; }
+#proxy-dialog .field { margin-top: 12px; }
+#proxy-dialog .dialogbody { max-height: 74vh; overflow-y: auto; }

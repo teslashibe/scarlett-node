@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "version": "0.1.31",
   "date": "2026-12-24",
-  "title": "Web proxy support for Webshare and Decodo",
+  "title": "Choose proxies for Web pages, X and Reddit",
   "highlights": [
-    "Send website names to Webshare and Decodo for web requests, redirects and browser page loads",
-    "Check the site and proxy gateway for private addresses before connecting",
-    "Stop web requests if the configured proxy file cannot be read"
+    "Use Webshare, Decodo or both for each source and preview account assignments before saving",
+    "Send website names to Webshare and Decodo while checking website and gateway addresses for private networks",
+    "Keep saved connections when adding another provider or changing the other one"
   ]
 }

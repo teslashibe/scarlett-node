@@ -23,18 +23,22 @@ import (
 // Only the native picker supplies paths. All requests, including proxy values,
 // use bounded stdin. No helper error includes file contents, names or endpoints.
 type connectionRequest struct {
-	Op       string   `json:"op"`
-	Service  string   `json:"service,omitempty"`
-	Endpoint string   `json:"endpoint,omitempty"`
-	UK       bool     `json:"uk,omitempty"`
-	Direct   bool     `json:"direct,omitempty"`
-	Paths    []string `json:"paths,omitempty"`
-	ID       string   `json:"id,omitempty"`
-	Stamp    string   `json:"stamp,omitempty"`
+	Op         string   `json:"op"`
+	Service    string   `json:"service,omitempty"`
+	Second     string   `json:"second,omitempty"`
+	Keep       string   `json:"keep,omitempty"`
+	KeepSecond string   `json:"keepSecond,omitempty"`
+	Endpoint   string   `json:"endpoint,omitempty"`
+	UK         bool     `json:"uk,omitempty"`
+	Direct     bool     `json:"direct,omitempty"`
+	Paths      []string `json:"paths,omitempty"`
+	ID         string   `json:"id,omitempty"`
+	Stamp      string   `json:"stamp,omitempty"`
 }
 type routeRow struct {
 	Service  string `json:"service"`
 	ID       string `json:"id"`
+	Second   string `json:"second,omitempty"`
 	Kind     string `json:"kind"`
 	UK       bool   `json:"uk"`
 	Number   int    `json:"number"`
@@ -97,8 +101,14 @@ func describeRoute(s, id string, p *config.WebProxy, override bool) routeRow {
 		return r
 	}
 	r.Kind = "custom"
-	if s == "web" && webproxy.Gateway(p.Host) == webproxy.Decodo {
+	if (s == "web" || p.Port == 7000) && webproxy.Gateway(p.Host) == webproxy.Decodo {
 		r.Kind = "decodo"
+		if u, err := url.Parse(p.URL()); err == nil && u.User != nil {
+			name := strings.ToLower(u.User.Username())
+			if strings.Contains(name, "-session-") {
+				r.key = "decodo/" + name
+			}
+		}
 		return r
 	}
 	if webproxy.Gateway(p.Host) != webproxy.Webshare {
@@ -165,30 +175,103 @@ func (b *routeBook) reserve(r routeRow) {
 		}
 	}
 }
-func proxyFor(s, raw string) (*config.WebProxy, error) {
-	if raw == "" {
-		return nil, nil
+func validDesktopProxy(service string, p *config.WebProxy) bool {
+	if p == nil || service == "web" {
+		return true
 	}
-	if len(raw) > 4096 || strings.ContainsAny(raw, "\r\n\x00") {
-		return nil, errConnection
+	switch webproxy.Gateway(p.Host) {
+	case webproxy.Webshare:
+		base := *p
+		base.Second = nil
+		p = &base
+		return describeRoute(service, "", p.ForAccount("x01"), false).Number > 0 && describeRoute(service, "", p.ForAccount("x100"), false).Number > 0
+	case webproxy.Decodo:
+		u, err := url.Parse(p.URL())
+		if err != nil || u.User == nil || p.Port != 7000 {
+			return false
+		}
+		user := strings.ToLower(u.User.Username())
+		return strings.HasPrefix(user, "user-") && len(user) > 5 && !strings.Contains(user, "-session-") && !strings.Contains(user, "-sessionduration-")
 	}
-	if s == "web" {
-		return config.ParseWebProxy(raw)
-	}
-	return config.ParseSocialProxy(raw)
+	return false
 }
+
+// Only a provider name crosses the bridge when retaining a private URL.
+func (q *connectionRequest) prepare(dir string) bool {
+	name := proxyNames[q.Service]
+	if name == "" {
+		return false
+	}
+	if q.Direct {
+		return q.Endpoint == "" && q.Second == "" && !q.UK && q.Keep == "" && q.KeepSecond == ""
+	}
+	if q.Keep != "" || q.KeepSecond != "" {
+		first, second, err := config.ReadProxyPair(dir, name)
+		if err != nil {
+			return false
+		}
+		current, err := config.ProxyPair(q.Service, first, second)
+		if err != nil || current == nil {
+			return false
+		}
+		retain := func(kind string, value *string) bool {
+			if kind == "" {
+				return true
+			}
+			if *value != "" || (kind != "decodo" && kind != "webshare") {
+				return false
+			}
+			if describeRoute(q.Service, "", current, false).Kind == kind {
+				*value = first
+				return true
+			}
+			if current.Second != nil && describeRoute(q.Service, "", current.Second, false).Kind == kind {
+				*value = second
+				return true
+			}
+			return false
+		}
+		if !retain(q.Keep, &q.Endpoint) || !retain(q.KeepSecond, &q.Second) {
+			return false
+		}
+	}
+	if q.Endpoint == "" {
+		return false
+	}
+	p, err := config.ProxyPair(q.Service, q.Endpoint, q.Second)
+	if err != nil || p == nil {
+		return false
+	}
+	if q.UK {
+		if webproxy.Gateway(p.Host) == webproxy.Webshare && q.Keep == "" {
+			q.Endpoint, err = ukEndpoint(p)
+		} else if p.Second != nil && q.KeepSecond == "" {
+			q.Second, err = ukEndpoint(p.Second)
+		} else {
+			return false
+		}
+		if err != nil {
+			return false
+		}
+		p, err = config.ProxyPair(q.Service, q.Endpoint, q.Second)
+		if err != nil {
+			return false
+		}
+	}
+	return validDesktopProxy(q.Service, p) && validDesktopProxy(q.Service, p.Second)
+}
+
 func loadRoutes(dir string, reg accountFile, q connectionRequest) (*routeBook, error) {
 	b := &routeBook{map[string]*config.WebProxy{}, map[string]routeRow{}, map[string]int{}, map[string]string{}, map[[32]byte]bool{}}
 	for service, name := range proxyNames {
-		raw, err := readLocalFile(filepath.Join(dir, name), 4096)
-		if err != nil && !os.IsNotExist(err) {
+		value, second, err := config.ReadProxyPair(dir, name)
+		if err != nil {
 			return nil, errConnection
 		}
-		value := strings.TrimSuffix(string(raw), "\n")
 		if q.Service == service && (q.Op == "preview" || q.Op == "save") {
-			value = q.Endpoint
+			value, second = q.Endpoint, q.Second
 		}
-		b.bases[service], err = proxyFor(service, value)
+		b.bases[service], err = config.ProxyPair(service, value, second)
 		if err != nil {
 			return nil, errConnection
 		}
@@ -196,6 +279,11 @@ func loadRoutes(dir string, reg accountFile, q connectionRequest) (*routeBook, e
 	// A sticky web route reserves its number too. Rotating requests have no fixed number.
 	if web := b.route("web", "", ""); web.key != "" {
 		b.owners[web.key] = "web/pages"
+	}
+	if base := b.bases["web"]; base != nil && base.Second != nil {
+		if r := describeRoute("web", "", base.Second, false); r.key != "" {
+			b.owners[r.key] = "web/pages"
+		}
 	}
 	for _, a := range reg.Accounts {
 		if !sessionAccountService(a.Service) {
@@ -241,6 +329,11 @@ func (b *routeBook) rows(reg accountFile) []routeRow {
 	for _, a := range reg.Accounts {
 		if r, ok := b.saved[routeIndex(a.Service, a.ID)]; ok {
 			out = append(out, r)
+		}
+	}
+	for i, r := range out {
+		if base := b.bases[r.Service]; r.ID == "" && base != nil && base.Second != nil {
+			out[i].Second = describeRoute(r.Service, "", base.Second, false).Kind
 		}
 	}
 	return out
@@ -320,6 +413,9 @@ func planImport(b *routeBook, path, id string) (importRow, []byte) {
 	sum := sha256.New()
 	sum.Write(raw)
 	fmt.Fprintf(sum, "\000%s\000%s\000%s", s, row.Route.ID, b.bases[s].URL())
+	if p := b.bases[s]; p != nil && p.Second != nil {
+		fmt.Fprintf(sum, "\000%s", p.Second.URL())
+	}
 	row.Stamp = fmt.Sprintf("%x", sum.Sum(nil))
 	b.tokens[key] = true
 	b.reserve(row.Route)
@@ -367,28 +463,11 @@ func connectionCommandWithVerifier(input io.Reader, out io.Writer, connect func(
 	report := connectionReport{Result: "ok"}
 	send := func(status string) error { report.Result = status; return json.NewEncoder(out).Encode(report) }
 	if q.Op == "preview" || q.Op == "save" {
-		if proxyNames[q.Service] == "" || q.Direct != (q.Endpoint == "") {
+		if !q.prepare(dir) {
 			return send("invalid")
 		}
-		p, e := proxyFor(q.Service, q.Endpoint)
-		if e != nil {
-			return send("invalid")
-		}
-		if q.UK {
-			q.Endpoint, e = ukEndpoint(p)
-			if e != nil {
-				return send("invalid")
-			}
-			p, e = proxyFor(q.Service, q.Endpoint)
-			if e != nil {
-				return send("invalid")
-			}
-		}
-		if p != nil && q.Service != "web" {
-			if p.Host != "p.webshare.io" || describeRoute(q.Service, "", p.ForAccount("x01"), false).Kind != "webshare" || describeRoute(q.Service, "", p.ForAccount("x100"), false).Kind != "webshare" {
-				return send("invalid")
-			}
-		}
+	} else if q.Second != "" || q.Keep != "" || q.KeepSecond != "" {
+		return send("invalid")
 	}
 	b, err := loadRoutes(dir, reg, q)
 	if err != nil {
@@ -402,13 +481,13 @@ func connectionCommandWithVerifier(input io.Reader, out io.Writer, connect func(
 		// Include current assignments and the proposal. Refuse stale confirmation.
 		digest := sha256.New()
 		for _, s := range []string{"x_read", "reddit_read", "web"} {
-			previous, e := readLocalFile(filepath.Join(dir, proxyNames[s]), 4096)
-			if e != nil && !os.IsNotExist(e) {
+			first, second, e := config.ReadProxyPair(dir, proxyNames[s])
+			if e != nil {
 				return errConnection
 			}
-			fmt.Fprintf(digest, "%q", previous)
+			fmt.Fprintf(digest, "%q%q", first, second)
 		}
-		fmt.Fprintf(digest, "%q%q", q.Service, q.Endpoint)
+		fmt.Fprintf(digest, "%q%q%q", q.Service, q.Endpoint, q.Second)
 		if json.NewEncoder(digest).Encode(report.Routes) != nil {
 			return errConnection
 		}
@@ -438,7 +517,7 @@ func connectionCommandWithVerifier(input io.Reader, out io.Writer, connect func(
 				return send("running")
 			}
 			defer run.Close()
-			if localfs.WriteAtomic(filepath.Join(dir, proxyNames[q.Service]), []byte(q.Endpoint), true) != nil {
+			if config.WriteProxyPair(dir, proxyNames[q.Service], q.Endpoint, q.Second) != nil {
 				return errConnection
 			}
 		}

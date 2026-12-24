@@ -102,6 +102,8 @@ type egressProxy struct {
 	dial         func(ctx context.Context, network, address string) (net.Conn, error)
 	upstream     *url.URL
 	upstreamAuth string
+	second       *url.URL
+	secondAuth   string
 	slots        chan struct{}
 	refusals     chan struct{}
 	stats        *ProxyStats
@@ -116,7 +118,10 @@ func defaultResolver(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func newEgressProxy(guard EgressGuard, resolve func(context.Context, string) ([]netip.Addr, error), upstream *url.URL, upstreamAuth string, tunnels int, stats *ProxyStats) (*egressProxy, error) {
+func newEgressProxy(guard EgressGuard, resolve func(context.Context, string) ([]netip.Addr, error), upstream *url.URL, upstreamAuth string, second *url.URL, secondAuth string, tunnels int, stats *ProxyStats) (*egressProxy, error) {
+	if second != nil && (upstream == nil || webproxy.Gateway(second.Hostname()) == "" || webproxy.Gateway(upstream.Hostname()) == "" || webproxy.Gateway(upstream.Hostname()) == webproxy.Gateway(second.Hostname())) {
+		return nil, errors.New("invalid web gateways")
+	}
 	if guard == nil {
 		return nil, errors.New("egress guard required")
 	}
@@ -129,7 +134,7 @@ func newEgressProxy(guard EgressGuard, resolve func(context.Context, string) ([]
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	dialer := &net.Dialer{Timeout: proxyDialLimit}
-	p := &egressProxy{ln: ln, guard: guard, resolve: resolve, dial: dialer.DialContext, upstream: upstream, upstreamAuth: upstreamAuth,
+	p := &egressProxy{ln: ln, guard: guard, resolve: resolve, dial: dialer.DialContext, upstream: upstream, upstreamAuth: upstreamAuth, second: second, secondAuth: secondAuth,
 		slots: make(chan struct{}, tunnels), refusals: make(chan struct{}, proxyRefusals), stats: stats, ctx: ctx, cancel: cancel, conns: map[net.Conn]struct{}{}}
 	if upstream != nil && upstream.User != nil && upstreamAuth == "" {
 		password, _ := upstream.User.Password()
@@ -305,13 +310,17 @@ func (p *egressProxy) handle(conn net.Conn) {
 
 // socket is the local dial address. authority is the CONNECT destination
 // (empty for direct dials). No unvalidated request header reaches CONNECT.
-type checkedRoute struct{ socket, authority string }
+type checkedRoute struct{ socket, authority, auth string }
 
 func (p *egressProxy) route(host, port string) (checkedRoute, int) {
 	name, literal, ok := proxyHost(host)
 	var gateway string
-	if p.upstream != nil {
-		gateway = webproxy.Gateway(p.upstream.Hostname())
+	upstream, auth := p.upstream, p.upstreamAuth
+	if p.second != nil && webproxy.UseSecond(name) {
+		upstream, auth = p.second, p.secondAuth
+	}
+	if upstream != nil {
+		gateway = webproxy.Gateway(upstream.Hostname())
 	}
 	if !ok || gateway != "" && name == "" {
 		p.stats.RefusedName.Add(1)
@@ -322,11 +331,11 @@ func (p *egressProxy) route(host, port string) (checkedRoute, int) {
 		return checkedRoute{}, status
 	}
 	dest := net.JoinHostPort(addr.String(), port)
-	if p.upstream == nil {
+	if upstream == nil {
 		return checkedRoute{socket: dest}, 0
 	}
 	if gateway == "" {
-		return checkedRoute{socket: p.upstream.Host, authority: dest}, 0
+		return checkedRoute{socket: upstream.Host, authority: dest, auth: auth}, 0
 	}
 	// Both lookups must pass the same guard. Dial only the pinned public
 	// gateway IP. The provider resolves the destination on its own network.
@@ -334,7 +343,7 @@ func (p *egressProxy) route(host, port string) (checkedRoute, int) {
 	if status != 0 {
 		return checkedRoute{}, status
 	}
-	return checkedRoute{socket: net.JoinHostPort(remote.String(), p.upstream.Port()), authority: net.JoinHostPort(name, port)}, 0
+	return checkedRoute{socket: net.JoinHostPort(remote.String(), upstream.Port()), authority: net.JoinHostPort(name, port), auth: auth}, 0
 }
 
 func (p *egressProxy) check(name string, literal netip.Addr) (netip.Addr, int) {
@@ -365,8 +374,8 @@ func (p *egressProxy) dialChecked(ctx context.Context, target checkedRoute) (net
 	}
 	_ = conn.SetDeadline(time.Now().Add(proxyDialLimit))
 	head := "CONNECT " + target.authority + " HTTP/1.1\r\nHost: " + target.authority + "\r\n"
-	if p.upstreamAuth != "" {
-		head += "Proxy-Authorization: " + p.upstreamAuth + "\r\n"
+	if target.auth != "" {
+		head += "Proxy-Authorization: " + target.auth + "\r\n"
 	}
 	if _, err = io.WriteString(conn, head+"\r\n"); err != nil {
 		conn.Close()

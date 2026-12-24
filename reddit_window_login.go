@@ -73,7 +73,7 @@ func redditTarget(dir, id string, reconnect bool) (redditLoginTarget, string) {
 		return target, "full"
 	}
 	r := routes.route("reddit_read", id, target.override)
-	if r.Kind != "webshare" || r.Number == 0 {
+	if r.Kind != "decodo" && (r.Kind != "webshare" || r.Number == 0) {
 		return target, "route_unavailable"
 	}
 	if !reconnect && r.Conflict != "" {

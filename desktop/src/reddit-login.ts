@@ -3,8 +3,8 @@ import { $ } from "./connections.ts";
 import { errorMessage } from "./model.ts";
 
 const errors: Record<string, string> = {
-  route_unavailable: "Choose a numbered Webshare route for Reddit before opening Chrome.",
-  route_conflict: "Another account uses this Webshare session. Choose a different local ID.",
+  route_unavailable: "Configure Webshare or Decodo for Reddit before opening Chrome.",
+  route_conflict: "Another account uses this proxy session. Choose a different local ID.",
   account_changed: "The account or route changed. Check the local ID and reopen sign-in.",
   full: "You already have 32 Reddit accounts on this device.",
   duplicate_account: "This Reddit account is already connected. Select it in All accounts to reconnect.",
@@ -12,7 +12,7 @@ const errors: Record<string, string> = {
   verification_failed: "Reddit couldn’t verify this session. Check the route and try signing in again.",
   restart_login: "The browser closed or sign-in expired. Start again to open a new window.",
   runtime_unavailable:
-    "Couldn’t open Reddit in Chrome. Check that Chrome is installed and the assigned Webshare route works.",
+    "Couldn’t open Reddit in Chrome. Check that Chrome is installed and the assigned proxy works.",
   login_busy: "Finish or cancel the other sign-in first.",
   invalid_input: "Check the local ID and try again.",
 };
@@ -72,10 +72,10 @@ export function setupRedditLogin(options: {
       if (account || !field.reportValidity()) return;
       account = reconnect ?? field.value.trim();
       expiry = window.setTimeout(() => void discard(true), 300000);
-      render("opening", "Opening Reddit through your assigned Webshare session");
+      render("opening", "Opening Reddit through your assigned proxy");
     } else {
       if (!account || finish.disabled) return;
-      render("checking", "Verifying your Reddit account through Webshare");
+      render("checking", "Verifying your Reddit account through your proxy");
     }
     const id = account;
     const version = ++generation;

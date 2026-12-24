@@ -22,12 +22,24 @@ pub enum Action {
     Preview {
         service: String,
         endpoint: String,
+        #[serde(default)]
+        second: String,
+        #[serde(default)]
+        keep: String,
+        #[serde(default, rename = "keepSecond")]
+        keep_second: String,
         direct: bool,
         uk: bool,
     },
     Save {
         service: String,
         endpoint: String,
+        #[serde(default)]
+        second: String,
+        #[serde(default)]
+        keep: String,
+        #[serde(default, rename = "keepSecond")]
+        keep_second: String,
         direct: bool,
         uk: bool,
     },
@@ -52,6 +64,8 @@ struct Route {
     service: String,
     id: String,
     kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    second: String,
     number: u32,
     uk: bool,
     saved: bool,
@@ -111,7 +125,13 @@ impl Route {
                 self.kind.as_str(),
                 "" | "direct" | "custom" | "webshare" | "decodo" | "unknown"
             )
-            && (self.kind != "decodo" || self.service == "web")
+            && (self.second.is_empty()
+                || (self.id.is_empty()
+                    && !self.service.is_empty()
+                    && matches!(
+                        (self.kind.as_str(), self.second.as_str()),
+                        ("decodo", "webshare") | ("webshare", "decodo")
+                    )))
             && (self.conflict.is_empty()
                 || self.conflict == "web/pages"
                 || self
@@ -254,18 +274,34 @@ impl Node {
             Action::Preview {
                 service,
                 endpoint,
+                second,
+                keep,
+                keep_second,
                 direct,
                 uk,
             }
             | Action::Save {
                 service,
                 endpoint,
+                second,
+                keep,
+                keep_second,
                 direct,
                 uk,
             } => {
                 if !matches!(service.as_str(), "x_read" | "reddit_read" | "web")
                     || endpoint.len() > 4096
-                    || direct != endpoint.is_empty()
+                    || second.len() > 4031
+                    || !matches!(keep.as_str(), "" | "webshare" | "decodo")
+                    || !matches!(keep_second.as_str(), "" | "webshare" | "decodo")
+                    || (direct
+                        && (uk
+                            || !endpoint.is_empty()
+                            || !second.is_empty()
+                            || !keep.is_empty()
+                            || !keep_second.is_empty()))
+                    || (!direct && endpoint.is_empty() == keep.is_empty())
+                    || (!second.is_empty() && !keep_second.is_empty())
                 {
                     return Err(Error::InvalidInput);
                 }
@@ -294,7 +330,8 @@ impl Node {
                     .run_connections(
                         json!({
                             "op": op, "service": service, "direct": direct, "uk": uk,
-                            "endpoint": endpoint, "stamp": stamp
+                            "endpoint": endpoint, "stamp": stamp, "second":second,
+                            "keep":keep, "keepSecond":keep_second
                         }),
                         10,
                     )
@@ -476,11 +513,19 @@ printf '%s\n' '{"status":"updated","code":""}'
     }
 
     #[test]
-    fn decodo_reports_only_a_web_route() {
+    fn provider_names_are_bounded_on_every_source() {
         let route = json!({"service":"web","id":"","kind":"decodo","number":0,"uk":false,"saved":false,"override":false,"conflict":""});
         let mut result = json!({"result":"ok","changed":0,"stamp":"","routes":[route]});
         assert!(project(&serde_json::to_vec(&result).unwrap()).is_ok());
         result["routes"][0]["service"] = "x_read".into();
+        result["routes"][0]["second"] = "webshare".into();
+        assert!(project(&serde_json::to_vec(&result).unwrap()).is_ok());
+        result["routes"][0]["id"] = "x01".into();
+        assert!(project(&serde_json::to_vec(&result).unwrap()).is_err());
+        result["routes"][0]["id"] = "".into();
+        result["routes"][0]["second"] = "decodo".into();
+        assert!(project(&serde_json::to_vec(&result).unwrap()).is_err());
+        result["routes"][0]["second"] = "private".into();
         assert!(project(&serde_json::to_vec(&result).unwrap()).is_err());
     }
     #[test]

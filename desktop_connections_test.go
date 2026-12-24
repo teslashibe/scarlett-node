@@ -19,6 +19,7 @@ func connectionsFixture(t *testing.T) string {
 	dir := identityRegistryFixture(t)
 	for _, s := range []string{"X", "REDDIT", "WEB"} {
 		t.Setenv("SCARLETT_"+s+"_EGRESS_PROXY", "")
+		t.Setenv("SCARLETT_"+s+"_EGRESS_PROXY_SECOND", "")
 	}
 	return dir
 }
@@ -208,5 +209,100 @@ func TestDecodoWebRoute(t *testing.T) {
 	for _, endpoint := range []string{"http://gate.decodo.com:7000", "http://fixtureuser@gate.decodo.com:7000", "socks5://gate.decodo.com:7000", "http://fixtureuser:fixturesecret@gate.decodo.com:7000/unsafe"} {
 		q.Endpoint = endpoint
 		connectionFixtureRequest(t, q, "invalid")
+	}
+}
+
+func TestDesktopProxyPair(t *testing.T) {
+	dir := connectionsFixture(t)
+	const dec = "http://user-fixtureuser-country-gb:fixturesecret%40%3A@gate.decodo.com:7000"
+	var prev string
+	for service, ws := range map[string]string{"web": "rotate", "reddit_read": "201", "x_read": "101"} {
+		first := "http://fixtureuser-" + ws + ":fixturesecret@p.webshare.io:80"
+		q := connectionRequest{Op: "preview", Service: service, Endpoint: first}
+		save := func(q connectionRequest) connectionReport {
+			t.Helper()
+			q.Stamp = connectionFixtureRequest(t, q, "ok").Stamp
+			q.Op = "save"
+			return connectionFixtureRequest(t, q, "ok")
+		}
+		save(q)
+		q.Keep, q.Endpoint, q.Second = "webshare", "", dec
+		r := save(q)
+		count := 0
+		for _, row := range r.Routes {
+			if row.Service != service {
+				continue
+			}
+			if row.ID == "" {
+				if row.Kind != "webshare" || row.Second != "decodo" {
+					t.Fatal("wrong source summary")
+				}
+				count++
+			} else if row.Second != "" {
+				t.Fatal("second displayed on individual account")
+			}
+		}
+		if count != 1 {
+			t.Fatal("missing source summary")
+		}
+		a, b, e := config.ReadProxyPair(dir, proxyNames[service])
+		if e != nil || a != first || b != dec {
+			t.Fatal("provider settings changed")
+		}
+		if service != "web" {
+			account := func(n string) string {
+				value, err := config.AccountProxyURL(dir, service, service[:1]+n)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return value
+			}
+			even := account("02")
+			if !strings.Contains(account("01"), "@p.webshare.io:80") || !strings.Contains(even, "-session-") || !strings.Contains(even, "fixturesecret%40%3A@gate.decodo.com:7000") || even != account("02") || even == prev || even == account("04") {
+				t.Fatal("inconsistent account routing")
+			}
+			prev = even
+			b, err := loadRoutes(dir, accountFile{}, connectionRequest{})
+			if err != nil || b.route(service, service[:1]+"02", "").Kind != "decodo" || b.route(service, service[:1]+"02", first).Kind != "webshare" {
+				t.Fatal("assignment mismatch")
+			}
+		}
+		stale := connectionRequest{Op: "preview", Service: service, Keep: "webshare"}
+		stale.Stamp = connectionFixtureRequest(t, stale, "ok").Stamp
+		stale.Op = "save"
+		q.Second = strings.Replace(dec, "-gb", "-fr", 1)
+		save(q)
+		connectionFixtureRequest(t, stale, "changed")
+		q.Second, q.KeepSecond = "", "decodo"
+		save(q)
+		q.Keep, q.KeepSecond = "decodo", ""
+		save(q)
+		a, b, e = config.ReadProxyPair(dir, proxyNames[service])
+		if e != nil || !strings.Contains(a, "-fr") || b != "" {
+			t.Fatal("could not keep second provider alone")
+		}
+		if service != "web" {
+			for _, bad := range []string{strings.Replace(dec, "-gb", "-gb-session-123", 1), strings.Replace(dec, "7000", "7001", 1)} {
+				connectionFixtureRequest(t, connectionRequest{Op: "preview", Service: service, Endpoint: bad}, "invalid")
+			}
+		}
+		q.Second = dec
+		connectionFixtureRequest(t, q, "invalid")
+		q.Direct = true
+		connectionFixtureRequest(t, q, "invalid")
+		save(connectionRequest{Op: "preview", Service: service, Direct: true})
+	}
+}
+
+func TestProxyPairRefusesTornSettings(t *testing.T) {
+	dir := connectionsFixture(t)
+	if config.WriteProxyPair(dir, "x-egress-proxy", "http://fixtureuser-1:fixturesecret@p.webshare.io:80", "http://user-fixtureuser:fixturesecret@gate.decodo.com:7000") != nil {
+		t.Fatal("write")
+	}
+	if err := localfs.WriteAtomic(filepath.Join(dir, "x-egress-proxy"), []byte(""), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.AccountProxyURL(dir, "x_read", "x02"); err == nil {
+		t.Fatal("torn settings allowed")
 	}
 }

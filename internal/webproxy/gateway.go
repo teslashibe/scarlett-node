@@ -4,8 +4,11 @@ package webproxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"net/netip"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -50,4 +53,14 @@ func Pick(ctx context.Context, guard Guard, addrs []netip.Addr) (netip.Addr, boo
 		return v4, true
 	}
 	return v6, v6.IsValid()
+}
+
+// UseSecond assigns an entire site (including its subdomains) consistently
+// across rendering, verification and retries. A failed request never reroutes.
+func UseSecond(host string) bool {
+	site, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		site = host
+	}
+	return sha256.Sum256([]byte(site))[0]&1 != 0
 }

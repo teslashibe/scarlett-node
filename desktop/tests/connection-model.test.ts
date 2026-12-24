@@ -7,6 +7,8 @@ import {
   routeSource,
   routeText,
   webshareEndpoint,
+  providerOrder,
+  providerName,
   suggest,
   type Route,
 } from "../src/connection-model.ts";
@@ -174,4 +176,18 @@ test("Decodo web routes never show a Webshare session or its UK override", () =>
   assert.equal(webshareEndpoint("http://gate.decodo.com:7000"), false);
   assert.equal(webshareEndpoint("http://p.webshare.io.other.example:80"), false);
   assert.equal(webshareEndpoint(""), false);
+});
+
+test("Every source can retain either provider when adding or removing the other", () => {
+  for (const service of ["web", "x_read", "reddit_read"] as const) {
+    const route = { ...saved, service, kind: "decodo" };
+    assert.equal(routeText(route), "Decodo");
+    assert.equal(routeDescription({ ...route, second: "webshare" }), "Decodo + Webshare");
+    assert.deepEqual(providerOrder("both", route), ["decodo", "webshare"]);
+    assert.deepEqual(providerOrder("both", { ...saved, service }), ["webshare", "decodo"]);
+    assert.deepEqual(providerOrder("webshare", route), ["webshare"]);
+    assert.deepEqual(providerOrder("decodo", saved), ["decodo"]);
+    assert.deepEqual(providerOrder("direct", route), []);
+    assert.equal(providerName("http://untrusted"), "Unknown");
+  }
 });

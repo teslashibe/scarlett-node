@@ -12,7 +12,7 @@ if (!import.meta.env.DEV || !["127.0.0.1", "localhost", "[::1]"].includes(locati
 }
 
 let routesRepaired = false;
-let savedWebKind = "";
+const savedProviders: Record<string, string[]> = {};
 const scenarios = ["shared-routes", "fleet", "ready", "unpaired", "relay-halted", "auth-required", "pending-login", "running-local-api",
   "available", "required", "downloading", "draining", "updated", "rolled-back",
   "web-only", "web-off", "browser-downloading", "browser-off", "history-full",
@@ -288,13 +288,19 @@ mockIPC((command, payload) => {
   const data = args(payload);
   switch (command) {
     case "manage_connections": {
-      const request=data.request as {action:string;service:string;uk:boolean;direct:boolean;index:number;endpoint?:string};
-      let webKind = savedWebKind;
-      if (request.service === "web" && ["preview", "save"].includes(request.action)) {
+      const request=data.request as {action:string;service:string;uk:boolean;direct:boolean;index:number;endpoint?:string;second?:string;keep?:string;keepSecond?:string};
+      const providers = { ...savedProviders };
+      if (["preview", "save"].includes(request.action)) {
+        const kind = (endpoint?: string) => {
+          if (!endpoint) return "";
+          const host = new URL(endpoint).hostname;
+          return host === "gate.decodo.com" ? "decodo" : host === "p.webshare.io" ? "webshare" : "custom";
+        };
         try {
-          const host = request.direct ? "" : new URL(request.endpoint ?? "").hostname;
-          webKind = request.direct ? "direct" : host === "gate.decodo.com" ? "decodo" : host === "p.webshare.io" ? "webshare" : "custom";
-          if (request.action === "save") savedWebKind = webKind;
+          const picked = request.direct ? ["direct"] : [request.keep || kind(request.endpoint), request.keepSecond || kind(request.second)].filter(Boolean);
+          if (!picked.length || new Set(picked).size !== picked.length) return {result:"invalid"};
+          providers[request.service] = picked;
+          if (request.action === "save") savedProviders[request.service] = picked;
         } catch {
           return { result: "invalid" };
         }
@@ -305,9 +311,10 @@ mockIPC((command, payload) => {
         Array.from({length:service==="web"?1:33},(_,i)=>{
           const id=i?service[0]+String(i).padStart(2,"0"):"";
           const proposed=request.service===service;
-          const direct=proposed?request.direct:scenario!=="fleet" && scenario!=="shared-routes";
-          const number=direct||service==="web"?0:(service==="x_read"?100:200)+Math.max(i,1);
-          return {service,id,number,uk:proposed?request.uk:!direct,kind:service==="web" && webKind ? webKind : direct?"direct":"webshare",override:false,conflict:"",saved:snapshot.accounts.some(a=>a.id===id&&a.service===service)};
+          const [first,second]=providers[service] ?? [scenario==="fleet" || scenario==="shared-routes" ? "webshare" : "direct"];
+          const kind=i && i%2===0 && second ? second : first;
+          const number=kind!=="webshare"||service==="web"?0:(service==="x_read"?100:200)+Math.max(i,1);
+          return {service,id,number,uk:proposed?request.uk:kind==="webshare",kind,second:i?"":second,override:false,conflict:"",saved:snapshot.accounts.some(a=>a.id===id&&a.service===service)};
         }));
       if(scenario==="shared-routes"){
         const candidates=routes.filter(r=>r.service==="reddit_read" && r.saved && ["r09","r10","r11","r12","r13","r14"].includes(r.id));

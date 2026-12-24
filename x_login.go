@@ -344,7 +344,12 @@ func (o *xLoginOperation) handle(ctx context.Context, m xLoginMessage) xLoginSta
 	// Fresh browser logins use the same X egress proxy as later reads. The
 	// verified session keeps this URL as affinity metadata; the warm client
 	// replaces it with the node's proof-aware proxy transport.
-	proxyURL, proxyCloser, err := startXLoginForwardProxy(config.XEgressProxyURL(o.dir, m.ID))
+	endpoint, err := config.AccountProxyURL(o.dir, "x_read", m.ID)
+	if err != nil {
+		o.close()
+		return fail("login_failed")
+	}
+	proxyURL, proxyCloser, err := startXLoginForwardProxy(endpoint)
 	if err != nil {
 		o.close()
 		return fail("login_failed")

@@ -6,6 +6,8 @@ import {
   provider,
   routeText,
   webshareEndpoint,
+  providerName,
+  providerOrder,
   routeDescription,
   keyOf,
   type Route,
@@ -26,7 +28,7 @@ const popup = (id: string) => $<HTMLDialogElement>(id);
 const problem: Record<string, string> = {
   invalid: "Check the proxy format and service.",
   conflict:
-    "A saved account would share a Webshare session or has an unknown route. Choose a different block.",
+    "A saved account would share a session or has an unknown route. Review its assignment.",
   changed: "The settings changed. Preview again.",
   running: "Stop the node before saving a new route.",
 };
@@ -49,15 +51,14 @@ export function setupConnections(
     repairing = false;
   const dialog = popup("proxy-dialog"),
     endpoint = $<HTMLInputElement>("endpoint"),
+    decodo = $<HTMLInputElement>("decodo-endpoint"),
+    keepWS = $<HTMLInputElement>("keep-webshare"),
+    keepDecodo = $<HTMLInputElement>("keep-decodo"),
     mode = $<HTMLSelectElement>("route-type");
   const region = $<HTMLSelectElement>("region");
   const files = popup("import-dialog");
   function showRoute() {
-    const r =
-      routes.find((a) => keyOf(a) === selected) ||
-      routes.find((a) => a.id && a.conflict) ||
-      routes.find((a) => a.saved) ||
-      routes.find((a) => a.id);
+    const r = routes.find((a) => keyOf(a) === selected);
     const box = $("route-current");
     box.hidden = !r;
     if (!r) return;
@@ -80,12 +81,28 @@ export function setupConnections(
       .forEach((el) => el.setAttribute("aria-pressed", String(el.dataset.slot === selected)));
   }
   function board() {
-    const sections = (["web", "reddit_read", "x_read"] as const).map((s) => {
+    const sections = (["web", "x_read", "reddit_read"] as const).map((s) => {
       const base = routes.find((r) => r.service === s && !r.id);
       const rows = routes.filter((r) => r.service === s && r.id).sort((a, b) => a.id.localeCompare(b.id));
-      const saved = rows.filter((r) => r.saved).length;
-      return `<section class="group"><div class="spread"><div class="flex">${s === "web" ? icon("globe") : logo(s[0])}<h3>${provider(s)}</h3><span class="small muted">${s === "web" ? "" : saved + " / 32 · "}${routeDescription(base)}</span></div><button class="btn" data-edit="${s}">Configure</button></div>
-   ${s === "web" ? '<p class="gap">Page requests and hidden browser traffic share this connection</p>' : `<div class="map">${rows.map((r) => `<button class="slot ${r.saved ? "used" : ""} ${r.override ? "over" : ""} ${r.conflict ? "clash" : ""}" data-slot="${escape(keyOf(r))}" title="${escape(r.id)} · ${routeDescription(r)}${r.conflict ? " · overlapping route" : ""}">${escape(r.id)}<span>${r.number || routeText(r)}</span></button>`).join("")}</div><p class="small">${rows.filter((r) => r.override).length} saved overrides · ${rows.filter((r) => r.saved && r.conflict).length} shared assignments · ${rows.filter((r) => !r.saved && !r.conflict && r.kind === "webshare" && r.number).length} free numbered routes</p>`}</section>`;
+      const saved = rows.filter((r) => r.saved);
+      const own = saved.filter((r) => r.override).length;
+      const clashes = saved.filter((r) => r.conflict).length;
+      const tags = [base?.kind, base?.second].filter(Boolean).map((k) =>
+        `<span class="provider-tag">${providerName(k)}</span>`).join("");
+      const note = s === "web"
+        ? base?.second ? "Assigned by website" : "Page requests and browser traffic"
+        : [saved.length + (saved.length === 1 ? " account" : " accounts"), own && own + " with saved routes",
+          clashes && clashes + " shared", base?.second && "Assigned by account ID"].filter(Boolean).join(" · ");
+      const slots = rows.map((r) =>
+        `<button class="slot ${r.saved ? "used" : ""} ${r.override ? "over" : ""} ${r.conflict ? "clash" : ""}" data-slot="${escape(keyOf(r))}" title="${escape(r.id)} · ${routeDescription(r)}${r.conflict ? " · overlapping route" : ""}">${escape(r.id)}<span>${r.number || routeText(r)}</span></button>`
+      ).join("");
+      return `<section class="group">
+        <div class="spread wrap"><div class="flex">${s === "web" ? icon("globe") : logo(s[0])}<h3>${provider(s)}</h3>${tags}</div>
+        <button class="btn" data-edit="${s}" aria-label="Configure ${provider(s)}">Configure</button></div>
+        <p class="small ${clashes ? "gold" : ""}">${note}</p>
+        ${s === "web" ? "" : `<details class="assignment-list"><summary>Account assignments</summary><div class="map">${slots}</div>
+        <p class="small">Green marks saved accounts, blue marks saved overrides and amber marks shared sessions</p></details>`}
+        </section>`;
     });
     const shared = routes.filter((r) => r.service === "reddit_read" && r.saved && r.conflict);
     $("route-shared").hidden = shared.length === 0;
@@ -102,8 +119,7 @@ export function setupConnections(
       const result = await api.connections({ action: "routes" });
       if (current !== generation) return;
       routes = result.routes;
-      $("route-status").textContent =
-        "Green cells are assigned. Blue marks a saved Reddit route. Amber marks a shared Webshare session.";
+      $("route-status").textContent = "";
     } catch {
       if (current !== generation) return;
       routes = [];
@@ -123,32 +139,70 @@ export function setupConnections(
     if (b?.dataset.edit) configure(b.dataset.edit as Service);
   };
   $("edit-web").onclick = () => configure("web");
+  let base: Route | undefined;
   function configure(s: Service) {
     service = s;
+    base = routes.find((r) => r.service === s && !r.id);
     region.value = "keep";
-    $("proxy-title").textContent = provider(service) + " connection";
-    $("proxy-help").textContent =
-      service === "web"
-        ? "Paste an HTTP proxy URL for Webshare (p.webshare.io) or Decodo (gate.decodo.com:7000). Include the username, password and port. Both receive the website name. Other proxies receive the checked IP address."
-        : "Paste a Webshare HTTP or SOCKS5 endpoint with a numbered or rotating username. Use separate number ranges for X and Reddit. Rotating usernames start at 1 for each service. Saved Reddit routes take priority.";
-    endpoint.value = "";
-    mode.value = "proxy";
+    $("proxy-title").textContent = provider(service) + " proxy";
+    $("custom-proxy").hidden = s !== "web";
+    mode.value = base?.second ? "both" : base?.kind === "decodo" ? "decodo"
+      : s === "web" && base?.kind === "custom" ? "custom" : "webshare";
+    keepWS.checked = [base?.kind, base?.second].includes("webshare");
+    keepDecodo.checked = [base?.kind, base?.second].includes("decodo");
+    endpoint.value = decodo.value = "";
     invalidate();
     dialog.showModal();
   }
+  function fields() {
+    const order = providerOrder(mode.value, base);
+    const custom = mode.value === "custom";
+    const ws = order.includes("webshare");
+    const dc = order.includes("decodo");
+    $("webshare-fields").hidden = !ws && !custom;
+    $("decodo-fields").hidden = !dc;
+    $("keep-webshare-label").hidden = !ws || ![base?.kind, base?.second].includes("webshare");
+    $("keep-decodo-label").hidden = !dc || ![base?.kind, base?.second].includes("decodo");
+    $("endpoint-label").hidden = !custom && (!ws || keepWS.checked);
+    $("decodo-label").hidden = !dc || keepDecodo.checked;
+    $("endpoint-title").textContent = custom ? "HTTP proxy URL" : "Webshare URL";
+    endpoint.placeholder = custom ? "http://username:password@host:port" : "http://username:password@p.webshare.io:80";
+    endpoint.disabled = editing || Boolean($("endpoint-label").hidden);
+    decodo.disabled = editing || Boolean($("decodo-label").hidden);
+    endpoint.maxLength = order[1] === "webshare" ? 4031 : 4096;
+    decodo.maxLength = order[1] === "decodo" ? 4031 : 4096;
+    $("region-label").hidden = !ws || keepWS.checked;
+    if ($("region-label").hidden) region.value = "keep";
+    mode.disabled = region.disabled = keepWS.disabled = keepDecodo.disabled = editing;
+    button("proxy-preview").disabled = editing;
+    const social = service !== "web";
+    const help = [];
+    if (order.length === 0) help.push("This removes the default proxy. Requests will use this device’s network.");
+    else if (custom) help.push("Custom proxies receive the checked website IP address.");
+    else if (!social) help.push("Webshare and Decodo receive website names for page requests and browser traffic.");
+    else {
+      if (ws && !keepWS.checked) help.push("Use a separate Webshare session range for each source.");
+      if (dc && !keepDecodo.checked) help.push("Use a Decodo base username without a session ID.");
+      if (service === "reddit_read") help.push("Saved Reddit overrides stay in place.");
+    }
+    if (order.length === 2) help.push(social
+      ? "Odd account numbers use " + providerName(order[0]) + " and even numbers use " + providerName(order[1]) + "."
+      : "Each site stays with one provider.");
+    $("proxy-help").textContent = help.join(" ");
+  }
   function invalidate() {
     button("proxy-save").disabled = true;
-    $("endpoint-label").hidden = endpoint.disabled = mode.value === "direct";
-    $("region-label").hidden = endpoint.disabled || (service === "web" && !webshareEndpoint(endpoint.value));
-    if ($("region-label").hidden) region.value = "keep";
-    if (endpoint.disabled) endpoint.value = "";
-    $("proxy-feedback").textContent = "Preview the assignment before saving. Stop the node to change routes.";
+    fields();
+    $("proxy-feedback").textContent = running ? "Stop the node before saving." : "Preview to check assignments before saving.";
   }
-  region.onchange = invalidate;
-  mode.onchange = invalidate;
-  endpoint.oninput = invalidate;
+  region.onchange = keepWS.onchange = keepDecodo.onchange = invalidate;
+  mode.onchange = () => {
+    if (mode.value === "custom" || $("endpoint-title").textContent === "HTTP proxy URL") endpoint.value = "";
+    invalidate();
+  };
+  endpoint.oninput = decodo.oninput = invalidate;
   dialog.onclose = () => {
-    endpoint.value = "";
+    endpoint.value = decodo.value = "";
   };
   dialog.oncancel = (e) => {
     if (editing) e.preventDefault();
@@ -158,22 +212,37 @@ export function setupConnections(
   };
   async function update(save: boolean) {
     if (editing) return;
-    editing = true;
     const direct = mode.value === "direct";
-    region.disabled =
-      endpoint.disabled =
-      mode.disabled =
-      button("proxy-preview").disabled =
-      button("proxy-save").disabled =
-        true;
     const feedback = $("proxy-feedback");
+    const order = providerOrder(mode.value, base);
+    const values = order.map((kind) => {
+      const keep = kind === "webshare" ? keepWS.checked : kind === "decodo" && keepDecodo.checked;
+      const url = kind === "decodo" ? decodo.value.trim() : endpoint.value.trim();
+      return { kind, keep: keep ? kind : "", url: keep ? "" : url };
+    });
+    for (const {kind, keep, url} of values) {
+      if (keep) continue;
+      try {
+        const host = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
+        const actual = webshareEndpoint(url) ? "webshare" : host === "gate.decodo.com" ? "decodo" : "custom";
+        if (kind !== actual) throw new Error();
+      } catch {
+        feedback.textContent = "Check the " + providerName(kind) + " URL, including its hostname and port.";
+        return;
+      }
+    }
+    editing = true;
+    button("proxy-save").disabled = true;
+    fields();
     try {
       const r = await api.connections({
         action: save ? "save" : "preview",
-        service,
-        direct,
+        service, direct,
         uk: !direct && region.value === "gb",
-        endpoint: endpoint.value,
+        endpoint: values[0]?.url ?? "",
+        second: values[1]?.url ?? "",
+        keep: values[0]?.keep ?? "",
+        keepSecond: values[1]?.keep ?? "",
       });
       if (r.result !== "ok") {
         feedback.textContent = problem[r.result] || "Unable to save the connection.";
@@ -193,25 +262,17 @@ export function setupConnections(
         .map((a) => a.id + " → " + routeText(a))
         .join(" · ");
       const warnings = rows.filter((a) => a.id && !a.saved && a.conflict).length;
-      const detail =
-        service === "web"
-          ? (["webshare", "decodo"].includes(rows[0]?.kind)
-              ? "Sends website names for page requests and browser traffic."
-              : direct ? "Uses your network for page requests and browser traffic." : "Sends checked IP addresses for page requests and browser traffic.")
-          : r.changed +
-            " saved accounts use this default. " +
-            examples +
-            " " +
-            (warnings ? warnings + " unused IDs would overlap." : "");
-      feedback.textContent = `${routeDescription(rows[0])} · ${detail} ${direct ? "This removes the service proxy." : ""}${running ? " Stop the node, then preview again." : ""}`;
+      const detail = service === "web"
+        ? "Applies to page requests and browser traffic."
+        : [assignments.length + (assignments.length === 1 ? " saved account" : " saved accounts"), examples,
+           warnings ? warnings + " unused IDs would overlap." : ""].filter(Boolean).join(" · ");
+      feedback.textContent = [routeDescription(rows[0]), detail, running ? "Stop the node, then preview again." : ""].filter(Boolean).join(" · ");
       button("proxy-save").disabled = running;
     } catch (e) {
       feedback.textContent = errorMessage(e);
     } finally {
       editing = false;
-      button("proxy-preview").disabled = false;
-      endpoint.disabled = direct;
-      mode.disabled = region.disabled = false;
+      fields();
     }
   }
   $("proxy-form").onsubmit = (e) => {

@@ -732,3 +732,23 @@ func TestWebGatewayPredial(t *testing.T) {
 		t.Fatal("unsafe pre-dial")
 	}
 }
+
+func TestWebProxyPair(t *testing.T) {
+	answers := map[string][]netip.Addr{"p.webshare.io.": addrs("1.1.1.1"), "gate.decodo.com.": addrs("8.8.8.8")}
+	w := webWorkerFor(answers)
+	w.Config.WebEgressProxy = &config.WebProxy{Host: "p.webshare.io", Port: 80, Authorization: "Basic first", Second: &config.WebProxy{Host: "gate.decodo.com", Port: 7000, Authorization: "Basic second"}}
+	for _, host := range []string{"site.example", "www.site.example", "another.example"} {
+		in := webHopInput{URL: "https://" + host + "/"}
+		ip, auth := "8.8.8.8", "Basic second"
+		if host == "another.example" {
+			ip, auth = "1.1.1.1", "Basic first"
+		}
+		if !w.setWebProxy(context.Background(), &in) || in.Proxy == nil || !in.ProxyHostname || in.Proxy.Host != ip || in.Proxy.Authorization != auth {
+			t.Fatal("wrong gateway for", host)
+		}
+	}
+	answers["gate.decodo.com."] = addrs("8.8.8.8", "::1")
+	if w.setWebProxy(context.Background(), &webHopInput{URL: "https://site.example/"}) {
+		t.Fatal("unsafe route or fallback")
+	}
+}

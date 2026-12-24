@@ -185,7 +185,10 @@ func verifyRedditCredential(ctx context.Context, dir, accountID, path string, ve
 	if session.Proxy == "" {
 		// A session without saved affinity uses the operator's Reddit proxy,
 		// numbered from r01-r100 or stable-hashed for a custom local ID.
-		session.Proxy = config.RedditEgressProxyURL(dir, accountID)
+		session.Proxy, err = config.AccountProxyURL(dir, "reddit_read", accountID)
+		if err != nil {
+			return worker.VerifiedRedditIdentity{}, errRedditIdentityUnverified
+		}
 	}
 	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

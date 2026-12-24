@@ -43,6 +43,9 @@ func startRuntimeBrowser(ctx context.Context, c config.Config) (worker.BrowserTi
 	}
 	if p := c.WebEgressProxy; p != nil {
 		cfg.UpstreamProxy, cfg.UpstreamAuthorization = upstreamProxyURL(p), p.Authorization
+		if p.Second != nil {
+			cfg.SecondProxy, cfg.SecondAuthorization = upstreamProxyURL(p.Second), p.Second.Authorization
+		}
 	}
 	cfg.Solvers = runtimeSolvers(c.WebSolvers)
 	m := webruntime.New(cfg)

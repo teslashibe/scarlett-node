@@ -34,7 +34,7 @@ func StartReddit(ctx context.Context, c Config, endpoint string) (*RedditBrowser
 		return nil, ErrUnavailable
 	}
 	// SOCKS5 is converted by the node into a temporary loopback HTTP bridge.
-	if u.Hostname() != "p.webshare.io" && u.Hostname() != "127.0.0.1" {
+	if u.Hostname() != "p.webshare.io" && u.Hostname() != "127.0.0.1" && !(u.Hostname() == "gate.decodo.com" && u.Port() == "7000") {
 		return nil, ErrUnavailable
 	}
 	p := map[string]string{"server": "http://" + u.Host}
