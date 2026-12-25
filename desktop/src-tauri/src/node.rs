@@ -16,7 +16,7 @@ use tokio::{
 const COORDINATOR: &str = "https://network.scarlett.ai";
 const VERIFIER: &str = "verifier.scarlett.ai:7047";
 const CLI_VERSION: &str = "codex-cli 0.159.2";
-const OUTPUT_LIMIT: usize = 32768;
+const OUTPUT_LIMIT: usize = 65536;
 // X writes verify the new session and any unknown legacy identities under one
 // 30-second CLI budget. Leave time for private storage and the acknowledgement.
 const X_ACCOUNT_WRITE_TIMEOUT: u64 = 45;
@@ -491,8 +491,8 @@ fn valid_selection(service: &str, id: &str, concurrency: u8) -> Result<()> {
     }
     Ok(())
 }
-/// X and Reddit each accept 32 accounts; the registry can also contain Codex.
-const MAX_ACCOUNT_RECORDS: usize = 96;
+/// Codex and X each accept 32 accounts; Reddit accepts 100 accounts.
+const MAX_ACCOUNT_RECORDS: usize = 164;
 /// Codex accounts the desktop app-owned login flow accepts separately.
 const MAX_CODEX_ACCOUNTS: usize = 8;
 const CODEX_PROFILE_NAMES: u32 = 10_000;

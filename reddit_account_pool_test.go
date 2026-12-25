@@ -76,36 +76,68 @@ func TestRedditPoolSelectsDistinctVerifiedAccounts(t *testing.T) {
 	}
 }
 
-func TestRedditPoolAdmitsTwentyAccounts(t *testing.T) {
+func TestRedditPoolAdmitsOneHundredAccountsAndSerializesHealth(t *testing.T) {
 	p := poolFixture(t, "reddit_read")
 	p.config.RedditConcurrency = 32
 	p.entries["reddit_read"].capacity = 32
 	f := accountFile{Version: 1, Accounts: []providerAccount{}}
-	for i := 1; i <= 20; i++ {
-		id := fmt.Sprintf("r%02d", i)
+	for i := 1; i <= 100; i++ {
+		id := fmt.Sprintf("r%03d", i)
 		path := filepath.Join(p.config.StateDir, id+".json")
 		writePrivateFixture(path, []byte(redditCredential("saved-"+id)), 0600)
 		f.Accounts = append(f.Accounts, providerAccount{ID: id, Service: "reddit_read", Path: path, Concurrency: 1})
 	}
 	saveAccountFixture(t, p, f)
 	for _, account := range f.Accounts {
-		saveVerifiedRedditFixture(t, p, account.Path, "id"+account.ID, "User-"+account.ID)
+		saveVerifiedRedditFixture(t, p, account.Path, "t2_"+account.ID, "User-"+account.ID)
 	}
-	leases := []*accountLease{}
-	for range 20 {
-		lease, ok := p.acquireAccount("reddit_read")
-		if !ok {
-			t.Fatal("20-account Reddit pool exhausted early", len(leases))
-		}
-		leases = append(leases, lease)
-	}
+	// Acquire up to the 32-job coordinator ceiling at once, then rotate across
+	// all 100 pooled identities and verify health serialization at 100 accounts.
 	seen := map[string]bool{}
-	for _, lease := range leases {
-		if seen[lease.id] {
-			t.Fatal("account selected twice", lease.id)
+	for round := 0; len(seen) < 100; round++ {
+		leases := []*accountLease{}
+		for range 32 {
+			lease, ok := p.acquireAccount("reddit_read")
+			if !ok {
+				break
+			}
+			leases = append(leases, lease)
 		}
-		seen[lease.id] = true
-		p.finishAccount(lease, "")
+		if round == 0 {
+			if len(leases) != 32 {
+				t.Fatalf("expected 32 concurrent Reddit leases, got %d", len(leases))
+			}
+			if _, ok := p.acquireAccount("reddit_read"); ok {
+				t.Fatal("33rd concurrent Reddit lease admitted past concurrency ceiling")
+			}
+			if h := healthKind(t, p, "reddit_read"); h.InFlight != 32 || h.Capacity != 32 {
+				t.Fatalf("unexpected 32-concurrency Reddit health: %+v", h)
+			}
+		}
+		if len(leases) == 0 {
+			t.Fatalf("pool exhausted early after %d distinct accounts", len(seen))
+		}
+		for _, lease := range leases {
+			if seen[lease.id] {
+				t.Fatal("account selected twice before rotation", lease.id)
+			}
+			seen[lease.id] = true
+			p.finishAccount(lease, "reddit_rate_limited")
+		}
+	}
+	status := p.accountStatus()
+	if len(status) != 100 || !validAccountStatuses(status) {
+		t.Fatalf("100-account Reddit status invalid: len=%d", len(status))
+	}
+	// Reloading account-health.json with 100 resting Reddit entries must succeed.
+	reloaded := poolFixture(t, "reddit_read")
+	reloaded.config.StateDir = p.config.StateDir
+	reloaded.config.AccountsFile = p.config.AccountsFile
+	reloaded.config.RedditConcurrency = 32
+	reloaded.entries["reddit_read"].capacity = 32
+	reloaded.refreshAccounts(time.Now())
+	if reloaded.healthError || len(reloaded.saved) != 100 {
+		t.Fatalf("100-account health reload failed: healthError=%v saved=%d", reloaded.healthError, len(reloaded.saved))
 	}
 }
 

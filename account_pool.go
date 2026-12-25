@@ -62,8 +62,10 @@ type savedAccountHealth struct {
 	XIdentity        string    `json:"x_identity,omitempty"`
 }
 
+const maxAccountHealthBytes = 65536
+
 func validAccountStatuses(status []accountStatus) bool {
-	if len(status) > maxProviderAccounts*4 {
+	if len(status) > maxTotalProviderAccounts+maxProviderAccounts {
 		return false
 	}
 	for _, s := range status {
@@ -116,11 +118,11 @@ func (p *servicePool) initAccounts() {
 		p.healthError = true
 		return
 	}
-	raw, e := readLocalFile(filepath.Join(p.config.StateDir, "account-health.json"), 32768)
+	raw, e := readLocalFile(filepath.Join(p.config.StateDir, "account-health.json"), maxAccountHealthBytes)
 	if os.IsNotExist(e) {
 		return
 	}
-	if e != nil || json.Unmarshal(raw, &p.saved) != nil || p.saved == nil || len(p.saved) > maxProviderAccounts*3 {
+	if e != nil || json.Unmarshal(raw, &p.saved) != nil || p.saved == nil || len(p.saved) > maxTotalProviderAccounts {
 		p.healthError = true
 		return
 	}
@@ -167,7 +169,7 @@ func (p *servicePool) saveHealth() {
 			delete(p.saved, key)
 		}
 	}
-	if len(p.saved) > maxProviderAccounts*3 {
+	if len(p.saved) > maxTotalProviderAccounts {
 		p.healthError = true
 		return
 	}
@@ -215,7 +217,7 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 		key := spec.Service + ":" + spec.ID
 		a := p.accounts[key]
 		if a == nil {
-			if len(p.accounts) >= maxProviderAccounts*3 {
+			if len(p.accounts) >= maxTotalProviderAccounts {
 				p.blockAccounts()
 				return true
 			}
