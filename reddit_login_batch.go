@@ -340,12 +340,15 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 			return c.responseFromState(s, "completed")
 		}
 		// If a restart left a stale challenge with no active browser in this
-		// process, try harvesting the account's persistent profile first so a
-		// challenge completed before restart still imports without re-login.
+		// process, harvesting requires an explicit non-empty expected username.
 		if s.Accounts[idx].State == redditBatchStateChallenge && c.active == nil {
+			if normalizeExpectedRedditUsername(m.Username) == "" {
+				return fail("invalid_input")
+			}
 			res := c.runAccountLogin(ctx, &s, idx, redditLoginMessage{
-				Action: "harvest",
-				ID:     s.Accounts[idx].ID,
+				Action:   "harvest",
+				ID:       s.Accounts[idx].ID,
+				Username: m.Username,
 			})
 			return res
 		}
@@ -368,6 +371,9 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 		target := s.Accounts[idx].ID
 		// Enforce strict sequential ordering: refuse any out-of-order ID.
 		if m.ID != "" && m.ID != target {
+			return fail("invalid_input")
+		}
+		if normalizeExpectedRedditUsername(m.Username) == "" {
 			return fail("invalid_input")
 		}
 		// Do not start a second browser while the current account is paused on

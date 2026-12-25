@@ -442,7 +442,10 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 	if !validAccountID(m.ID) || len(m.Username) > 64 || len(m.Password) > 1024 {
 		return fail("invalid_input")
 	}
-	if m.Action == "start" && (strings.TrimSpace(m.Username) == "" || m.Password == "") {
+	if normalizeExpectedRedditUsername(m.Username) == "" {
+		return fail("invalid_input")
+	}
+	if m.Action == "start" && m.Password == "" {
 		return fail("invalid_input")
 	}
 	if o.lock != nil {
@@ -592,7 +595,7 @@ func (o *redditLoginOperation) harvestMatchesExpected(ctx context.Context, s *re
 		return false
 	}
 	expected := normalizeExpectedRedditUsername(o.request.Username)
-	if expected != "" && !strings.EqualFold(expected, identity.Username) {
+	if expected == "" || !strings.EqualFold(expected, identity.Username) {
 		return false
 	}
 	return true

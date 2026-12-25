@@ -418,3 +418,65 @@ func TestRedditLoginPrecheckMismatchedHarvestFallsThroughToPasswordLogin(t *test
 		t.Fatalf("expected 1 harvest precheck + 1 Start call, got harvest=%d start=%d", backend.harvestCalls, backend.startCalls)
 	}
 }
+
+func TestRedditLoginRejectsEmptyNormalizedUsernamesInSingleBatchAndHarvest(t *testing.T) {
+	dir := setupRedditLoginState(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	for _, raw := range []string{"u/", "/u/", "U/", " u/ "} {
+		backend := &fakeRedditBackend{
+			harvestFn: func(_ context.Context, _ redditBrowserLoginOperation) (*redditBrowserLoginResult, error) {
+				t.Fatalf("harvest should not be called for empty normalized username %q", raw)
+				return nil, nil
+			},
+			startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+				t.Fatalf("start should not be called for empty normalized username %q", raw)
+				return nil, nil
+			},
+		}
+		op := newRedditLoginOperation(dir, backend)
+		op.verify = func(_ context.Context, _ worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
+			return worker.VerifiedRedditIdentity{ID: "t2_any", Username: "AnyUser"}, nil
+		}
+		if st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r10", Username: raw, Password: "pw"}); st.Status != "error" || st.Code != "invalid_input" {
+			t.Fatalf("single start accepted %q: %+v", raw, st)
+		}
+		if st := op.handle(context.Background(), redditLoginMessage{Action: "harvest", ID: "r10", Username: raw}); st.Status != "error" || st.Code != "invalid_input" {
+			t.Fatalf("single harvest accepted %q: %+v", raw, st)
+		}
+		op.request.Username = raw
+		if op.harvestMatchesExpected(context.Background(), validFakeRedditResult("any").Session) {
+			t.Fatalf("harvestMatchesExpected returned true for empty normalized username %q", raw)
+		}
+		ctrl := newRedditLoginBatchController(dir, backend, op.verify)
+		ctrl.now = func() time.Time { return now }
+		ctrl.handle(context.Background(), redditBatchMessage{Action: "start", IDs: []string{"r10"}})
+		if resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r10", Username: raw, Password: "pw"}); resp.Status != "error" || resp.Code != "invalid_input" {
+			t.Fatalf("batch step accepted %q: %+v", raw, resp)
+		}
+	}
+
+	// Batch resume after restart on a challenge account with no username must refuse harvest.
+	challengeState := redditLoginBatchState{
+		Version:   1,
+		IDs:       []string{"r11"},
+		Accounts:  []redditBatchAccount{{ID: "r11", State: redditBatchStateChallenge, ChallengeID: "ch-1"}},
+		CurrentID: "r11",
+		UpdatedAt: now,
+	}
+	if err := saveRedditBatchState(dir, challengeState); err != nil {
+		t.Fatal(err)
+	}
+	backend := &fakeRedditBackend{
+		harvestFn: func(_ context.Context, _ redditBrowserLoginOperation) (*redditBrowserLoginResult, error) {
+			t.Fatal("batch resume should not harvest without a non-empty expected username")
+			return nil, nil
+		},
+	}
+	ctrl := newRedditLoginBatchController(dir, backend, nil)
+	for _, raw := range []string{"", "u/", "/u/", "U/", " u/ "} {
+		if resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "resume", Username: raw}); resp.Status != "error" || resp.Code != "invalid_input" {
+			t.Fatalf("batch resume accepted empty normalized username %q: %+v", raw, resp)
+		}
+	}
+}
