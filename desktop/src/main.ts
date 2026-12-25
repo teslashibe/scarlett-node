@@ -42,6 +42,10 @@ import {
   type Metric,
   type XLoginStatus,
   type Account,
+  redditBatchStateLabel,
+  redditLoginMessage,
+  type RedditLoginStatus,
+  type RedditBatchResponse,
   type Preferences,
   type ClaudeStatus,
   type Snapshot,
@@ -672,7 +676,7 @@ $("api-hide-key").addEventListener("click", hideLocalKey);
 window.addEventListener("blur", hideLocalKey);
 window.addEventListener("pagehide", () => {
   hideLocalKey();
-  for (const id of ["pair-code", "x-token", "x-ct0", "reddit-session", "claude-key"])
+  for (const id of ["pair-code", "x-token", "x-ct0", "reddit-session", "reddit-login-password", "reddit-login-code", "reddit-batch-password", "reddit-batch-code", "claude-key"])
     $<HTMLInputElement>(id).value = "";
 });
 async function loadPreferences() {
@@ -973,4 +977,149 @@ async function discardXLogin(result: XLoginStatus) {
 }
 $("x-login-cancel").addEventListener("click", () => {
  void discardXLogin({ status: "cancelled" });
+});
+
+let redditLoginPending: RedditLoginStatus | null = null;
+let redditLoginBusy = false;
+function renderRedditLogin(result?: RedditLoginStatus) {
+  if (result) {
+    redditLoginPending = result.status === "pending" ? result : null;
+    $("reddit-login-note").textContent = redditLoginMessage(result);
+  }
+  const pending = Boolean(redditLoginPending?.challenge_id);
+  $("reddit-challenge-form").hidden = !pending;
+  $("reddit-login-cancel").hidden = !pending && !redditLoginBusy;
+  $("reddit-login-start").toggleAttribute("disabled", redditLoginBusy || pending);
+  $("reddit-login-continue").toggleAttribute("disabled", redditLoginBusy);
+  for (const id of ["reddit-login-id", "reddit-login-reconnect", "reddit-login-username", "reddit-login-password"])
+    $(id).toggleAttribute("disabled", pending || redditLoginBusy);
+}
+async function runRedditLogin(action: () => Promise<RedditLoginStatus>) {
+  if (redditLoginBusy) return;
+  redditLoginBusy = true;
+  $("reddit-login-note").textContent = "Waiting for the Reddit browser sign-in";
+  renderRedditLogin();
+  try { renderRedditLogin(await action()); }
+  catch (error) { redditLoginPending = null; $("reddit-login-note").textContent = errorMessage(error); }
+  finally { redditLoginBusy = false; renderRedditLogin(); await refresh(); }
+}
+$("reddit-login-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const password = $<HTMLInputElement>("reddit-login-password").value;
+  $<HTMLInputElement>("reddit-login-password").value = "";
+  const id = $<HTMLInputElement>("reddit-login-id").value.trim();
+  const reconnect = $<HTMLInputElement>("reddit-login-reconnect").checked;
+  const username = $<HTMLInputElement>("reddit-login-username").value.trim();
+  void runRedditLogin(() => api.startRedditLogin(id, reconnect, username, password));
+});
+$("reddit-challenge-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const code = $<HTMLInputElement>("reddit-login-code").value;
+  $<HTMLInputElement>("reddit-login-code").value = "";
+  const pending = redditLoginPending;
+  if (!pending?.id || !pending.challenge_id) return;
+  void runRedditLogin(() => api.continueRedditLogin(pending.id!, pending.challenge_id!, code));
+});
+$("reddit-login-cancel").addEventListener("click", () => {
+  redditLoginPending = null;
+  $<HTMLInputElement>("reddit-login-password").value = "";
+  $<HTMLInputElement>("reddit-login-code").value = "";
+  void api.cancelRedditLogin().then(() => renderRedditLogin({ status: "cancelled" })).catch((e) => notice(errorMessage(e), true));
+});
+
+let redditBatchState: RedditBatchResponse | null = null;
+let redditBatchBusy = false;
+let redditBatchCancelling = false;
+let redditBatchVersion = 0;
+function renderRedditBatch(state?: RedditBatchResponse) {
+  if (state) redditBatchState = state;
+  const s = redditBatchState;
+  const list = $("reddit-batch-list");
+  list.replaceChildren();
+  if (s) {
+    for (const a of s.accounts) {
+      const li = document.createElement("li");
+      const label = redditBatchStateLabel(a.state);
+      li.textContent = a.username ? `${a.id} (@${a.username}): ${label}` : `${a.id}: ${label}`;
+      list.appendChild(li);
+    }
+  }
+  const current = s?.current_id ?? "";
+  const currentAccount = s?.accounts.find((a) => a.id === current);
+  const inChallenge = s?.status === "challenge" || currentAccount?.state === "challenge";
+  $("reddit-batch-step-form").hidden = !current || inChallenge;
+  $("reddit-batch-challenge-form").hidden = !current || !inChallenge;
+  if (current) $("reddit-batch-current-title").textContent = `Current Reddit account: ${current}`;
+  if (s?.status === "completed") $("reddit-batch-note").textContent = "All selected Reddit accounts connected";
+  else if (s?.status === "challenge") $("reddit-batch-note").textContent = `Complete the challenge for ${current} in the browser window, then continue`;
+  else if (s?.status === "cancelled") $("reddit-batch-note").textContent = "Reddit login batch cancelled. Resume when ready";
+  else if (s?.status === "error") $("reddit-batch-note").textContent = errorMessage(s.code ?? "login_failed");
+  else if (s?.code) $("reddit-batch-note").textContent = s.code === "restart_login" ? `Sign in again to continue ${current}` : errorMessage(s.code);
+  else if (current) $("reddit-batch-note").textContent = `Next account: ${current}`;
+  else $("reddit-batch-note").textContent = "";
+  for (const id of ["reddit-batch-start", "reddit-batch-resume", "reddit-batch-step-submit", "reddit-batch-continue"])
+    $(id).toggleAttribute("disabled", redditBatchBusy || redditBatchCancelling);
+  $("reddit-batch-cancel").toggleAttribute("disabled", redditBatchCancelling);
+}
+async function runRedditBatch(action: () => Promise<RedditBatchResponse>) {
+  if (redditBatchBusy || redditBatchCancelling) return;
+  redditBatchBusy = true;
+  const version = ++redditBatchVersion;
+  renderRedditBatch();
+  try {
+    const result = await action();
+    if (version === redditBatchVersion) renderRedditBatch(result);
+  } catch (error) {
+    if (version === redditBatchVersion) $("reddit-batch-note").textContent = errorMessage(error);
+  } finally {
+    if (version === redditBatchVersion) {
+      redditBatchBusy = false;
+      renderRedditBatch();
+      await refresh();
+    }
+  }
+}
+$("reddit-batch-select-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const ids = $<HTMLInputElement>("reddit-batch-ids").value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  if (ids.length === 0 || ids.length > 100) { notice("Choose between 1 and 100 unique Reddit account IDs", true); return; }
+  void runRedditBatch(() => api.redditBatchStart(ids));
+});
+$("reddit-batch-resume").addEventListener("click", () => {
+  void runRedditBatch(() => api.redditBatchResume());
+});
+$("reddit-batch-cancel").addEventListener("click", () => {
+  if (redditBatchCancelling) return;
+  ++redditBatchVersion;
+  redditBatchCancelling = true;
+  redditBatchBusy = false;
+  $<HTMLInputElement>("reddit-batch-password").value = "";
+  $<HTMLInputElement>("reddit-batch-code").value = "";
+  renderRedditBatch();
+  void api.redditBatchCancel()
+    .then((result) => renderRedditBatch(result))
+    .catch((e) => notice(errorMessage(e), true))
+    .finally(() => { redditBatchCancelling = false; renderRedditBatch(); void refresh(); });
+});
+$("reddit-batch-step-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const current = redditBatchState?.current_id;
+  if (!current) return;
+  const password = $<HTMLInputElement>("reddit-batch-password").value;
+  $<HTMLInputElement>("reddit-batch-password").value = "";
+  const username = $<HTMLInputElement>("reddit-batch-username").value.trim().replace(/^\/?u\//i, "").trim();
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(username)) {
+    notice("Enter a Reddit username (1-32 letters, digits, _ or -)", true);
+    return;
+  }
+  void runRedditBatch(() => api.redditBatchStep(current, username, password));
+});
+$("reddit-batch-challenge-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const current = redditBatchState?.current_id;
+  if (!current) return;
+  const code = $<HTMLInputElement>("reddit-batch-code").value;
+  $<HTMLInputElement>("reddit-batch-code").value = "";
+  const challengeId = redditBatchState?.accounts.find((a) => a.id === current)?.challenge_id ?? "";
+  void runRedditBatch(() => api.redditBatchContinue(current, challengeId, code));
 });

@@ -257,9 +257,118 @@ pub struct XLoginStatus {
     #[serde(default)]
     pub retry_after: i64,
 }
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct RedditLoginStatus {
+    pub status: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub challenge_id: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub retry_after: i64,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct RedditBatchAccount {
+    pub id: String,
+    pub state: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub error_code: String,
+    #[serde(default)]
+    pub challenge_id: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub expires_at: String,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct RedditBatchResponse {
+    pub status: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub current_id: String,
+    #[serde(default)]
+    pub accounts: Vec<RedditBatchAccount>,
+}
 struct XLogin {
     child: Child,
     id: String,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedditLoginMode {
+    Single,
+    Batch,
+}
+struct RedditLoginSlot {
+    mode: RedditLoginMode,
+    in_flight: bool,
+    child: Option<XLogin>,
+}
+fn reddit_login_projection(raw: &[u8]) -> Result<RedditLoginStatus> {
+    let result: RedditLoginStatus =
+        serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
+    if !matches!(
+        result.status.as_str(),
+        "pending" | "updated" | "cancelled" | "error"
+    ) || (!result.id.is_empty() && !valid_id(&result.id))
+        || (!result.username.is_empty() && !reddit_username(&result.username))
+        || result.challenge_id.len() > 256
+        || result.method.len() > 120
+        || result.expires_at.len() > 40
+        || result.retry_after < 0
+        || result.retry_after > 86400
+        || [
+            &result.challenge_id,
+            &result.method,
+            &result.expires_at,
+            &result.code,
+        ]
+        .iter()
+        .any(|s| s.chars().any(char::is_control))
+    {
+        return Err(Error::CommandFailed);
+    }
+    Ok(result)
+}
+fn reddit_batch_projection(raw: &[u8]) -> Result<RedditBatchResponse> {
+    let result: RedditBatchResponse =
+        serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
+    if !matches!(
+        result.status.as_str(),
+        "idle" | "active" | "challenge" | "completed" | "cancelled" | "error"
+    ) || (!result.current_id.is_empty() && !valid_id(&result.current_id))
+        || result.accounts.len() > 100
+    {
+        return Err(Error::CommandFailed);
+    }
+    for a in &result.accounts {
+        if !valid_id(&a.id)
+            || !matches!(
+                a.state.as_str(),
+                "pending" | "challenge" | "success" | "failed"
+            )
+            || (!a.username.is_empty() && !reddit_username(&a.username))
+            || a.challenge_id.len() > 256
+            || a.method.len() > 120
+            || a.expires_at.len() > 40
+        {
+            return Err(Error::CommandFailed);
+        }
+    }
+    Ok(result)
 }
 fn x_login_projection(raw: &[u8]) -> Result<XLoginStatus> {
     let result: XLoginStatus = serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
@@ -344,6 +453,9 @@ pub struct Node {
     x_login: Mutex<Option<XLogin>>,
     x_login_cancel: Notify,
     x_login_cancelled: AtomicBool,
+    reddit_login: Mutex<Option<RedditLoginSlot>>,
+    reddit_login_cancel: Notify,
+    reddit_login_cancelled: AtomicBool,
     x_concurrency: std::sync::atomic::AtomicU8,
     x_login_resources: PathBuf,
     x_login_browser: Option<PathBuf>,
@@ -916,6 +1028,9 @@ impl Node {
             x_login: Mutex::new(None),
             x_login_cancel: Notify::new(),
             x_login_cancelled: AtomicBool::new(false),
+            reddit_login: Mutex::new(None),
+            reddit_login_cancel: Notify::new(),
+            reddit_login_cancelled: AtomicBool::new(false),
             x_concurrency: std::sync::atomic::AtomicU8::new(
                 crate::preferences::default_x_concurrency(),
             ),
@@ -1417,6 +1532,327 @@ impl Node {
         let mut login = self.x_login.lock().await;
         Self::close_x_login(&mut login).await;
         Ok(())
+    }
+    pub async fn start_reddit_login(
+        &self,
+        id: String,
+        reconnect: bool,
+        username: String,
+        password: String,
+    ) -> Result<RedditLoginStatus> {
+        valid_selection("reddit_read", &id, 1)?;
+        if username.is_empty()
+            || username.len() > 64
+            || password.is_empty()
+            || password.len() > 1024
+        {
+            return Err(Error::InvalidInput);
+        }
+        let mut child = {
+            let mut slot = self.reddit_login.lock().await;
+            if slot.is_some() {
+                return Err(Error::LoginBusy);
+            }
+            self.reddit_login_cancelled.store(false, Ordering::SeqCst);
+            let mut command = self.command(&["accounts", "login-reddit"])?;
+            let child = command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
+            *slot = Some(RedditLoginSlot {
+                mode: RedditLoginMode::Single,
+                in_flight: true,
+                child: None,
+            });
+            Some(XLogin {
+                child,
+                id: id.clone(),
+            })
+        };
+        let payload = json!({"action":"start","id":id,"reconnect":reconnect,"username":username,"password":password});
+        self.reddit_login_exchange(&mut child, payload).await
+    }
+    pub async fn continue_reddit_login(
+        &self,
+        id: String,
+        challenge_id: String,
+        code: String,
+    ) -> Result<RedditLoginStatus> {
+        if !valid_id(&id) || challenge_id.is_empty() || challenge_id.len() > 256 || code.len() > 128
+        {
+            return Err(Error::InvalidInput);
+        }
+        let mut child = {
+            let mut slot = self.reddit_login.lock().await;
+            let Some(active) = slot.as_mut() else {
+                return Err(Error::InvalidInput);
+            };
+            if active.mode != RedditLoginMode::Single
+                || active.in_flight
+                || active.child.as_ref().is_none_or(|p| p.id != id)
+            {
+                return Err(Error::LoginBusy);
+            }
+            active.in_flight = true;
+            active.child.take()
+        };
+        self.reddit_login_exchange(
+            &mut child,
+            json!({"action":"continue","id":id,"challenge_id":challenge_id,"code":code}),
+        )
+        .await
+    }
+    async fn reddit_login_exchange(
+        &self,
+        login: &mut Option<XLogin>,
+        message: Value,
+    ) -> Result<RedditLoginStatus> {
+        let cancelled = self.reddit_login_cancel.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+        let result = {
+            let request = async {
+                let pending = login.as_mut().ok_or(Error::LoginFailed)?;
+                let mut raw = serde_json::to_vec(&message).map_err(|_| Error::InvalidInput)?;
+                raw.push(b'\n');
+                pending
+                    .child
+                    .stdin
+                    .as_mut()
+                    .ok_or(Error::LoginFailed)?
+                    .write_all(&raw)
+                    .await
+                    .map_err(|_| Error::LoginFailed)?;
+                raw.fill(0);
+                let stdout = pending.child.stdout.as_mut().ok_or(Error::LoginFailed)?;
+                let mut output = Vec::new();
+                loop {
+                    let byte = stdout.read_u8().await.map_err(|_| Error::LoginFailed)?;
+                    if byte == b'\n' {
+                        break;
+                    }
+                    if output.len() >= 2048 {
+                        return Err(Error::CommandFailed);
+                    }
+                    output.push(byte);
+                }
+                reddit_login_projection(&output)
+            };
+            if self.reddit_login_cancelled.load(Ordering::SeqCst) {
+                Err(Error::LoginFailed)
+            } else {
+                tokio::select! {
+                    _ = cancelled => Err(Error::LoginFailed),
+                    result = tokio::time::timeout(Duration::from_secs(600), request) => result.map_err(|_| Error::CommandTimeout).and_then(|r| r),
+                }
+            }
+        };
+        let keep = result.as_ref().is_ok_and(|r| r.status == "pending")
+            && !self.reddit_login_cancelled.load(Ordering::SeqCst);
+        {
+            let mut slot = self.reddit_login.lock().await;
+            if keep {
+                if let Some(active) = slot.as_mut() {
+                    active.in_flight = false;
+                    active.child = login.take();
+                }
+            } else {
+                *slot = None;
+            }
+        }
+        if login.is_some() {
+            Self::close_x_login(login).await;
+        }
+        result
+    }
+    pub async fn cancel_reddit_login(&self) -> Result<()> {
+        self.reddit_login_cancelled.store(true, Ordering::SeqCst);
+        self.reddit_login_cancel.notify_waiters();
+        let mut parked = {
+            let mut slot = self.reddit_login.lock().await;
+            if slot.as_ref().is_some_and(|s| !s.in_flight) {
+                slot.take().and_then(|s| s.child)
+            } else {
+                None
+            }
+        };
+        Self::close_x_login(&mut parked).await;
+        Ok(())
+    }
+    pub async fn reddit_batch_status(&self) -> Result<RedditBatchResponse> {
+        let raw = self
+            .call(&["accounts", "login-reddit-batch", "status"], None, 5)
+            .await?;
+        reddit_batch_projection(&raw)
+    }
+    async fn reddit_batch_exchange(&self, message: Value) -> Result<RedditBatchResponse> {
+        let mut child = {
+            let mut slot = self.reddit_login.lock().await;
+            match slot.as_mut() {
+                Some(active) if active.mode != RedditLoginMode::Batch || active.in_flight => {
+                    return Err(Error::LoginBusy);
+                }
+                Some(active) => {
+                    self.reddit_login_cancelled.store(false, Ordering::SeqCst);
+                    active.in_flight = true;
+                    match active.child.take() {
+                        Some(existing) => Some(existing),
+                        None => {
+                            let mut command = self.command(&["accounts", "login-reddit-batch"])?;
+                            let spawned =
+                                command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
+                            Some(XLogin {
+                                child: spawned,
+                                id: String::new(),
+                            })
+                        }
+                    }
+                }
+                None => {
+                    self.reddit_login_cancelled.store(false, Ordering::SeqCst);
+                    let mut command = self.command(&["accounts", "login-reddit-batch"])?;
+                    let spawned = command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
+                    *slot = Some(RedditLoginSlot {
+                        mode: RedditLoginMode::Batch,
+                        in_flight: true,
+                        child: None,
+                    });
+                    Some(XLogin {
+                        child: spawned,
+                        id: String::new(),
+                    })
+                }
+            }
+        };
+        let cancelled = self.reddit_login_cancel.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+        let result = {
+            let request = async {
+                let pending = child.as_mut().ok_or(Error::LoginFailed)?;
+                let mut raw = serde_json::to_vec(&message).map_err(|_| Error::InvalidInput)?;
+                raw.push(b'\n');
+                pending
+                    .child
+                    .stdin
+                    .as_mut()
+                    .ok_or(Error::LoginFailed)?
+                    .write_all(&raw)
+                    .await
+                    .map_err(|_| Error::LoginFailed)?;
+                raw.fill(0);
+                let stdout = pending.child.stdout.as_mut().ok_or(Error::LoginFailed)?;
+                let mut output = Vec::new();
+                loop {
+                    let byte = stdout.read_u8().await.map_err(|_| Error::LoginFailed)?;
+                    if byte == b'\n' {
+                        break;
+                    }
+                    if output.len() >= OUTPUT_LIMIT {
+                        return Err(Error::CommandFailed);
+                    }
+                    output.push(byte);
+                }
+                reddit_batch_projection(&output)
+            };
+            if self.reddit_login_cancelled.load(Ordering::SeqCst) {
+                Err(Error::LoginFailed)
+            } else {
+                tokio::select! {
+                    _ = cancelled => Err(Error::LoginFailed),
+                    result = tokio::time::timeout(Duration::from_secs(600), request) => result.map_err(|_| Error::CommandTimeout).and_then(|r| r),
+                }
+            }
+        };
+        let keep = result
+            .as_ref()
+            .is_ok_and(|r| !matches!(r.status.as_str(), "completed" | "cancelled" | "idle"))
+            && !self.reddit_login_cancelled.load(Ordering::SeqCst);
+        {
+            let mut slot = self.reddit_login.lock().await;
+            if keep {
+                if let Some(active) = slot.as_mut() {
+                    active.in_flight = false;
+                    active.child = child.take();
+                }
+            } else {
+                *slot = None;
+            }
+        }
+        if child.is_some() {
+            Self::close_x_login(&mut child).await;
+        }
+        result
+    }
+    pub async fn reddit_batch_start(&self, ids: Vec<String>) -> Result<RedditBatchResponse> {
+        if ids.is_empty() || ids.len() > 100 {
+            return Err(Error::InvalidInput);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in &ids {
+            if !valid_id(id) || !seen.insert(id.clone()) {
+                return Err(Error::InvalidInput);
+            }
+        }
+        self.reddit_batch_exchange(json!({"action":"start","ids":ids}))
+            .await
+    }
+    pub async fn reddit_batch_resume(&self) -> Result<RedditBatchResponse> {
+        self.reddit_batch_exchange(json!({"action":"resume"})).await
+    }
+    pub async fn reddit_batch_step(
+        &self,
+        id: String,
+        username: String,
+        password: String,
+    ) -> Result<RedditBatchResponse> {
+        let normalized = username
+            .trim()
+            .strip_prefix("/u/")
+            .or_else(|| username.trim().strip_prefix("/U/"))
+            .or_else(|| username.trim().strip_prefix("u/"))
+            .or_else(|| username.trim().strip_prefix("U/"))
+            .unwrap_or_else(|| username.trim())
+            .trim();
+        if !valid_id(&id)
+            || !reddit_username(normalized)
+            || password.is_empty()
+            || password.len() > 1024
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.reddit_batch_exchange(
+            json!({"action":"step","id":id,"username":normalized,"password":password}),
+        )
+        .await
+    }
+    pub async fn reddit_batch_continue(
+        &self,
+        id: String,
+        challenge_id: String,
+        code: String,
+    ) -> Result<RedditBatchResponse> {
+        if !valid_id(&id) || challenge_id.len() > 256 || code.len() > 128 {
+            return Err(Error::InvalidInput);
+        }
+        self.reddit_batch_exchange(
+            json!({"action":"continue","id":id,"challenge_id":challenge_id,"code":code}),
+        )
+        .await
+    }
+    pub async fn reddit_batch_cancel(&self) -> Result<RedditBatchResponse> {
+        self.reddit_login_cancelled.store(true, Ordering::SeqCst);
+        self.reddit_login_cancel.notify_waiters();
+        let mut parked = {
+            let mut slot = self.reddit_login.lock().await;
+            if slot.as_ref().is_some_and(|s| !s.in_flight) {
+                slot.take().and_then(|s| s.child)
+            } else {
+                None
+            }
+        };
+        Self::close_x_login(&mut parked).await;
+        let raw = self
+            .call(&["accounts", "login-reddit-batch", "cancel"], None, 5)
+            .await?;
+        reddit_batch_projection(&raw)
     }
     pub async fn browser_profiles(&self) -> Result<Vec<BrowserProfile>> {
         let raw = self
@@ -3902,5 +4338,33 @@ esac
             serde_json::from_slice(&std::fs::read(node.state.join("login-start.json")).unwrap())
                 .unwrap();
         assert!(payload.get("aged").is_none());
+    }
+
+    #[test]
+    fn reddit_login_and_batch_projections_enforce_safe_bounds() {
+        let ok = reddit_login_projection(
+            br#"{"status":"pending","id":"r01","challenge_id":"ch-1","method":"browser_challenge"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.status, "pending");
+        assert_eq!(ok.id, "r01");
+        assert!(
+            reddit_login_projection(
+                br#"{"status":"updated","id":"r01","cookies":{"token_v2":"secret"}}"#
+            )
+            .is_err()
+        );
+        let batch = reddit_batch_projection(
+            br#"{"status":"challenge","current_id":"r01","accounts":[{"id":"r01","state":"challenge","challenge_id":"ch-1"},{"id":"r02","state":"pending"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(batch.accounts.len(), 2);
+        assert_eq!(batch.current_id, "r01");
+        assert!(
+            reddit_batch_projection(
+                br#"{"status":"active","current_id":"r01","accounts":[{"id":"r01","state":"unknown"}]}"#
+            )
+            .is_err()
+        );
     }
 }

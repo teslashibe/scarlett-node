@@ -185,7 +185,7 @@ export class SocialLoginService {
     if (proxy && !proxyLease) {
       throw new ServiceError("invalid_request", "proxy_lease is required when proxy_url is set", 400);
     }
-    if (challengeID && !verificationCode) {
+    if (challengeID && !verificationCode && platform !== "reddit") {
       throw new ServiceError("invalid_request", "verification_code is required for continuation", 400);
     }
     let held;
@@ -214,7 +214,7 @@ export class SocialLoginService {
       budget.check();
       if (held) {
         browserHold = this.#browserHolds.take(held.ownerToken);
-        if (platform === "x" && !browserHold) throw new ServiceError("challenge_not_found", "challenge browser is missing or closed", 404);
+        if ((platform === "x" || platform === "reddit") && !browserHold) throw new ServiceError("challenge_not_found", "challenge browser is missing or closed", 404);
       }
       const operation = harvest
         ? this.#runtime.runProfileHarvest(platform, proxyURL, profileID(platform, profileKey), signal)

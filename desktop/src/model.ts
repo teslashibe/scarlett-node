@@ -545,6 +545,70 @@ function readReason(r: ReadResult): string {
   return "Read failed";
 }
 
+export type RedditLoginStatus = {
+  status: "pending" | "updated" | "cancelled" | "error";
+  id?: string;
+  username?: string;
+  code?: string;
+  challenge_id?: string;
+  method?: string;
+  expires_at?: string;
+  retry_after?: number;
+};
+export type RedditBatchAccount = {
+  id: string;
+  state: "pending" | "challenge" | "success" | "failed";
+  username?: string;
+  error_code?: string;
+  challenge_id?: string;
+  method?: string;
+  expires_at?: string;
+};
+export type RedditBatchResponse = {
+  status: "idle" | "active" | "challenge" | "completed" | "cancelled" | "error";
+  code?: string;
+  current_id?: string;
+  accounts: RedditBatchAccount[];
+};
+export function redditBatchStateLabel(state: RedditBatchAccount["state"]): string {
+  switch (state) {
+    case "pending":
+      return "Pending";
+    case "challenge":
+      return "Waiting for challenge";
+    case "success":
+      return "Successful";
+    case "failed":
+      return "Failed";
+  }
+}
+export function redditLoginMessage(result: RedditLoginStatus): string {
+  if (result.status === "updated") {
+    return result.username
+      ? `Connected Reddit · @${result.username} · ${result.id ?? ""}`.trim()
+      : "Reddit account connected";
+  }
+  if (result.status === "cancelled") return "Reddit sign-in cancelled";
+  if (result.status === "pending") {
+    return result.method === "totp"
+      ? "Enter the 2FA code from your authenticator, then continue"
+      : "Complete the Reddit challenge in the open browser window, then continue";
+  }
+  switch (result.code) {
+    case "browser_closed":
+      return "The browser window was closed before sign-in finished. Start again to resume the profile";
+    case "identity_mismatch":
+      return "This login belongs to a different Reddit account. Existing sessions were kept";
+    case "duplicate_account":
+      return "This Reddit account is already connected under another local ID";
+    case "verification_failed":
+      return "Reddit session verification failed through the sticky proxy";
+    case "cooldown":
+      return "Reddit rate-limited sign-in. Wait before trying again";
+    default:
+      return errorMessage(result.code ?? "login_failed");
+  }
+}
 export function readHealth(s: Snapshot, a: Account) {
   const rows: { label: string; detail: string; tone: string }[] = [];
   const h = observedHealth(s, a);
