@@ -1570,6 +1570,7 @@ impl Node {
                 child: None,
             });
             Some(XLogin {
+                reddit: true,
                 child,
                 id: id.clone(),
             })
@@ -1707,6 +1708,7 @@ impl Node {
                             let spawned =
                                 command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
                             Some(XLogin {
+                                reddit: true,
                                 child: spawned,
                                 id: String::new(),
                             })
@@ -1723,6 +1725,7 @@ impl Node {
                         child: None,
                     });
                     Some(XLogin {
+                        reddit: true,
                         child: spawned,
                         id: String::new(),
                     })

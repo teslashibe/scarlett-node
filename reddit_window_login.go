@@ -143,7 +143,8 @@ func runRedditLogin(dir string, input io.Reader, out io.Writer, open redditOpene
 	if req.Action != "start" || !validAccountID(req.ID) {
 		return fail("invalid_input")
 	}
-	lock, err := localfs.LockPrivate(filepath.Join(dir, ".reddit-login.lock"))
+	// One Reddit login lock for the window, password and batch sign-ins.
+	lock, err := localfs.LockPrivate(filepath.Join(dir, "reddit-login.lock"))
 	if err != nil {
 		return fail("login_busy")
 	}

@@ -343,6 +343,7 @@ type redditLoginOperation struct {
 	operation    redditBrowserLoginOperation
 	pending      *redditBrowserLoginChallenge
 	stickyProxy  string
+	target       redditLoginTarget
 	proxyCloser  io.Closer
 	original     *providerAccount
 	prior        []byte
@@ -402,6 +403,7 @@ func (o *redditLoginOperation) close() {
 		o.proxyCloser = nil
 	}
 	o.stickyProxy = ""
+	o.target = redditLoginTarget{}
 	o.original = nil
 	o.operation = redditBrowserLoginOperation{}
 	o.pending = nil
@@ -549,6 +551,7 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 	}
 	stickyProxy := target.endpoint
 	o.stickyProxy = stickyProxy
+	o.target = target
 	if stickyProxy != "" {
 		proxyURL, proxyCloser, err := startXLoginForwardProxy(stickyProxy)
 		if err != nil {
@@ -697,6 +700,13 @@ func (o *redditLoginOperation) finish(ctx context.Context, result *redditBrowser
 	if ctx.Err() != nil {
 		return failure("cancelled")
 	}
+	// As the window sign-in: the route must not have changed during the
+	// login, and the saved session keeps only an exact override, so a
+	// default route follows later Webshare/Decodo changes like reads do.
+	if current, code := redditTarget(o.dir, o.request.ID, o.request.Reconnect); code != "" || current != o.target {
+		return failure("account_changed")
+	}
+	session.Proxy = o.target.override
 	if err := o.commit(ctx, session, identity); err != nil {
 		if errors.Is(err, errDuplicateRedditIdentity) {
 			return failure("duplicate_account")

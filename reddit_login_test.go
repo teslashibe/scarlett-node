@@ -155,6 +155,12 @@ func TestRedditLoginSuccessVerifiesProxyAndRegistersPrivateSession(t *testing.T)
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("session file permissions not 0600: %v %v", info, err)
 	}
+	// A default route is verified through but not saved as an override, so
+	// reads follow later route changes as the window sign-in's do.
+	saved, err := worker.ReadRedditSession(reg.Accounts[0].Path)
+	if err != nil || saved.Proxy != "" {
+		t.Fatalf("new login saved its default route as an override: %v", err)
+	}
 }
 
 func TestRedditLoginChallengeContinuationAndHarvestInSameProfile(t *testing.T) {
@@ -547,11 +553,45 @@ func TestRedditPasswordLoginRefusesUnavailableAndConflictingRoutes(t *testing.T)
 		return syntheticRedditCLIIdentity(ctx, s)
 	}
 	st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Reconnect: true, Username: "Annual-Monitor6423", Password: "pw"})
-	if renew.startCalls != 1 || verified != own {
+	if st.Status != "updated" || renew.startCalls != 1 || verified != own {
 		t.Fatalf("reconnect did not keep the exact override: %+v", st)
 	}
 	reg, err := loadAccounts(accountFilePath(dir))
 	if err != nil || len(reg.Accounts) != 1 {
 		t.Fatal("registry changed")
+	}
+	saved, err := worker.ReadRedditSession(reg.Accounts[0].Path)
+	if err != nil || saved.Proxy != own {
+		t.Fatal("reconnect lost the saved override")
+	}
+}
+
+// The window and password sign-ins share one lock, so two browsers never
+// drive Reddit sign-in on this node at once.
+func TestRedditWindowAndPasswordSignInShareOneLock(t *testing.T) {
+	dir := connectionsFixture(t)
+	setBrowserRoute(t, dir, browserRoute)
+	if err := prepareStateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	held := &fakeRedditBackend{startFn: func(context.Context, redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+		return &redditBrowserLoginResult{Challenge: &redditBrowserLoginChallenge{ID: "c1", Method: "totp", ExpiresAt: time.Now().Add(time.Minute)}}, nil
+	}}
+	op := newRedditLoginOperation(dir, held)
+	op.skipPrecheck = true
+	if st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "Annual-Monitor6423", Password: "pw"}); st.Status != "pending" {
+		t.Fatalf("expected a pending password sign-in: %+v", st)
+	}
+	defer op.close()
+	var out bytes.Buffer
+	in := strings.NewReader(`{"action":"start","id":"r02"}` + "\n")
+	if err := runRedditLogin(dir, in, &out, func(context.Context, string) (redditWindow, error) {
+		t.Error("window opened during a password sign-in")
+		return &redditTestWindow{}, nil
+	}, syntheticRedditCLIIdentity); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"login_busy"`) {
+		t.Fatalf("window sign-in not refused: %s", out.String())
 	}
 }
