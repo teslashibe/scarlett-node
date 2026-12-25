@@ -147,7 +147,9 @@ fn project(raw: &[u8]) -> Result<Report> {
         // Reddit 100 + 100, X 32 + 32 (accounts.go ceilings).
         || r.routes.len() > 267
         || r.files.len() > 99
-        || r.changed > 99
+        // changed counts one service's saved routes without an override:
+        // up to 100 for Reddit.
+        || r.changed > 100
         || !r.routes.iter().all(Route::valid)
         || !r
             .files
@@ -312,6 +314,11 @@ impl Node {
                 if login.is_some() {
                     return Err(Error::LoginBusy);
                 }
+                // A password or batch Reddit sign-in holds its route until it saves.
+                let reddit = self.reddit_login.try_lock().map_err(|_| Error::LoginBusy)?;
+                if reddit.is_some() {
+                    return Err(Error::LoginBusy);
+                }
                 if save
                     && self
                         .running
@@ -418,6 +425,11 @@ impl Node {
                 let _guard = self.mutation.lock().await;
                 let login = self.x_login.try_lock().map_err(|_| Error::LoginBusy)?;
                 if login.is_some() {
+                    return Err(Error::LoginBusy);
+                }
+                // A password or batch Reddit sign-in holds its route until it saves.
+                let reddit = self.reddit_login.try_lock().map_err(|_| Error::LoginBusy)?;
+                if reddit.is_some() {
                     return Err(Error::LoginBusy);
                 }
                 if repair
@@ -541,6 +553,8 @@ printf '%s\n' '{"status":"updated","code":""}'
         assert!(
             project(br#"{"result":"ok","changed":0,"stamp":"","credential":"secret"}"#).is_err()
         );
+        assert!(project(br#"{"result":"ok","changed":100,"stamp":""}"#).is_ok());
+        assert!(project(br#"{"result":"ok","changed":101,"stamp":""}"#).is_err());
         let report = project(br#"{"result":"ok","changed":1,"stamp":"native-only"}"#).unwrap();
         assert!(
             !serde_json::to_string(&report)
