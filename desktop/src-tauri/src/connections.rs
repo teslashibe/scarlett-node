@@ -143,9 +143,11 @@ impl Route {
 fn project(raw: &[u8]) -> Result<Report> {
     let r: Report = serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
     if !code(&r.result)
-        || r.routes.len() > 131
-        || r.files.len() > 64
-        || r.changed > 32
+        // web + two service bases + (enumerated + saved) per service:
+        // Reddit 100 + 100, X 32 + 32 (accounts.go ceilings).
+        || r.routes.len() > 267
+        || r.files.len() > 99
+        || r.changed > 99
         || !r.routes.iter().all(Route::valid)
         || !r
             .files
@@ -383,7 +385,7 @@ impl Node {
                 let mut report = self
                     .run_connections(json!({"op":"plan_repair"}), 10)
                     .await?;
-                if report.files.len() > 32
+                if report.files.len() > 99
                     || report.files.iter().any(|row| {
                         row.route.service != "reddit_read"
                             || row.route.kind != "webshare"

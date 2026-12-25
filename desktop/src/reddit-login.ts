@@ -6,7 +6,7 @@ const errors: Record<string, string> = {
   route_unavailable: "Configure Webshare or Decodo for Reddit before opening Chrome.",
   route_conflict: "Another account uses this proxy session. Choose a different local ID.",
   account_changed: "The account or route changed. Check the local ID and reopen sign-in.",
-  full: "You already have 32 Reddit accounts on this device.",
+  full: "You already have 100 Reddit accounts on this device.",
   duplicate_account: "This Reddit account is already connected. Select it in All accounts to reconnect.",
   identity_mismatch: "This is a different Reddit account. Your saved session hasn’t changed.",
   verification_failed: "Reddit couldn’t verify this session. Check the route and try signing in again.",

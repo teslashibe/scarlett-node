@@ -1,6 +1,7 @@
 import { $, escape, setupConnections } from "./connections.ts";
 import { icon, logo } from "./icons.ts";
 import {
+  accountLimit,
   accountRow,
   keyOf,
   provider,
@@ -195,7 +196,7 @@ export function setupOperator(controls: Controls) {
       " of " +
       group.length +
       " accounts" +
-      (page === "all" ? "" : " · " + (32 - group.length) + " spaces left");
+      (page === "all" ? "" : " · " + (accountLimit(page) - group.length) + " spaces left");
     const selected = rows.find((r) => r.key === selection) ?? (wide.matches && details ? rows[0] : undefined);
     if (selected) selection = selected.key;
     replace(

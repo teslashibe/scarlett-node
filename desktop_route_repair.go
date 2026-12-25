@@ -25,11 +25,11 @@ type redditRepair struct {
 func planRedditRepair(dir string, b *routeBook, account providerAccount) (redditRepair, bool) {
 	var none redditRepair
 	id := account.ID
-	if account.Service != "reddit_read" || len(id) != 3 || id[0] != 'r' {
+	if account.Service != "reddit_read" || len(id) < 3 || id[0] != 'r' {
 		return none, false
 	}
 	n, err := strconv.Atoi(id[1:])
-	if err != nil || n < 2 || n > maxProviderAccounts || fmt.Sprintf("r%02d", n) != id {
+	if err != nil || n < 2 || n > maxAccountsForService(account.Service) || fmt.Sprintf("r%02d", n) != id {
 		return none, false
 	}
 	current := b.saved[routeIndex(account.Service, id)]

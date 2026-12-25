@@ -96,7 +96,7 @@ For X there are two ways to run step 2. **MPC-TLS** is the standard TLSNotary mo
     </td>
     <td width="33%" valign="top">
       <b>Multiple accounts</b><br>
-      Up to 32 Codex, 32 X and 32 Reddit accounts per node, fair rotation, and per-account cooldowns that survive restart.
+      Up to 32 Codex, 32 X and 100 Reddit accounts per node, fair rotation, and per-account cooldowns that survive restart.
     </td>
     <td width="33%" valign="top">
       <b>Desktop or headless</b><br>

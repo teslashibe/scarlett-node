@@ -319,7 +319,7 @@ func (b *routeBook) rows(reg accountFile) []routeRow {
 	for _, s := range []string{"reddit_read", "x_read"} {
 		out = append(out, b.route(s, s[:1]+"01", ""))
 		out[len(out)-1].ID = "" // base label, independent of a saved override
-		for n := 1; n <= maxProviderAccounts; n++ {
+		for n := 1; n <= maxAccountsForService(s); n++ {
 			id := fmt.Sprintf("%s%02d", s[:1], n)
 			if _, ok := b.saved[routeIndex(s, id)]; !ok {
 				out = append(out, b.route(s, id, ""))
@@ -380,7 +380,7 @@ func planImport(b *routeBook, path, id string) (importRow, []byte) {
 		row.Result = "duplicate"
 		return row, nil
 	}
-	if b.counts[s] >= maxProviderAccounts {
+	if b.counts[s] >= maxAccountsForService(s) {
 		row.Result = "full"
 		return row, nil
 	}
@@ -388,7 +388,7 @@ func planImport(b *routeBook, path, id string) (importRow, []byte) {
 		return row, nil
 	}
 	// Prefer a free, non-overlapping number. Never move existing accounts.
-	for i := 1; i <= maxProviderAccounts; i++ {
+	for i := 1; i <= maxAccountsForService(s); i++ {
 		next := fmt.Sprintf("%s%02d", s[:1], i)
 		if id != "" && id != next {
 			continue
