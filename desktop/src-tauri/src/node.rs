@@ -1257,9 +1257,17 @@ impl Node {
     pub(crate) fn binary(&self) -> &Path {
         &self.binary
     }
-    /// A provider login is in progress; an update waits for it.
+    /// A provider login is in progress; an update waits for it. That covers
+    /// Reddit's password and batch sign-ins, which hold the Reddit slot while
+    /// parked as well as in flight. Each lock is released before the next.
     pub(crate) async fn login_in_progress(&self) -> bool {
-        self.login.lock().await.is_some() || self.x_login.lock().await.is_some()
+        if self.login.lock().await.is_some() {
+            return true;
+        }
+        if self.x_login.lock().await.is_some() {
+            return true;
+        }
+        self.reddit_login.lock().await.is_some()
     }
     /// Whether the operator's pause (the node's drain marker) is set.
     pub(crate) fn drain_marker(&self) -> bool {
@@ -3523,6 +3531,28 @@ esac
         assert!(node.state.join("codex-logins/codex-2").is_dir());
         assert!(node.login.lock().await.is_none());
         assert!(node.accounts().await.unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn reddit_password_and_batch_sign_ins_hold_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = Node::new(
+            temp.path().join("state"),
+            temp.path().join("node"),
+            temp.path().join("helper"),
+        );
+        assert!(!node.login_in_progress().await);
+        for mode in [RedditLoginMode::Single, RedditLoginMode::Batch] {
+            for in_flight in [true, false] {
+                *node.reddit_login.lock().await = Some(RedditLoginSlot {
+                    mode,
+                    in_flight,
+                    child: None,
+                });
+                assert!(node.login_in_progress().await);
+                *node.reddit_login.lock().await = None;
+                assert!(!node.login_in_progress().await);
+            }
+        }
     }
     #[cfg(unix)]
     #[tokio::test]
