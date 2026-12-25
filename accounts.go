@@ -22,7 +22,16 @@ import (
 )
 
 const maxProviderAccounts = 32
+const maxRedditProviderAccounts = 100
+const maxTotalProviderAccounts = maxProviderAccounts*2 + maxRedditProviderAccounts
 const maxAccountsBytes = 65536
+
+func maxAccountsForService(service string) int {
+	if service == "reddit_read" {
+		return maxRedditProviderAccounts
+	}
+	return maxProviderAccounts
+}
 
 type providerAccount struct {
 	ID          string `json:"id"`
@@ -55,7 +64,7 @@ func validAccountID(id string) bool {
 	return true
 }
 func validAccounts(f accountFile) bool {
-	if f.Version != 1 || len(f.Accounts) > maxProviderAccounts*3 {
+	if f.Version != 1 || len(f.Accounts) > maxTotalProviderAccounts {
 		return false
 	}
 	counts, ids, paths := map[string]int{}, map[string]bool{}, map[string]bool{}
@@ -63,7 +72,7 @@ func validAccounts(f accountFile) bool {
 		key := a.Service + ":" + a.ID
 		path := a.Service + ":" + filepath.Clean(a.Path)
 		counts[a.Service]++
-		if !validAccountID(a.ID) || !validProviderService(a.Service) || !filepath.IsAbs(a.Path) || len(a.Path) > 4096 || strings.ContainsAny(a.Path, "\x00\r\n") || a.Concurrency < 1 || a.Concurrency > 32 || counts[a.Service] > maxProviderAccounts || ids[key] || paths[path] {
+		if !validAccountID(a.ID) || !validProviderService(a.Service) || !filepath.IsAbs(a.Path) || len(a.Path) > 4096 || strings.ContainsAny(a.Path, "\x00\r\n") || a.Concurrency < 1 || a.Concurrency > 32 || counts[a.Service] > maxAccountsForService(a.Service) || ids[key] || paths[path] {
 			return false
 		}
 		// Two local names must not reference the same credential inode, even
