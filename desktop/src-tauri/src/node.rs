@@ -307,6 +307,16 @@ struct XLogin {
     child: Child,
     id: String,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedditLoginMode {
+    Single,
+    Batch,
+}
+struct RedditLoginSlot {
+    mode: RedditLoginMode,
+    in_flight: bool,
+    child: Option<XLogin>,
+}
 fn reddit_login_projection(raw: &[u8]) -> Result<RedditLoginStatus> {
     let result: RedditLoginStatus =
         serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
@@ -443,10 +453,9 @@ pub struct Node {
     x_login: Mutex<Option<XLogin>>,
     x_login_cancel: Notify,
     x_login_cancelled: AtomicBool,
-    reddit_login: Mutex<Option<XLogin>>,
+    reddit_login: Mutex<Option<RedditLoginSlot>>,
     reddit_login_cancel: Notify,
     reddit_login_cancelled: AtomicBool,
-    reddit_batch: Mutex<Option<XLogin>>,
     x_concurrency: std::sync::atomic::AtomicU8,
     x_login_resources: PathBuf,
     x_login_browser: Option<PathBuf>,
@@ -1022,7 +1031,6 @@ impl Node {
             reddit_login: Mutex::new(None),
             reddit_login_cancel: Notify::new(),
             reddit_login_cancelled: AtomicBool::new(false),
-            reddit_batch: Mutex::new(None),
             x_concurrency: std::sync::atomic::AtomicU8::new(
                 crate::preferences::default_x_concurrency(),
             ),
@@ -1540,19 +1548,26 @@ impl Node {
         {
             return Err(Error::InvalidInput);
         }
-        let mut login = self.reddit_login.lock().await;
-        if login.is_some() {
-            return Err(Error::LoginBusy);
-        }
-        self.reddit_login_cancelled.store(false, Ordering::SeqCst);
-        let mut command = self.command(&["accounts", "login-reddit"])?;
-        let child = command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
-        *login = Some(XLogin {
-            child,
-            id: id.clone(),
-        });
+        let mut child = {
+            let mut slot = self.reddit_login.lock().await;
+            if slot.is_some() {
+                return Err(Error::LoginBusy);
+            }
+            self.reddit_login_cancelled.store(false, Ordering::SeqCst);
+            let mut command = self.command(&["accounts", "login-reddit"])?;
+            let child = command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
+            *slot = Some(RedditLoginSlot {
+                mode: RedditLoginMode::Single,
+                in_flight: true,
+                child: None,
+            });
+            Some(XLogin {
+                child,
+                id: id.clone(),
+            })
+        };
         let payload = json!({"action":"start","id":id,"reconnect":reconnect,"username":username,"password":password});
-        self.reddit_login_exchange(&mut login, payload).await
+        self.reddit_login_exchange(&mut child, payload).await
     }
     pub async fn continue_reddit_login(
         &self,
@@ -1564,12 +1579,22 @@ impl Node {
         {
             return Err(Error::InvalidInput);
         }
-        let mut login = self.reddit_login.lock().await;
-        if login.as_ref().is_none_or(|p| p.id != id) {
-            return Err(Error::InvalidInput);
-        }
+        let mut child = {
+            let mut slot = self.reddit_login.lock().await;
+            let Some(active) = slot.as_mut() else {
+                return Err(Error::InvalidInput);
+            };
+            if active.mode != RedditLoginMode::Single
+                || active.in_flight
+                || active.child.as_ref().is_none_or(|p| p.id != id)
+            {
+                return Err(Error::LoginBusy);
+            }
+            active.in_flight = true;
+            active.child.take()
+        };
         self.reddit_login_exchange(
-            &mut login,
+            &mut child,
             json!({"action":"continue","id":id,"challenge_id":challenge_id,"code":code}),
         )
         .await
@@ -1619,7 +1644,20 @@ impl Node {
                 }
             }
         };
-        if result.as_ref().map_or(true, |r| r.status != "pending") {
+        let keep = result.as_ref().is_ok_and(|r| r.status == "pending")
+            && !self.reddit_login_cancelled.load(Ordering::SeqCst);
+        {
+            let mut slot = self.reddit_login.lock().await;
+            if keep {
+                if let Some(active) = slot.as_mut() {
+                    active.in_flight = false;
+                    active.child = login.take();
+                }
+            } else {
+                *slot = None;
+            }
+        }
+        if login.is_some() {
             Self::close_x_login(login).await;
         }
         result
@@ -1627,8 +1665,15 @@ impl Node {
     pub async fn cancel_reddit_login(&self) -> Result<()> {
         self.reddit_login_cancelled.store(true, Ordering::SeqCst);
         self.reddit_login_cancel.notify_waiters();
-        let mut login = self.reddit_login.lock().await;
-        Self::close_x_login(&mut login).await;
+        let mut parked = {
+            let mut slot = self.reddit_login.lock().await;
+            if slot.as_ref().is_some_and(|s| !s.in_flight) {
+                slot.take().and_then(|s| s.child)
+            } else {
+                None
+            }
+        };
+        Self::close_x_login(&mut parked).await;
         Ok(())
     }
     pub async fn reddit_batch_status(&self) -> Result<RedditBatchResponse> {
@@ -1638,31 +1683,63 @@ impl Node {
         reddit_batch_projection(&raw)
     }
     async fn reddit_batch_exchange(&self, message: Value) -> Result<RedditBatchResponse> {
-        let mut batch = self.reddit_batch.lock().await;
-        if batch.is_none() {
-            let mut command = self.command(&["accounts", "login-reddit-batch"])?;
-            let child = command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
-            *batch = Some(XLogin {
-                child,
-                id: String::new(),
-            });
-        }
+        let mut child = {
+            let mut slot = self.reddit_login.lock().await;
+            match slot.as_mut() {
+                Some(active) if active.mode != RedditLoginMode::Batch || active.in_flight => {
+                    return Err(Error::LoginBusy);
+                }
+                Some(active) => {
+                    self.reddit_login_cancelled.store(false, Ordering::SeqCst);
+                    active.in_flight = true;
+                    match active.child.take() {
+                        Some(existing) => Some(existing),
+                        None => {
+                            let mut command = self.command(&["accounts", "login-reddit-batch"])?;
+                            let spawned =
+                                command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
+                            Some(XLogin {
+                                child: spawned,
+                                id: String::new(),
+                            })
+                        }
+                    }
+                }
+                None => {
+                    self.reddit_login_cancelled.store(false, Ordering::SeqCst);
+                    let mut command = self.command(&["accounts", "login-reddit-batch"])?;
+                    let spawned = command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
+                    *slot = Some(RedditLoginSlot {
+                        mode: RedditLoginMode::Batch,
+                        in_flight: true,
+                        child: None,
+                    });
+                    Some(XLogin {
+                        child: spawned,
+                        id: String::new(),
+                    })
+                }
+            }
+        };
+        let cancelled = self.reddit_login_cancel.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
         let result = {
-            let pending = batch.as_mut().ok_or(Error::LoginFailed)?;
-            let mut raw = serde_json::to_vec(&message).map_err(|_| Error::InvalidInput)?;
-            raw.push(b'\n');
-            pending
-                .child
-                .stdin
-                .as_mut()
-                .ok_or(Error::LoginFailed)?
-                .write_all(&raw)
-                .await
-                .map_err(|_| Error::LoginFailed)?;
-            raw.fill(0);
-            let stdout = pending.child.stdout.as_mut().ok_or(Error::LoginFailed)?;
-            let mut output = Vec::new();
-            let read = async {
+            let request = async {
+                let pending = child.as_mut().ok_or(Error::LoginFailed)?;
+                let mut raw = serde_json::to_vec(&message).map_err(|_| Error::InvalidInput)?;
+                raw.push(b'\n');
+                pending
+                    .child
+                    .stdin
+                    .as_mut()
+                    .ok_or(Error::LoginFailed)?
+                    .write_all(&raw)
+                    .await
+                    .map_err(|_| Error::LoginFailed)?;
+                raw.fill(0);
+                let stdout = pending.child.stdout.as_mut().ok_or(Error::LoginFailed)?;
+                let mut output = Vec::new();
                 loop {
                     let byte = stdout.read_u8().await.map_err(|_| Error::LoginFailed)?;
                     if byte == b'\n' {
@@ -1675,16 +1752,32 @@ impl Node {
                 }
                 reddit_batch_projection(&output)
             };
-            tokio::time::timeout(Duration::from_secs(600), read)
-                .await
-                .map_err(|_| Error::CommandTimeout)
-                .and_then(|r| r)
+            if self.reddit_login_cancelled.load(Ordering::SeqCst) {
+                Err(Error::LoginFailed)
+            } else {
+                tokio::select! {
+                    _ = cancelled => Err(Error::LoginFailed),
+                    result = tokio::time::timeout(Duration::from_secs(600), request) => result.map_err(|_| Error::CommandTimeout).and_then(|r| r),
+                }
+            }
         };
-        if result
+        let keep = result
             .as_ref()
-            .map_or(true, |r| matches!(r.status.as_str(), "completed" | "cancelled" | "idle"))
+            .is_ok_and(|r| !matches!(r.status.as_str(), "completed" | "cancelled" | "idle"))
+            && !self.reddit_login_cancelled.load(Ordering::SeqCst);
         {
-            Self::close_x_login(&mut batch).await;
+            let mut slot = self.reddit_login.lock().await;
+            if keep {
+                if let Some(active) = slot.as_mut() {
+                    active.in_flight = false;
+                    active.child = child.take();
+                }
+            } else {
+                *slot = None;
+            }
+        }
+        if child.is_some() {
+            Self::close_x_login(&mut child).await;
         }
         result
     }
@@ -1738,8 +1831,17 @@ impl Node {
         .await
     }
     pub async fn reddit_batch_cancel(&self) -> Result<RedditBatchResponse> {
-        let mut batch = self.reddit_batch.lock().await;
-        Self::close_x_login(&mut batch).await;
+        self.reddit_login_cancelled.store(true, Ordering::SeqCst);
+        self.reddit_login_cancel.notify_waiters();
+        let mut parked = {
+            let mut slot = self.reddit_login.lock().await;
+            if slot.as_ref().is_some_and(|s| !s.in_flight) {
+                slot.take().and_then(|s| s.child)
+            } else {
+                None
+            }
+        };
+        Self::close_x_login(&mut parked).await;
         let raw = self
             .call(&["accounts", "login-reddit-batch", "cancel"], None, 5)
             .await?;

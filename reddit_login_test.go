@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,17 +110,30 @@ func TestRedditLoginSuccessVerifiesProxyAndRegistersPrivateSession(t *testing.T)
 		return worker.VerifiedRedditIdentity{ID: "t2_r01", Username: "RedditUser01"}, nil
 	}
 
-	var out bytes.Buffer
-	in := strings.NewReader(`{"action":"start","id":"r01","username":"RedditUser01","password":"super-secret-password"}` + "\n")
-	if err := redditLoginCommandWithBackend(in, &out, backend, verify); err != nil {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- redditLoginCommandWithBackend(inR, outW, backend, verify)
+		_ = outW.Close()
+	}()
+	if _, err := io.WriteString(inW, `{"action":"start","id":"r01","username":"RedditUser01","password":"super-secret-password"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(outR).ReadString('\n')
+	_ = inW.Close()
+	if err != nil {
+		t.Fatalf("read login response failed: %v", err)
+	}
+	if err := <-done; err != nil {
 		t.Fatalf("redditLoginCommand failed: %v", err)
 	}
-	if strings.Contains(out.String(), "super-secret-password") || strings.Contains(out.String(), "tok-r01") || strings.Contains(out.String(), "secretpass") {
-		t.Fatalf("sensitive material leaked in output: %s", out.String())
+	if strings.Contains(line, "super-secret-password") || strings.Contains(line, "tok-r01") || strings.Contains(line, "secretpass") {
+		t.Fatalf("sensitive material leaked in output: %s", line)
 	}
 	var st redditLoginStatus
-	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &st); err != nil || st.Status != "updated" || st.ID != "r01" || st.Username != "RedditUser01" {
-		t.Fatalf("unexpected status: %s (err=%v)", out.String(), err)
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &st); err != nil || st.Status != "updated" || st.ID != "r01" || st.Username != "RedditUser01" {
+		t.Fatalf("unexpected status: %s (err=%v)", line, err)
 	}
 	if verifiedProxy != stickyProxy {
 		t.Fatalf("expected verification through sticky proxy %q, got %q", stickyProxy, verifiedProxy)
@@ -284,5 +299,122 @@ func TestRedditLoginRejectsMissingCookiesWrongIdentityDuplicateBrowserClosedAndC
 	r01After, _ := readLocalFile(r01Path, 65536)
 	if !bytes.Equal(r01Before, r01After) {
 		t.Fatal("existing r01 session was modified after failed/cancelled attempts")
+	}
+}
+
+func TestRedditLoginPipeCloseMidRequestCancelsAndDisposesBrowser(t *testing.T) {
+	dir := setupRedditLoginState(t)
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	backend := &fakeRedditBackend{
+		startFn: func(ctx context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+			close(started)
+			<-ctx.Done()
+			close(cancelled)
+			return nil, ctx.Err()
+		},
+	}
+	inR, inW := io.Pipe()
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- redditLoginCommandWithBackend(inR, &out, backend, nil)
+	}()
+	if _, err := io.WriteString(inW, `{"action":"start","id":"r01","username":"RedditUser01","password":"pw"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("backend Start was not entered")
+	}
+	// Close stdin mid-request: must cancel ctx and dispose browser hold.
+	_ = inW.Close()
+	select {
+	case <-cancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("closing stdin pipe mid-request did not cancel in-flight login")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("redditLoginCommand returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("redditLoginCommand did not exit after stdin close")
+	}
+	if backend.cancelCalls < 1 {
+		t.Fatalf("expected browser hold Cancel on mid-request EOF, got %d", backend.cancelCalls)
+	}
+	// Lock must be released after exit.
+	op := newRedditLoginOperation(dir, &fakeRedditBackend{
+		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+			return validFakeRedditResult("r01"), nil
+		},
+	})
+	op.verify = func(_ context.Context, _ worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
+		return worker.VerifiedRedditIdentity{ID: "t2_r01", Username: "RedditUser01"}, nil
+	}
+	if st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "RedditUser01", Password: "pw"}); st.Status != "updated" {
+		t.Fatalf("lock was not released after mid-request EOF: %+v", st)
+	}
+}
+
+func TestRedditLoginSingleLockBlocksSecondAccountAndBatch(t *testing.T) {
+	dir := setupRedditLoginState(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	backend1 := &fakeRedditBackend{
+		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+			return &redditBrowserLoginResult{
+				Challenge: &redditBrowserLoginChallenge{ID: "ch-lock", Method: "browser_challenge", ExpiresAt: now.Add(5 * time.Minute)},
+			}, nil
+		},
+	}
+	op1 := newRedditLoginOperation(dir, backend1)
+	op1.now = func() time.Time { return now }
+	defer op1.close()
+	if st := op1.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "User01", Password: "pw"}); st.Status != "pending" {
+		t.Fatalf("expected r01 pending, got %+v", st)
+	}
+	// Second single login for a different account ID must be rejected as login_busy.
+	op2 := newRedditLoginOperation(dir, &fakeRedditBackend{})
+	if st := op2.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r02", Username: "User02", Password: "pw"}); st.Status != "error" || st.Code != "login_busy" {
+		t.Fatalf("expected login_busy for second single Reddit login, got %+v", st)
+	}
+	// Batch step for a different account ID must also be rejected as login_busy.
+	ctrl := newRedditLoginBatchController(dir, &fakeRedditBackend{}, nil)
+	ctrl.handle(context.Background(), redditBatchMessage{Action: "start", IDs: []string{"r02"}})
+	resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r02", Username: "User02", Password: "pw"})
+	if resp.Code != "login_busy" {
+		t.Fatalf("expected login_busy for batch step while single login holds lock, got %+v", resp)
+	}
+}
+
+func TestRedditLoginPrecheckMismatchedHarvestFallsThroughToPasswordLogin(t *testing.T) {
+	dir := setupRedditLoginState(t)
+	backend := &fakeRedditBackend{
+		harvestFn: func(_ context.Context, _ redditBrowserLoginOperation) (*redditBrowserLoginResult, error) {
+			return validFakeRedditResult("wrong"), nil
+		},
+		startFn: func(_ context.Context, r redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+			if r.Username != "ExpectedUser" || r.Password != "pw" {
+				t.Fatalf("unexpected Start credentials: %+v", r)
+			}
+			return validFakeRedditResult("expected"), nil
+		},
+	}
+	op := newRedditLoginOperation(dir, backend)
+	op.verify = func(_ context.Context, s worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
+		if s.Token == "tok-wrong" {
+			return worker.VerifiedRedditIdentity{ID: "t2_wrong", Username: "WrongUser"}, nil
+		}
+		return worker.VerifiedRedditIdentity{ID: "t2_expected", Username: "ExpectedUser"}, nil
+	}
+	st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r05", Username: "ExpectedUser", Password: "pw"})
+	if st.Status != "updated" || st.ID != "r05" || st.Username != "ExpectedUser" {
+		t.Fatalf("expected fallthrough to password login, got %+v", st)
+	}
+	if backend.harvestCalls != 1 || backend.startCalls != 1 {
+		t.Fatalf("expected 1 harvest precheck + 1 Start call, got harvest=%d start=%d", backend.harvestCalls, backend.startCalls)
 	}
 }

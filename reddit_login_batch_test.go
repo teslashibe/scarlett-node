@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -173,4 +176,117 @@ func TestRedditBatchDoesNotAdvanceOnFailureAndSupportsCancel(t *testing.T) {
 	if resp.Status != "cancelled" || resp.Accounts[0].State != redditBatchStateFailed || resp.Accounts[1].State != redditBatchStatePending {
 		t.Fatalf("unexpected cancel state: %+v", resp)
 	}
+}
+
+func TestRedditBatchCancelAndPipeCloseInterruptRunningStep(t *testing.T) {
+	t.Run("cancel_message", func(t *testing.T) {
+		_ = setupRedditLoginState(t)
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		backend := &fakeRedditBackend{
+			startFn: func(ctx context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+				close(started)
+				<-ctx.Done()
+				close(cancelled)
+				return nil, ctx.Err()
+			},
+		}
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			done <- redditLoginBatchCommandWithBackend(nil, inR, outW, backend, nil)
+			_ = outW.Close()
+		}()
+		reader := bufio.NewReader(outR)
+		if _, err := io.WriteString(inW, `{"action":"start","ids":["r01","r02"]}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reader.ReadString('\n'); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(inW, `{"action":"step","id":"r01","username":"User01","password":"pw"}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("batch step did not start")
+		}
+		// Send cancel while step is blocked in Start.
+		if _, err := io.WriteString(inW, `{"action":"cancel"}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-cancelled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("cancel message did not interrupt running batch step")
+		}
+		// Read step response and cancel response, then close stdin.
+		if _, err := reader.ReadString('\n'); err != nil {
+			t.Fatal(err)
+		}
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var resp redditBatchResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil || resp.Status != "cancelled" {
+			t.Fatalf("expected cancelled response, got %q (err=%v)", line, err)
+		}
+		_ = inW.Close()
+		if err := <-done; err != nil {
+			t.Fatalf("batch command failed: %v", err)
+		}
+		if backend.cancelCalls < 1 {
+			t.Fatalf("expected browser hold Cancel, got %d", backend.cancelCalls)
+		}
+	})
+
+	t.Run("pipe_close", func(t *testing.T) {
+		_ = setupRedditLoginState(t)
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		backend := &fakeRedditBackend{
+			startFn: func(ctx context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+				close(started)
+				<-ctx.Done()
+				close(cancelled)
+				return nil, ctx.Err()
+			},
+		}
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			done <- redditLoginBatchCommandWithBackend(nil, inR, outW, backend, nil)
+			_ = outW.Close()
+		}()
+		reader := bufio.NewReader(outR)
+		_, _ = io.WriteString(inW, `{"action":"start","ids":["r01"]}`+"\n")
+		_, _ = reader.ReadString('\n')
+		_, _ = io.WriteString(inW, `{"action":"step","id":"r01","username":"User01","password":"pw"}`+"\n")
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("batch step did not start")
+		}
+		_ = inW.Close()
+		select {
+		case <-cancelled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("closing stdin pipe did not cancel running batch step")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("batch command returned error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("batch command did not exit after stdin close")
+		}
+		if backend.cancelCalls < 1 {
+			t.Fatalf("expected browser hold Cancel on EOF, got %d", backend.cancelCalls)
+		}
+	})
 }

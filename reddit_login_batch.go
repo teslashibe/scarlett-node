@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/teslashibe/scarlett-node/internal/config"
@@ -539,21 +540,67 @@ func redditLoginBatchCommandWithBackend(args []string, input io.Reader, output i
 	ctrl := newRedditLoginBatchController(dir, backend, verify)
 	defer ctrl.close()
 
-	scanner := bufio.NewScanner(input)
-	scanner.Buffer(make([]byte, 4096), 65536)
-	for scanner.Scan() {
-		var m redditBatchMessage
-		d := json.NewDecoder(bytes.NewReader(scanner.Bytes()))
-		d.DisallowUnknownFields()
-		if d.Decode(&m) != nil || d.Decode(new(any)) != io.EOF {
-			m = redditBatchMessage{Action: "invalid"}
-		}
-		resp := ctrl.handle(ctx, m)
-		m.Password = ""
-		m.Code = ""
-		if err := json.NewEncoder(output).Encode(resp); err != nil {
-			return errors.New("login owner unavailable")
+	messages := make(chan redditBatchMessage, 1)
+	var stepMu sync.Mutex
+	var stepCancel context.CancelFunc
+	cancelRunningStep := func() {
+		stepMu.Lock()
+		fn := stepCancel
+		stepMu.Unlock()
+		if fn != nil {
+			fn()
 		}
 	}
-	return nil
+
+	go func() {
+		defer close(messages)
+		defer cancel()
+		scanner := bufio.NewScanner(input)
+		scanner.Buffer(make([]byte, 4096), 65536)
+		for scanner.Scan() {
+			var m redditBatchMessage
+			d := json.NewDecoder(bytes.NewReader(scanner.Bytes()))
+			d.DisallowUnknownFields()
+			if d.Decode(&m) != nil || d.Decode(new(any)) != io.EOF {
+				m = redditBatchMessage{Action: "invalid"}
+			}
+			if m.Action == "cancel" {
+				cancelRunningStep()
+			}
+			select {
+			case messages <- m:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			cancelRunningStep()
+			return nil
+		case m, ok := <-messages:
+			if !ok {
+				return nil
+			}
+			stepCtx, stopStep := context.WithCancel(ctx)
+			stepMu.Lock()
+			stepCancel = stopStep
+			stepMu.Unlock()
+			resp := ctrl.handle(stepCtx, m)
+			stepMu.Lock()
+			stepCancel = nil
+			stepMu.Unlock()
+			stopStep()
+			m.Password = ""
+			m.Code = ""
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err := json.NewEncoder(output).Encode(resp); err != nil {
+				return errors.New("login owner unavailable")
+			}
+		}
+	}
 }

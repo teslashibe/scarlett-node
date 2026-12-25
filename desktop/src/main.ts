@@ -1029,6 +1029,8 @@ $("reddit-login-cancel").addEventListener("click", () => {
 
 let redditBatchState: RedditBatchResponse | null = null;
 let redditBatchBusy = false;
+let redditBatchCancelling = false;
+let redditBatchVersion = 0;
 function renderRedditBatch(state?: RedditBatchResponse) {
   if (state) redditBatchState = state;
   const s = redditBatchState;
@@ -1055,15 +1057,26 @@ function renderRedditBatch(state?: RedditBatchResponse) {
   else if (current) $("reddit-batch-note").textContent = `Next account: ${current}`;
   else $("reddit-batch-note").textContent = "";
   for (const id of ["reddit-batch-start", "reddit-batch-resume", "reddit-batch-step-submit", "reddit-batch-continue"])
-    $(id).toggleAttribute("disabled", redditBatchBusy);
+    $(id).toggleAttribute("disabled", redditBatchBusy || redditBatchCancelling);
+  $("reddit-batch-cancel").toggleAttribute("disabled", redditBatchCancelling);
 }
 async function runRedditBatch(action: () => Promise<RedditBatchResponse>) {
-  if (redditBatchBusy) return;
+  if (redditBatchBusy || redditBatchCancelling) return;
   redditBatchBusy = true;
+  const version = ++redditBatchVersion;
   renderRedditBatch();
-  try { renderRedditBatch(await action()); }
-  catch (error) { $("reddit-batch-note").textContent = errorMessage(error); }
-  finally { redditBatchBusy = false; renderRedditBatch(); await refresh(); }
+  try {
+    const result = await action();
+    if (version === redditBatchVersion) renderRedditBatch(result);
+  } catch (error) {
+    if (version === redditBatchVersion) $("reddit-batch-note").textContent = errorMessage(error);
+  } finally {
+    if (version === redditBatchVersion) {
+      redditBatchBusy = false;
+      renderRedditBatch();
+      await refresh();
+    }
+  }
 }
 $("reddit-batch-select-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -1075,9 +1088,17 @@ $("reddit-batch-resume").addEventListener("click", () => {
   void runRedditBatch(() => api.redditBatchResume());
 });
 $("reddit-batch-cancel").addEventListener("click", () => {
+  if (redditBatchCancelling) return;
+  ++redditBatchVersion;
+  redditBatchCancelling = true;
+  redditBatchBusy = false;
   $<HTMLInputElement>("reddit-batch-password").value = "";
   $<HTMLInputElement>("reddit-batch-code").value = "";
-  void runRedditBatch(() => api.redditBatchCancel());
+  renderRedditBatch();
+  void api.redditBatchCancel()
+    .then((result) => renderRedditBatch(result))
+    .catch((e) => notice(errorMessage(e), true))
+    .finally(() => { redditBatchCancelling = false; renderRedditBatch(); void refresh(); });
 });
 $("reddit-batch-step-form").addEventListener("submit", (event) => {
   event.preventDefault();

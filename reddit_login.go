@@ -451,10 +451,9 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 	if err := prepareStateDir(o.dir); err != nil {
 		return fail("private_storage_unavailable")
 	}
-	if err := prepareStateDir(filepath.Join(o.dir, "reddit-login-locks")); err != nil {
-		return fail("private_storage_unavailable")
-	}
-	lock, err := localfs.LockPrivate(filepath.Join(o.dir, "reddit-login-locks", m.ID+".lock"))
+	// Single Reddit login lock across single sign-in and batch entry points so
+	// two browsers are never driven at once for any Reddit account ID.
+	lock, err := localfs.LockPrivate(filepath.Join(o.dir, "reddit-login.lock"))
 	if err != nil {
 		return fail("login_busy")
 	}
@@ -554,7 +553,9 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 	}
 	if !o.skipPrecheck {
 		if result, harvestErr := o.backend.Harvest(bounded, o.operation); harvestErr == nil && result != nil && result.Session != nil && hasRequiredRedditCookies(result.Session) {
-			return o.finish(bounded, result, nil)
+			if o.harvestMatchesExpected(bounded, result.Session) {
+				return o.finish(bounded, result, nil)
+			}
 		}
 	}
 	result, err := o.backend.Start(bounded, redditBrowserLoginRequest{
@@ -563,6 +564,38 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 		Operation: o.operation,
 	})
 	return o.finish(bounded, result, err)
+}
+
+func (o *redditLoginOperation) harvestMatchesExpected(ctx context.Context, s *redditBrowserLoginSession) bool {
+	if !hasRequiredRedditCookies(s) {
+		return false
+	}
+	cookies := map[string]string{}
+	for k, v := range s.Cookies {
+		if k != "" && v != "" {
+			cookies[k] = v
+		}
+	}
+	cookies["token_v2"] = s.TokenV2
+	cookies["reddit_session"] = s.RedditSession
+	cookies["csrf_token"] = s.CSRFToken
+	session := worker.RedditSession{
+		Username: normalizeExpectedRedditUsername(o.request.Username),
+		Token:    s.TokenV2,
+		Cookies:  cookies,
+		Proxy:    o.stickyProxy,
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	identity, err := o.verify(verifyCtx, session)
+	if err != nil || verifyCtx.Err() != nil {
+		return false
+	}
+	expected := normalizeExpectedRedditUsername(o.request.Username)
+	if expected != "" && !strings.EqualFold(expected, identity.Username) {
+		return false
+	}
+	return true
 }
 
 func hasRequiredRedditCookies(s *redditBrowserLoginSession) bool {
@@ -828,6 +861,7 @@ func redditLoginCommandWithBackend(input io.Reader, output io.Writer, backend re
 	}()
 	go func() {
 		defer close(messages)
+		defer cancel()
 		scanner := bufio.NewScanner(input)
 		scanner.Buffer(make([]byte, 4096), 16384)
 		for scanner.Scan() {
