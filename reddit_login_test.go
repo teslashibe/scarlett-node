@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -563,6 +564,43 @@ func TestRedditPasswordLoginRefusesUnavailableAndConflictingRoutes(t *testing.T)
 	saved, err := worker.ReadRedditSession(reg.Accounts[0].Path)
 	if err != nil || saved.Proxy != own {
 		t.Fatal("reconnect lost the saved override")
+	}
+}
+
+// A new password sign-in with every Reddit slot taken says full, as the
+// window sign-in does, before any browser starts.
+func TestRedditPasswordLoginRefusesANewAccountWhenFull(t *testing.T) {
+	dir := setupRedditLoginState(t)
+	reg := accountFile{Version: 1, Accounts: []providerAccount{}}
+	for i := 1; i <= maxAccountsForService("reddit_read"); i++ {
+		id := fmt.Sprintf("r%02d", i)
+		reg.Accounts = append(reg.Accounts, providerAccount{ID: id, Service: "reddit_read", Path: filepath.Join(dir, "accounts", "reddit_read-"+id, "session.json"), Concurrency: 1})
+	}
+	raw, err := json.Marshal(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLocalFile(filepath.Dir(accountFilePath(dir)), filepath.Base(accountFilePath(dir)), raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, code := redditTarget(dir, "r101", false); code != "full" {
+		t.Fatalf("window sign-in route check = %q, want full", code)
+	}
+	backend := &fakeRedditBackend{}
+	op := newRedditLoginOperation(dir, backend)
+	op.skipPrecheck = true
+	op.verify = syntheticRedditCLIIdentity
+	st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r101", Username: "FixtureUser", Password: "pw"})
+	if st.Status != "error" || st.Code != "full" {
+		t.Fatalf("full registry: %+v", st)
+	}
+	if backend.startCalls != 0 || backend.harvestCalls != 0 {
+		t.Fatal("a full registry reached the browser")
+	}
+	// An ID already in the registry is not a new account: it stays invalid_input.
+	st = newRedditLoginOperation(dir, backend).handle(context.Background(), redditLoginMessage{Action: "start", ID: "r05", Username: "FixtureUser", Password: "pw"})
+	if st.Status != "error" || st.Code != "invalid_input" {
+		t.Fatalf("existing ID without reconnect: %+v", st)
 	}
 }
 
