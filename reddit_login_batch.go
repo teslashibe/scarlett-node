@@ -100,7 +100,7 @@ func validRedditBatchState(s redditLoginBatchState) bool {
 		return false
 	}
 	for i, a := range s.Accounts {
-		if a.ID != s.IDs[i] || !validRedditBatchStateValue(a.State) {
+		if a.ID != s.IDs[i] || !validRedditBatchStateValue(a.State) || (a.Username != "" && !validRedditUsername(a.Username)) {
 			return false
 		}
 	}
@@ -211,6 +211,11 @@ func (c *redditLoginBatchController) syncExistingSessions(s *redditLoginBatchSta
 
 func (c *redditLoginBatchController) responseFromState(s redditLoginBatchState, status string) redditBatchResponse {
 	accounts := append([]redditBatchAccount(nil), s.Accounts...)
+	for i := range accounts {
+		if accounts[i].Username != "" && !validRedditUsername(accounts[i].Username) {
+			accounts[i].Username = ""
+		}
+	}
 	idx := firstIncompleteBatchIndex(accounts)
 	currentID := ""
 	if idx >= 0 {
@@ -277,6 +282,7 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 		for i := range s.Accounts {
 			if s.Accounts[i].State == redditBatchStateChallenge {
 				s.Accounts[i].State = redditBatchStatePending
+				s.Accounts[i].Username = ""
 				s.Accounts[i].ChallengeID = ""
 				s.Accounts[i].Method = ""
 				s.Accounts[i].ExpiresAt = time.Time{}
@@ -384,7 +390,7 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 		if m.ID != "" && m.ID != target {
 			return fail("invalid_input")
 		}
-		if normalizeExpectedRedditUsername(m.Username) == "" {
+		if !validRedditUsername(normalizeExpectedRedditUsername(m.Username)) {
 			return fail("invalid_input")
 		}
 		// Do not start a second browser while the current account is paused on
@@ -474,15 +480,21 @@ func (c *redditLoginBatchController) runAccountLogin(ctx context.Context, s *red
 	case "updated":
 		c.active = nil
 		s.Accounts[idx].State = redditBatchStateSuccess
-		s.Accounts[idx].Username = status.Username
+		if validRedditUsername(status.Username) {
+			s.Accounts[idx].Username = status.Username
+		} else {
+			s.Accounts[idx].Username = ""
+		}
 		s.Accounts[idx].ErrorCode = ""
 		s.Accounts[idx].ChallengeID = ""
 		s.Accounts[idx].Method = ""
 		s.Accounts[idx].ExpiresAt = time.Time{}
 	case "pending":
 		s.Accounts[idx].State = redditBatchStateChallenge
-		if expected := normalizeExpectedRedditUsername(msg.Username); expected != "" {
+		if expected := normalizeExpectedRedditUsername(msg.Username); validRedditUsername(expected) {
 			s.Accounts[idx].Username = expected
+		} else {
+			s.Accounts[idx].Username = ""
 		}
 		s.Accounts[idx].ErrorCode = ""
 		s.Accounts[idx].ChallengeID = status.ChallengeID
@@ -491,12 +503,14 @@ func (c *redditLoginBatchController) runAccountLogin(ctx context.Context, s *red
 	case "cancelled":
 		c.active = nil
 		s.Accounts[idx].State = redditBatchStatePending
+		s.Accounts[idx].Username = ""
 		s.Accounts[idx].ChallengeID = ""
 		s.Accounts[idx].Method = ""
 		s.Accounts[idx].ExpiresAt = time.Time{}
 	default:
 		c.active = nil
 		s.Accounts[idx].State = redditBatchStateFailed
+		s.Accounts[idx].Username = ""
 		s.Accounts[idx].ErrorCode = status.Code
 		s.Accounts[idx].ChallengeID = ""
 		s.Accounts[idx].Method = ""

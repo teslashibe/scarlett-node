@@ -1803,16 +1803,23 @@ impl Node {
         username: String,
         password: String,
     ) -> Result<RedditBatchResponse> {
+        let normalized = username
+            .trim()
+            .strip_prefix("/u/")
+            .or_else(|| username.trim().strip_prefix("/U/"))
+            .or_else(|| username.trim().strip_prefix("u/"))
+            .or_else(|| username.trim().strip_prefix("U/"))
+            .unwrap_or_else(|| username.trim())
+            .trim();
         if !valid_id(&id)
-            || username.is_empty()
-            || username.len() > 64
+            || !reddit_username(normalized)
             || password.is_empty()
             || password.len() > 1024
         {
             return Err(Error::InvalidInput);
         }
         self.reddit_batch_exchange(
-            json!({"action":"step","id":id,"username":username,"password":password}),
+            json!({"action":"step","id":id,"username":normalized,"password":password}),
         )
         .await
     }

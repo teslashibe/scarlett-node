@@ -373,6 +373,18 @@ func normalizeExpectedRedditUsername(username string) string {
 	return strings.TrimSpace(u)
 }
 
+func validRedditUsername(name string) bool {
+	if len(name) < 1 || len(name) > 32 {
+		return false
+	}
+	for _, ch := range name {
+		if ch != '_' && ch != '-' && !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') && !(ch >= '0' && ch <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
 func (o *redditLoginOperation) close() {
 	if o.lock != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -1054,6 +1054,7 @@ function renderRedditBatch(state?: RedditBatchResponse) {
   else if (s?.status === "challenge") $("reddit-batch-note").textContent = `Complete the challenge for ${current} in the browser window, then continue`;
   else if (s?.status === "cancelled") $("reddit-batch-note").textContent = "Reddit login batch cancelled. Resume when ready";
   else if (s?.status === "error") $("reddit-batch-note").textContent = errorMessage(s.code ?? "login_failed");
+  else if (s?.code) $("reddit-batch-note").textContent = s.code === "restart_login" ? `Sign in again to continue ${current}` : errorMessage(s.code);
   else if (current) $("reddit-batch-note").textContent = `Next account: ${current}`;
   else $("reddit-batch-note").textContent = "";
   for (const id of ["reddit-batch-start", "reddit-batch-resume", "reddit-batch-step-submit", "reddit-batch-continue"])
@@ -1106,7 +1107,11 @@ $("reddit-batch-step-form").addEventListener("submit", (event) => {
   if (!current) return;
   const password = $<HTMLInputElement>("reddit-batch-password").value;
   $<HTMLInputElement>("reddit-batch-password").value = "";
-  const username = $<HTMLInputElement>("reddit-batch-username").value.trim();
+  const username = $<HTMLInputElement>("reddit-batch-username").value.trim().replace(/^\/?u\//i, "").trim();
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(username)) {
+    notice("Enter a Reddit username (1-32 letters, digits, _ or -)", true);
+    return;
+  }
   void runRedditBatch(() => api.redditBatchStep(current, username, password));
 });
 $("reddit-batch-challenge-form").addEventListener("submit", (event) => {

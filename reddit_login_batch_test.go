@@ -368,3 +368,63 @@ func TestRedditBatchRestartResumeAndContinueWithNodeRSPayloads(t *testing.T) {
 		}
 	})
 }
+
+func TestRedditBatchRejectsInvalidUsernamesAndClearsUsernameOnCancelAndFailure(t *testing.T) {
+	dir := setupRedditLoginState(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	backend := &fakeRedditBackend{
+		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+			t.Fatal("backend Start should not be called for invalid Reddit username")
+			return nil, nil
+		},
+		harvestFn: func(_ context.Context, _ redditBrowserLoginOperation) (*redditBrowserLoginResult, error) {
+			t.Fatal("backend Harvest should not be called for invalid Reddit username")
+			return nil, nil
+		},
+	}
+	ctrl := newRedditLoginBatchController(dir, backend, nil)
+	ctrl.now = func() time.Time { return now }
+	ctrl.handle(context.Background(), redditBatchMessage{Action: "start", IDs: []string{"r01"}})
+
+	for _, bad := range []string{"a b", "x@y.z", "user.name", "u/a b", "u/x@y.z"} {
+		resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r01", Username: bad, Password: "pw"})
+		if resp.Status != "error" || resp.Code != "invalid_input" {
+			t.Fatalf("expected invalid_input for %q, got %+v", bad, resp)
+		}
+		resp = ctrl.handle(context.Background(), redditBatchMessage{Action: "harvest", ID: "r01", Username: bad})
+		if resp.Status != "error" || resp.Code != "invalid_input" {
+			t.Fatalf("expected invalid_input on harvest for %q, got %+v", bad, resp)
+		}
+	}
+	if backend.startCalls != 0 || backend.harvestCalls != 0 {
+		t.Fatalf("backend was called on invalid usernames: start=%d harvest=%d", backend.startCalls, backend.harvestCalls)
+	}
+	saved, ok, err := loadRedditBatchState(dir)
+	if err != nil || !ok || saved.Accounts[0].Username != "" {
+		t.Fatalf("invalid username leaked into batch state: %+v err=%v", saved, err)
+	}
+
+	// Challenge -> cancel clears Username and status after cancel passes projection rules.
+	challengeBackend := &fakeRedditBackend{
+		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+			return &redditBrowserLoginResult{
+				Challenge: &redditBrowserLoginChallenge{ID: "ch-1", Method: "browser_challenge", ExpiresAt: now.Add(5 * time.Minute)},
+			}, nil
+		},
+	}
+	ctrl2 := newRedditLoginBatchController(dir, challengeBackend, nil)
+	ctrl2.now = func() time.Time { return now }
+	resp := ctrl2.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r01", Username: "User01", Password: "pw"})
+	if resp.Status != "challenge" || resp.Accounts[0].Username != "User01" {
+		t.Fatalf("expected challenge with User01, got %+v", resp)
+	}
+	resp = ctrl2.handle(context.Background(), redditBatchMessage{Action: "cancel"})
+	if resp.Status != "cancelled" || resp.Accounts[0].Username != "" {
+		t.Fatalf("cancel did not clear Username: %+v", resp)
+	}
+	status := ctrl2.handle(context.Background(), redditBatchMessage{Action: "status"})
+	if status.Status != "active" || status.Accounts[0].Username != "" {
+		t.Fatalf("status after cancel did not pass projection rules: %+v", status)
+	}
+}
