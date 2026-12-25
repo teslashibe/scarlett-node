@@ -539,13 +539,15 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 		},
 	}
 
-	stickyProxy := config.RedditEgressProxyURL(o.dir, m.ID)
-	if stickyProxy == "" && m.Reconnect && len(o.prior) > 0 {
-		var prior worker.RedditSession
-		if json.Unmarshal(o.prior, &prior) == nil && prior.Proxy != "" {
-			stickyProxy = prior.Proxy
-		}
+	// The same route book as the window sign-in: a new login needs a
+	// Webshare or Decodo route of its own (route_unavailable, route_conflict,
+	// full), and a reconnect keeps the saved session's exact override.
+	target, code := redditTarget(o.dir, m.ID, m.Reconnect)
+	if code != "" {
+		o.close()
+		return fail(code)
 	}
+	stickyProxy := target.endpoint
 	o.stickyProxy = stickyProxy
 	if stickyProxy != "" {
 		proxyURL, proxyCloser, err := startXLoginForwardProxy(stickyProxy)

@@ -725,3 +725,11 @@ test("X warm-up stages and daily budget render clear status rows and layout expo
     /<input id="x-ct0"[^>]*><\/label><button type="submit">Connect X<\/button>\s*<label id="x-aged-row" class="check"><input id="x-aged" type="checkbox">Pre-aged X account · skip new-account warm-up<\/label>/,
   );
 });
+
+test("password Reddit sign-in explains the route book's refusals", async () => {
+  const { redditLoginMessage } = await import("../src/model.ts");
+  assert.match(redditLoginMessage({ status: "error", code: "route_unavailable" }), /Webshare or Decodo/);
+  assert.match(redditLoginMessage({ status: "error", code: "route_conflict" }), /Another account uses this proxy session/);
+  assert.match(redditLoginMessage({ status: "error", code: "full" }), /100 Reddit accounts/);
+  assert.match(redditLoginMessage({ status: "error", code: "account_changed" }), /route changed/);
+});

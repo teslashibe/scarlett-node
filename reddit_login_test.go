@@ -85,13 +85,22 @@ func setupRedditLoginState(t *testing.T) string {
 	dir := filepath.Join(t.TempDir(), "state")
 	t.Setenv("SCARLETT_STATE_DIR", dir)
 	t.Setenv("SCARLETT_ACCOUNTS_FILE", filepath.Join(dir, "accounts.json"))
+	// The password sign-in goes through the route book: give each rNN its own
+	// numbered Webshare session (r01 -> 201, r02 -> 202).
+	for _, s := range []string{"X", "REDDIT", "WEB"} {
+		t.Setenv("SCARLETT_"+s+"_EGRESS_PROXY", "")
+		t.Setenv("SCARLETT_"+s+"_EGRESS_PROXY_SECOND", "")
+	}
+	if err := prepareStateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	setBrowserRoute(t, dir, browserRoute)
 	return dir
 }
 
 func TestRedditLoginSuccessVerifiesProxyAndRegistersPrivateSession(t *testing.T) {
 	dir := setupRedditLoginState(t)
-	stickyProxy := "http://user-1:secretpass@127.0.0.1:18080"
-	t.Setenv("SCARLETT_REDDIT_EGRESS_PROXY", stickyProxy)
+	stickyProxy := browserRoute
 
 	backend := &fakeRedditBackend{
 		startFn: func(_ context.Context, r redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
@@ -128,7 +137,7 @@ func TestRedditLoginSuccessVerifiesProxyAndRegistersPrivateSession(t *testing.T)
 	if err := <-done; err != nil {
 		t.Fatalf("redditLoginCommand failed: %v", err)
 	}
-	if strings.Contains(line, "super-secret-password") || strings.Contains(line, "tok-r01") || strings.Contains(line, "secretpass") {
+	if strings.Contains(line, "super-secret-password") || strings.Contains(line, "tok-r01") || strings.Contains(line, "fixturesecret") {
 		t.Fatalf("sensitive material leaked in output: %s", line)
 	}
 	var st redditLoginStatus
@@ -491,5 +500,58 @@ func TestRedditLoginRejectsEmptyNormalizedUsernamesInSingleBatchAndHarvest(t *te
 		if resp.Status != "active" || resp.Code != "restart_login" || resp.CurrentID != "r11" || len(resp.Accounts) != 1 || resp.Accounts[0].State != redditBatchStatePending {
 			t.Fatalf("batch continue without stored username failed for %q: %+v", raw, resp)
 		}
+	}
+}
+
+// The password sign-in uses the same route book as the window sign-in: no
+// route or a route another account holds refuses a new login before any
+// browser starts, and a reconnect keeps the saved session's exact override.
+func TestRedditPasswordLoginRefusesUnavailableAndConflictingRoutes(t *testing.T) {
+	dir := connectionsFixture(t)
+	refused := &fakeRedditBackend{}
+	start := func(id, user string, reconnect bool, backend *fakeRedditBackend) redditLoginStatus {
+		op := newRedditLoginOperation(dir, backend)
+		op.skipPrecheck = true
+		op.verify = syntheticRedditCLIIdentity
+		return op.handle(context.Background(), redditLoginMessage{Action: "start", ID: id, Reconnect: reconnect, Username: user, Password: "pw"})
+	}
+	if st := start("r01", "Annual-Monitor6423", false, refused); st.Status != "error" || st.Code != "route_unavailable" {
+		t.Fatalf("no route: %+v", st)
+	}
+
+	const own = "socks5://fixture-us-201:pass@p.webshare.io:1080"
+	raw := strings.Replace(redditCredential("first"), "socks5://user:pass@p.webshare.io:1080", own, 1)
+	if err := fixtureRedditAccountsCommand([]string{"connect", "reddit_read", "r01", "1"}, strings.NewReader(raw), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	// r02's numbered session (200 + 1) is r01's saved override.
+	setBrowserRoute(t, dir, strings.Replace(own, "201", "200", 1))
+	if st := start("r02", "OtherUser", false, refused); st.Status != "error" || st.Code != "route_conflict" {
+		t.Fatalf("conflicting route: %+v", st)
+	}
+	if refused.startCalls != 0 || refused.harvestCalls != 0 {
+		t.Fatal("a refused route reached the browser")
+	}
+
+	verified := ""
+	renew := &fakeRedditBackend{startFn: func(_ context.Context, r redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+		if !strings.HasPrefix(r.Operation.ProxyURL, "http://127.0.0.1:") {
+			t.Errorf("reconnect not routed through the saved override")
+		}
+		return validFakeRedditResult("renewed"), nil
+	}}
+	op := newRedditLoginOperation(dir, renew)
+	op.skipPrecheck = true
+	op.verify = func(ctx context.Context, s worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
+		verified = s.Proxy
+		return syntheticRedditCLIIdentity(ctx, s)
+	}
+	st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Reconnect: true, Username: "Annual-Monitor6423", Password: "pw"})
+	if renew.startCalls != 1 || verified != own {
+		t.Fatalf("reconnect did not keep the exact override: %+v", st)
+	}
+	reg, err := loadAccounts(accountFilePath(dir))
+	if err != nil || len(reg.Accounts) != 1 {
+		t.Fatal("registry changed")
 	}
 }

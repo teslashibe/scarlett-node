@@ -605,6 +605,14 @@ export function redditLoginMessage(result: RedditLoginStatus): string {
       return "Reddit session verification failed through the sticky proxy";
     case "cooldown":
       return "Reddit rate-limited sign-in. Wait before trying again";
+    case "route_unavailable":
+      return "Configure Webshare or Decodo for Reddit before signing in";
+    case "route_conflict":
+      return "Another account uses this proxy session. Choose a different local ID";
+    case "full":
+      return "You already have 100 Reddit accounts on this device";
+    case "account_changed":
+      return "The account or route changed. Check the local ID and sign in again";
     default:
       return errorMessage(result.code ?? "login_failed");
   }

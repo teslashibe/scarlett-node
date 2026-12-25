@@ -1018,8 +1018,8 @@ function renderRedditBatch(state?: RedditBatchResponse) {
   if (s?.status === "completed") $("reddit-batch-note").textContent = "All selected Reddit accounts connected";
   else if (s?.status === "challenge") $("reddit-batch-note").textContent = `Complete the challenge for ${current} in the browser window, then continue`;
   else if (s?.status === "cancelled") $("reddit-batch-note").textContent = "Reddit login batch cancelled. Resume when ready";
-  else if (s?.status === "error") $("reddit-batch-note").textContent = errorMessage(s.code ?? "login_failed");
-  else if (s?.code) $("reddit-batch-note").textContent = s.code === "restart_login" ? `Sign in again to continue ${current}` : errorMessage(s.code);
+  else if (s?.status === "error") $("reddit-batch-note").textContent = redditLoginMessage({ status: "error", code: s.code ?? "login_failed" });
+  else if (s?.code) $("reddit-batch-note").textContent = s.code === "restart_login" ? `Sign in again to continue ${current}` : redditLoginMessage({ status: "error", code: s.code });
   else if (current) $("reddit-batch-note").textContent = `Next account: ${current}`;
   else $("reddit-batch-note").textContent = "";
   for (const id of ["reddit-batch-start", "reddit-batch-resume", "reddit-batch-step-submit", "reddit-batch-continue"])
