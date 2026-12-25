@@ -85,6 +85,41 @@ export const layout = `
             <label id="x-aged-row" class="check"><input id="x-aged" type="checkbox">Pre-aged X account · skip new-account warm-up</label><p id="x-import-note" class="muted"></p>
           </form>
         </details>
+        <details id="reddit-login-panel" class="connection">
+          <summary aria-label="Sign in to Reddit"><span class="provider-mark" aria-hidden="true">R</span><span>Sign in to Reddit<span class="method-note">Persistent browser sign-in through each account's sticky proxy</span></span></summary>
+          <div class="connection-body">
+            <form id="reddit-login-form">
+              <label>Local account ID for Reddit login<input id="reddit-login-id" autocomplete="off" pattern="[a-z0-9_-]{1,32}" maxlength="32" placeholder="r01" required></label>
+              <label class="check"><input id="reddit-login-reconnect" type="checkbox">Replace the session for an existing local Reddit account</label>
+              <label>Reddit username<input id="reddit-login-username" autocomplete="username" maxlength="64" required></label>
+              <label>Password<input id="reddit-login-password" type="password" autocomplete="current-password" maxlength="1024" required></label>
+              <div class="actions"><button id="reddit-login-start" type="submit">Sign in to Reddit</button><button id="reddit-login-cancel" type="button" class="quiet" hidden>Cancel Reddit login</button></div><p id="reddit-login-note" role="status" class="muted"></p>
+            </form>
+            <form id="reddit-challenge-form" hidden><h3>Complete Reddit challenge</h3><label>2FA code (leave blank after solving a browser challenge)<input id="reddit-login-code" type="password" autocomplete="one-time-code" maxlength="128"></label><button id="reddit-login-continue" type="submit">Continue Reddit login</button></form>
+          </div>
+        </details>
+        <details id="reddit-batch-panel" class="connection">
+          <summary aria-label="Reddit login batch"><span class="provider-mark" aria-hidden="true">R</span><span>Reddit login batch<span class="method-note">Sign in selected Reddit accounts strictly one at a time (up to 100)</span></span></summary>
+          <div class="connection-body">
+            <form id="reddit-batch-select-form">
+              <label>Selected Reddit account IDs (comma or space separated, up to 100)<input id="reddit-batch-ids" autocomplete="off" placeholder="r01, r02, r03" required></label>
+              <div class="actions"><button id="reddit-batch-start" type="submit">Start batch</button><button id="reddit-batch-resume" type="button" class="quiet">Resume batch</button><button id="reddit-batch-cancel" type="button" class="quiet">Cancel batch</button></div>
+            </form>
+            <p id="reddit-batch-note" role="status" class="muted"></p>
+            <form id="reddit-batch-step-form" hidden>
+              <h3 id="reddit-batch-current-title">Next Reddit account</h3>
+              <label>Reddit username<input id="reddit-batch-username" autocomplete="username" maxlength="64" required></label>
+              <label>Password<input id="reddit-batch-password" type="password" autocomplete="current-password" maxlength="1024" required></label>
+              <button id="reddit-batch-step-submit" type="submit">Sign in current account</button>
+            </form>
+            <form id="reddit-batch-challenge-form" hidden>
+              <h3>Complete current Reddit challenge</h3>
+              <label>2FA code (leave blank after solving a browser challenge)<input id="reddit-batch-code" type="password" autocomplete="one-time-code" maxlength="128"></label>
+              <button id="reddit-batch-continue" type="submit">Continue current account</button>
+            </form>
+            <ul id="reddit-batch-list" class="muted"></ul>
+          </div>
+        </details>
         <details id="reddit-panel" class="connection">
           <summary aria-label="Connect a Reddit session"><span class="provider-mark" aria-hidden="true">R</span><span>Connect a Reddit session<span class="method-note">Use a saved token, cookies and sticky proxy</span></span></summary>
           <form id="reddit-form" class="connection-body">

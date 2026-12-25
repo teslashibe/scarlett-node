@@ -484,6 +484,93 @@ async fn cancel_x_login(window: WebviewWindow, node: State<'_, Arc<Node>>) -> no
     node.cancel_x_login().await
 }
 #[tauri::command]
+async fn start_reddit_login(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+    id: String,
+    reconnect: bool,
+    username: String,
+    password: String,
+) -> node::Result<node::RedditLoginStatus> {
+    local_window(&window)?;
+    node.start_reddit_login(id, reconnect, username, password)
+        .await
+}
+#[tauri::command]
+async fn continue_reddit_login(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+    id: String,
+    challenge_id: String,
+    code: String,
+) -> node::Result<node::RedditLoginStatus> {
+    local_window(&window)?;
+    node.continue_reddit_login(id, challenge_id, code).await
+}
+#[tauri::command]
+async fn cancel_reddit_login(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+) -> node::Result<()> {
+    local_window(&window)?;
+    node.cancel_reddit_login().await
+}
+#[tauri::command]
+async fn reddit_batch_status(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+) -> node::Result<node::RedditBatchResponse> {
+    local_window(&window)?;
+    node.reddit_batch_status().await
+}
+#[tauri::command]
+async fn reddit_batch_start(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+    ids: Vec<String>,
+) -> node::Result<node::RedditBatchResponse> {
+    local_window(&window)?;
+    node.reddit_batch_start(ids).await
+}
+#[tauri::command]
+async fn reddit_batch_resume(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+) -> node::Result<node::RedditBatchResponse> {
+    local_window(&window)?;
+    node.reddit_batch_resume().await
+}
+#[tauri::command]
+async fn reddit_batch_step(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+    id: String,
+    username: String,
+    password: String,
+) -> node::Result<node::RedditBatchResponse> {
+    local_window(&window)?;
+    node.reddit_batch_step(id, username, password).await
+}
+#[tauri::command]
+async fn reddit_batch_continue(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+    id: String,
+    challenge_id: String,
+    code: String,
+) -> node::Result<node::RedditBatchResponse> {
+    local_window(&window)?;
+    node.reddit_batch_continue(id, challenge_id, code).await
+}
+#[tauri::command]
+async fn reddit_batch_cancel(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+) -> node::Result<node::RedditBatchResponse> {
+    local_window(&window)?;
+    node.reddit_batch_cancel().await
+}
+#[tauri::command]
 async fn connect_codex(window: WebviewWindow, node: State<'_, Arc<Node>>) -> node::Result<()> {
     local_window(&window)?;
     node.connect_codex(1).await
@@ -684,6 +771,15 @@ fn main() {
             start_x_login,
             continue_x_login,
             cancel_x_login,
+            start_reddit_login,
+            continue_reddit_login,
+            cancel_reddit_login,
+            reddit_batch_status,
+            reddit_batch_start,
+            reddit_batch_resume,
+            reddit_batch_step,
+            reddit_batch_continue,
+            reddit_batch_cancel,
             connect_codex,
             remove_account,
             cancel_login,

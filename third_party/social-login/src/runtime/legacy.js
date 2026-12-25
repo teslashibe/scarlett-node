@@ -1228,7 +1228,12 @@ async function harvestX(proxyUrl, profileKey, signal) {
 }
 
 async function harvestProfile(platform, proxyUrl, profileKey) {
-  const { context, page, close } = await openLoginSession({ proxyUrl, profileKey, stealth: platform === "x" });
+  const { context, page, close } = await openLoginSession({
+    proxyUrl,
+    profileKey,
+    stealth: platform === "x",
+    ...(platform === "reddit" ? { loadCapsolverExt: false } : {}),
+  });
   try {
     const url = platform === "x" ? "https://x.com/home" : "https://www.reddit.com/";
     // A failed navigation must not return stale cookies as a successful harvest.
@@ -2532,16 +2537,24 @@ function redditCookieMap(cookies) {
   return map;
 }
 
-function redditLoginResult(contextCookies, pageUrl, { ok = false, hints = [] } = {}) {
+function redditLoginResult(contextCookies, pageUrl, { ok = false, hints = [], userAgent = "", challenge = false, challengeMethod = "", browserHold = null } = {}) {
   const map = redditCookieMap(contextCookies);
   return {
     ok,
     finalUrl: pageUrl || "https://www.reddit.com/login/",
     cookies: map,
-    session: { reddit_session: map.reddit_session || null, token_v2: map.token_v2 || null, loid: map.loid || null },
+    session: {
+      reddit_session: map.reddit_session || null,
+      token_v2: map.token_v2 || null,
+      csrf_token: map.csrf_token || null,
+      loid: map.loid || null,
+      ...(userAgent ? { user_agent: userAgent } : {}),
+    },
     hints,
     captcha: hints.includes("captcha_required"),
-    challengeMethod: hints.includes("verification_code_required") ? "totp" : "",
+    ...(challenge ? { challenge: true } : {}),
+    challengeMethod: challengeMethod || (hints.includes("verification_code_required") ? "totp" : (challenge ? "browser_challenge" : "")),
+    ...(browserHold ? { browserHold } : {}),
   };
 }
 
@@ -2829,14 +2842,76 @@ async function loginRedditViaCapSolver(context, page, { username, password, otp 
   });
 }
 
+async function finishRedditLogin(session, verificationCode, proxyUrl) {
+  const { context, page, close } = session;
+  let parked = false;
+  try {
+    const otpSel = 'input[name="otp"]:visible, input[autocomplete="one-time-code"]:visible, input[name="verificationCode"]:visible';
+    const code = String(verificationCode || "").trim();
+    if (code) {
+      const otpField = page.locator(otpSel).first();
+      if (await otpField.count().catch(() => 0)) {
+        await otpField.fill(code).catch(() => {});
+        if (!(await clickByText(page, [/^log in$/i, /^login$/i, /^verify$/i, /^continue$/i, /^submit$/i]))) {
+          await page.keyboard.press("Enter").catch(() => {});
+        }
+        await page.waitForTimeout(1500);
+      }
+    }
+    const deadline = Math.min(Date.now() + 15000, currentLoginBudget()?.deadline ?? Infinity);
+    let ok = false;
+    while (Date.now() < deadline) {
+      const map = redditCookieMap(await context.cookies());
+      if (map.reddit_session && isAuthenticatedRedditToken(map.token_v2)) {
+        ok = true;
+        break;
+      }
+      if (!code) break;
+      await page.waitForTimeout(1000);
+    }
+    if (ok) {
+      let cks = await context.cookies();
+      let map = redditCookieMap(cks);
+      if (!map.csrf_token) {
+        await page.goto("https://www.reddit.com/", { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
+        await page.waitForTimeout(1000);
+        cks = await context.cookies();
+      }
+      const userAgent = await page.evaluate(() => navigator.userAgent).catch(() => "");
+      return redditLoginResult(cks, page.url(), { ok: true, userAgent });
+    }
+    const cks = await context.cookies();
+    const body = await page.locator("body").innerText().catch(() => "");
+    const wrongPassword = /incorrect username or password/i.test(body);
+    const otpVisible = Boolean(await page.locator(otpSel).first().count().catch(() => 0));
+    const hints = [];
+    if (otpVisible) hints.push("verification_code_required");
+    else if (!wrongPassword) hints.push("captcha_required");
+    parked = !HEADLESS && !wrongPassword && hints.length > 0;
+    return redditLoginResult(cks, page.url(), {
+      ok: false,
+      hints,
+      challenge: parked,
+      challengeMethod: otpVisible ? "totp" : (parked ? "browser_challenge" : ""),
+      browserHold: parked ? Object.assign(session, { proxyUrl }) : null,
+    });
+  } finally {
+    if (!parked) await close();
+  }
+}
+
 // loginReddit drives Reddit's web login. Prefer CapSolver Enterprise token +
-// shreddit POST (smore parity) when RECAPTCHA_SOLVER_API_KEY is set — cold
-// browser-only profiles routinely fail silent Enterprise risk checks. Without
-// CapSolver, fall back to the warmed-profile in-page click path.
-// Returns the reddit_session + token_v2 cookies the Go client reuses.
-async function loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) {
+// shreddit POST (smore parity) when RECAPTCHA_SOLVER_API_KEY is set and not in
+// managed interactive mode — cold browser-only profiles routinely fail silent
+// Enterprise risk checks. In managed interactive mode, use the persistent
+// visible browser without CapSolver and park challenges in the same window.
+// Returns the reddit_session + token_v2 + csrf_token cookies the Go client reuses.
+async function loginReddit({ username, password, totpSecret, verificationCode, challengeHold }, proxyUrl, profileKey) {
+  if (challengeHold) return finishRedditLogin(challengeHold, verificationCode, proxyUrl);
   username = normalizeRedditUsername(username);
-  const { context, page, close, persistent } = await openLoginSession({ proxyUrl, profileKey });
+  const session = await openLoginSession({ proxyUrl, profileKey, stealth: false, loadCapsolverExt: false });
+  const { context, page, close, persistent } = session;
+  let parked = false;
   try {
     const bodyText = () => page.locator("body").innerText().catch(() => "");
     if (persistent) {
@@ -2877,7 +2952,7 @@ async function loginReddit({ username, password, totpSecret, verificationCode },
     await page.waitForSelector('input[name="username"]', { state: "visible", timeout: 45000 });
 
     const otp = totpSecret ? totpNow(totpSecret) : String(verificationCode || "").trim();
-    if (CAPSOLVER_API_KEY) {
+    if (CAPSOLVER_API_KEY && process.env.SOCIAL_LOGIN_MANAGED !== "1") {
       return await loginRedditViaCapSolver(context, page, { username, password, otp });
     }
 
@@ -2956,6 +3031,7 @@ async function loginReddit({ username, password, totpSecret, verificationCode },
     }
 
     const cks = await context.cookies();
+    const userAgent = await page.evaluate(() => navigator.userAgent).catch(() => "");
     let hints = [];
     if (!ok) {
       const body = await bodyText();
@@ -2977,10 +3053,18 @@ async function loginReddit({ username, password, totpSecret, verificationCode },
       ) {
         hints.push("captcha_required");
       }
+      parked = !HEADLESS && !wrongPassword && (hints.includes("verification_code_required") || hints.includes("captcha_required"));
     }
-    return redditLoginResult(cks, page.url(), { ok, hints });
+    return redditLoginResult(cks, page.url(), {
+      ok,
+      hints,
+      userAgent,
+      challenge: parked,
+      challengeMethod: hints.includes("verification_code_required") ? "totp" : (parked ? "browser_challenge" : ""),
+      browserHold: parked ? Object.assign(session, { proxyUrl }) : null,
+    });
   } finally {
-    await close();
+    if (!parked) await close();
   }
 }
 
@@ -3006,8 +3090,8 @@ const BROWSER_LOGIN_RECIPES = {
       loginTikTok({ username, password, verificationCode }, proxyUrl, profileKey),
   },
   reddit: {
-    run: ({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey) =>
-      loginReddit({ username, password, totpSecret, verificationCode }, proxyUrl, profileKey),
+    run: ({ username, password, totpSecret, verificationCode, challengeHold }, proxyUrl, profileKey) =>
+      loginReddit({ username, password, totpSecret, verificationCode, challengeHold }, proxyUrl, profileKey),
   },
 };
 

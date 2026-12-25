@@ -192,6 +192,15 @@ func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writ
 	if len(args) == 1 && args[0] == "login-x" {
 		return xLoginCommand(input, output)
 	}
+	if len(args) > 1 && args[0] == "login-reddit" {
+		return redditLoginTerminalCommand(args[1:], input, output)
+	}
+	if len(args) == 1 && args[0] == "login-reddit" {
+		return redditLoginCommand(input, output)
+	}
+	if len(args) >= 1 && args[0] == "login-reddit-batch" {
+		return redditLoginBatchCommand(args[1:], input, output)
+	}
 	if len(args) == 1 && args[0] == "browser-profiles" {
 		profiles, err := browserx.Profiles()
 		if err != nil {
