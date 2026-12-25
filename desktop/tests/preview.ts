@@ -11,7 +11,9 @@ if (!import.meta.env.DEV || !["127.0.0.1", "localhost", "[::1]"].includes(locati
   throw new Error("The synthetic Node preview requires a local Vite development server");
 }
 
-const scenarios = ["ready", "unpaired", "relay-halted", "auth-required", "pending-login", "running-local-api",
+let routesRepaired = false;
+const savedProviders: Record<string, string[]> = {};
+const scenarios = ["shared-routes", "fleet", "ready", "unpaired", "relay-halted", "auth-required", "pending-login", "running-local-api",
   "available", "required", "downloading", "draining", "updated", "rolled-back",
   "web-only", "web-off", "browser-downloading", "browser-off", "history-full",
   "missed-jobs", "heartbeat-late", "older-node"] as const;
@@ -61,6 +63,33 @@ const snapshot: Snapshot = {
 const observation = snapshot.observation!;
 const xService = observation.services!.find(service => service.kind === "x_read")!;
 const webService = observation.services!.find(service => service.kind === "web")!;
+if (scenario === "fleet" || scenario === "shared-routes") {
+  const names = ["northbank_notes","pixelharbour","fieldjournal","mossandstone","afterhours_lab","orbitalbrief","quayside","transitfiles","thelookup","citylens","fjordwatch","reedstudio","readingsouth","cloudmaps","signalsdaily","frostline","watermark","slowmarket","cadencepress","plainreading","brookline","lightindex","coppertree","pressdesk","folioarchive","booknook","stonebridge"];
+  snapshot.accounts = names.map((username,i)=>({
+    id:(i%2?"x":"r")+String(1+Math.floor(i/2)).padStart(2,"0"),
+    service:i%2?"x_read":"reddit_read",concurrency:1,username
+  }));
+  observation.accounts=snapshot.accounts.map(({id,service},i)=>({
+    id,service,state:i===2||i===13?"auth_required":i===5?"exhausted":"ready",
+    in_flight:[0,7,8].includes(i)?1:0,
+    reads:{
+      search:{http:[2,13].includes(i)?401:i===5?429:200,at:Math.floor(Date.now()/1000)-i*82-15,served:![2,5,13].includes(i)},
+      ...([3,11,19].includes(i)?{warmup_stage:"light_reads" as const,warmup_day:2,day_limit:20,day_reads:6}:{})
+    }
+  }));
+  observation.in_flight=6;
+  observation.services!.push({kind:"reddit_read",state:"ready",capacity:6,in_flight:2});
+  xService.capacity=6;
+  Object.assign(webService,{capacity:8,in_flight:3,egress:"proxy"});
+  Object.assign(webService.browser!,{capacity:4,in_flight:2});
+  Object.assign(preferences,{web_concurrency:8,web_browser_concurrency:4,x_concurrency:6});
+}
+
+if (scenario === "shared-routes") {
+  snapshot.supervised=false;
+  observation.state="stopped";
+  observation.in_flight=0;
+}
 if (scenario === "unpaired") {
   snapshot.paired = false;
   snapshot.supervised = false;
@@ -258,6 +287,61 @@ function saveX(id: string, replace: boolean, aged = false) {
 mockIPC((command, payload) => {
   const data = args(payload);
   switch (command) {
+    case "manage_connections": {
+      const request=data.request as {action:string;service:string;uk:boolean;direct:boolean;index:number;endpoint?:string;second?:string;keep?:string;keepSecond?:string};
+      const providers = { ...savedProviders };
+      if (["preview", "save"].includes(request.action)) {
+        const kind = (endpoint?: string) => {
+          if (!endpoint) return "";
+          const host = new URL(endpoint).hostname;
+          return host === "gate.decodo.com" ? "decodo" : host === "p.webshare.io" ? "webshare" : "custom";
+        };
+        try {
+          const picked = request.direct ? ["direct"] : [request.keep || kind(request.endpoint), request.keepSecond || kind(request.second)].filter(Boolean);
+          if (!picked.length || new Set(picked).size !== picked.length) return {result:"invalid"};
+          providers[request.service] = picked;
+          if (request.action === "save") savedProviders[request.service] = picked;
+        } catch {
+          return { result: "invalid" };
+        }
+      }
+      if(request.action==="reddit_start") return {result:"pending"};
+      if(request.action==="reddit_finish") return {result:"updated"};
+      const routes=["web","x_read","reddit_read"].flatMap(service=>
+        Array.from({length:service==="web"?1:33},(_,i)=>{
+          const id=i?service[0]+String(i).padStart(2,"0"):"";
+          const proposed=request.service===service;
+          const [first,second]=providers[service] ?? [scenario==="fleet" || scenario==="shared-routes" ? "webshare" : "direct"];
+          const kind=i && i%2===0 && second ? second : first;
+          const number=kind!=="webshare"||service==="web"?0:(service==="x_read"?100:200)+Math.max(i,1);
+          return {service,id,number,uk:proposed?request.uk:kind==="webshare",kind,second:i?"":second,override:false,conflict:"",saved:snapshot.accounts.some(a=>a.id===id&&a.service===service)};
+        }));
+      if(scenario==="shared-routes"){
+        const candidates=routes.filter(r=>r.service==="reddit_read" && r.saved && ["r09","r10","r11","r12","r13","r14"].includes(r.id));
+        const proposed=candidates.map((r,index)=>({index,route:{...r,override:true},result:"eligible"}));
+        for(const r of routes.filter(r=>r.service==="reddit_read"&&r.saved)){
+          r.override=true;
+          if(!routesRepaired && (r.id==="r01" || candidates.includes(r))){
+            r.conflict="reddit_read/"+(r.id==="r01"?"r14":"r01");
+            r.number=201;
+          }
+        }
+        if(request.action==="plan_repair") return {routes,files:proposed,result:"ok",batch:2,changed:0};
+        if(request.action==="repair"){
+          routesRepaired=true;
+          return {result:"repaired"};
+        }
+      }
+      const free=routes.filter(r=>r.id&&!r.saved);
+      const files=["eligible","eligible","duplicate","invalid"].map((result,index)=>({index,result,route:free[index]}));
+      if(request.action==="import"){
+        const r=free[0];
+        saveX(r.id,false);
+        return {result:"connected"};
+      }
+      return {routes,files,result:"ok",batch:1,changed:routes.filter(r=>r.saved&&r.service===request.service).length};
+    }
+
     case "desktop_preferences": return structuredClone(preferences);
     case "save_desktop_preferences": preferences = structuredClone(data.data as Preferences); return null;
     case "desktop_autostart": return autostart;
@@ -340,7 +424,7 @@ const calls: PreviewCall[] = [];
 const redact = (value: unknown): unknown => {
   if (Array.isArray(value)) return value.map(redact);
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).map(([name, entry]) => [name, /^(code|authToken|ct0|password|key|claudeKey)$/i.test(name) ? "[redacted]" : redact(entry)]));
+  return Object.fromEntries(Object.entries(value).map(([name, entry]) => [name, /^(code|authToken|ct0|endpoint|session|password|key|claudeKey)$/i.test(name) ? "[redacted]" : redact(entry)]));
 };
 const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (command: string, payload?: InvokeArgs) => Promise<unknown> } }).__TAURI_INTERNALS__;
 const mockedInvoke = internals.invoke;
@@ -358,6 +442,7 @@ await import("../src/main.ts");
 if (scenario === "pending-login") {
   // Drive the same form as a user so challenge rendering stays in main.ts.
   await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  document.getElementById("add-account")!.click();
   for (const id of ["connect-accounts", "x-login-panel"]) {
     const panel = document.getElementById(id);
     if (panel instanceof HTMLDetailsElement) panel.open = true;

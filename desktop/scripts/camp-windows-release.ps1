@@ -25,6 +25,7 @@ Push-Location $Root
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ('scarlett-camp-win-' + [System.Guid]::NewGuid().ToString('N'))
 $signingDir = Join-Path $work 'signing'
 $certPath = ''
+$identityImported = $false
 
 try {
     python desktop/scripts/release-manifest.py check-version $env:RELEASE_VERSION
@@ -68,6 +69,9 @@ try {
     # Import via the shared importer (without -Exportable); it deletes $pfx.
     & desktop/scripts/import-windows-identity.ps1 -Pfx $pfx -Thumbprint $pin
     if ($LASTEXITCODE -ne 0) { throw 'The Windows signing identity was not imported' }
+    # The importer refuses existing identities and cleans up its own failures.
+    # Only a successful import transfers cleanup responsibility to this wrapper.
+    $identityImported = $true
 
     . desktop/scripts/sign-windows-file.ps1
     $env:SCARLETT_WINDOWS_SIGNTOOL = Find-WindowsSdkSignTool
@@ -88,12 +92,12 @@ try {
 
     Write-Output "Camp Windows release ready in $signedDir"
 } finally {
-    if ($certPath -and (Test-Path -LiteralPath $certPath)) {
+    if ($identityImported -and (Test-Path -LiteralPath $certPath)) {
         Remove-Item -LiteralPath $certPath -DeleteKey
     }
     Remove-Item -LiteralPath $signingDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
-    if ($certPath -and (Test-Path -LiteralPath $certPath)) {
+    if ($identityImported -and (Test-Path -LiteralPath $certPath)) {
         throw 'The signing identity is still installed'
     }
     Pop-Location

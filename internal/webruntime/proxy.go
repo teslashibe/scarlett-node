@@ -15,14 +15,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/teslashibe/scarlett-node/internal/webproxy"
 )
 
 // EgressGuard decides which resolved addresses a page may reach. The node
 // injects the core web egress guard (worker.WebEgress), which keeps every
 // web hop on the public internet.
-type EgressGuard interface {
-	Allowed(ctx context.Context, addr netip.Addr) bool
-}
+type EgressGuard = webproxy.Guard
 
 // The ports a page may reach: 443 through CONNECT, 80 as absolute-form
 // plain HTTP. Tests widen them to loopback fixture listeners.
@@ -83,7 +83,7 @@ func proxyHost(raw string) (string, netip.Addr, bool) {
 			}
 		}
 	}
-	if !strings.ContainsFunc(labels[len(labels)-1], func(r rune) bool { return r >= 'a' && r <= 'z' }) {
+	if strings.HasPrefix(labels[len(labels)-1], "0x") || !strings.ContainsFunc(labels[len(labels)-1], func(r rune) bool { return r >= 'a' && r <= 'z' }) {
 		return "", netip.Addr{}, false
 	}
 	for _, suffix := range reservedSuffixes {
@@ -102,6 +102,8 @@ type egressProxy struct {
 	dial         func(ctx context.Context, network, address string) (net.Conn, error)
 	upstream     *url.URL
 	upstreamAuth string
+	second       *url.URL
+	secondAuth   string
 	slots        chan struct{}
 	refusals     chan struct{}
 	stats        *ProxyStats
@@ -116,7 +118,10 @@ func defaultResolver(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func newEgressProxy(guard EgressGuard, resolve func(context.Context, string) ([]netip.Addr, error), upstream *url.URL, upstreamAuth string, tunnels int, stats *ProxyStats) (*egressProxy, error) {
+func newEgressProxy(guard EgressGuard, resolve func(context.Context, string) ([]netip.Addr, error), upstream *url.URL, upstreamAuth string, second *url.URL, secondAuth string, tunnels int, stats *ProxyStats) (*egressProxy, error) {
+	if second != nil && (upstream == nil || webproxy.Gateway(second.Hostname()) == "" || webproxy.Gateway(upstream.Hostname()) == "" || webproxy.Gateway(upstream.Hostname()) == webproxy.Gateway(second.Hostname())) {
+		return nil, errors.New("invalid web gateways")
+	}
 	if guard == nil {
 		return nil, errors.New("egress guard required")
 	}
@@ -129,7 +134,7 @@ func newEgressProxy(guard EgressGuard, resolve func(context.Context, string) ([]
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	dialer := &net.Dialer{Timeout: proxyDialLimit}
-	p := &egressProxy{ln: ln, guard: guard, resolve: resolve, dial: dialer.DialContext, upstream: upstream, upstreamAuth: upstreamAuth,
+	p := &egressProxy{ln: ln, guard: guard, resolve: resolve, dial: dialer.DialContext, upstream: upstream, upstreamAuth: upstreamAuth, second: second, secondAuth: secondAuth,
 		slots: make(chan struct{}, tunnels), refusals: make(chan struct{}, proxyRefusals), stats: stats, ctx: ctx, cancel: cancel, conns: map[net.Conn]struct{}{}}
 	if upstream != nil && upstream.User != nil && upstreamAuth == "" {
 		password, _ := upstream.User.Password()
@@ -273,13 +278,11 @@ func (p *egressProxy) handle(conn net.Conn) {
 		reply(conn, http.StatusMethodNotAllowed)
 		return
 	}
-	addr, status := p.check(hostport)
+	target, status := p.route(hostport, port)
 	if status != 0 {
 		reply(conn, status)
 		return
 	}
-	portNum, _ := strconv.Atoi(port)
-	target := netip.AddrPortFrom(addr, uint16(portNum))
 	p.stats.Allowed.Add(1)
 	_ = conn.SetReadDeadline(time.Time{})
 	if req.Method == http.MethodConnect {
@@ -305,15 +308,45 @@ func (p *egressProxy) handle(conn net.Conn) {
 	p.forward(conn, req, target)
 }
 
-// check resolves a page-chosen host under the rules: names first (no lookup
-// for a refused name), then every address through the guard. It returns the
-// address to dial: the first IPv4, else the first IPv6.
-func (p *egressProxy) check(host string) (netip.Addr, int) {
+// socket is the local dial address. authority is the CONNECT destination
+// (empty for direct dials). No unvalidated request header reaches CONNECT.
+type checkedRoute struct{ socket, authority, auth string }
+
+func (p *egressProxy) route(host, port string) (checkedRoute, int) {
 	name, literal, ok := proxyHost(host)
-	if !ok {
-		p.stats.RefusedName.Add(1)
-		return netip.Addr{}, http.StatusForbidden
+	var gateway string
+	upstream, auth := p.upstream, p.upstreamAuth
+	if p.second != nil && webproxy.UseSecond(name) {
+		upstream, auth = p.second, p.secondAuth
 	}
+	if upstream != nil {
+		gateway = webproxy.Gateway(upstream.Hostname())
+	}
+	if !ok || gateway != "" && name == "" {
+		p.stats.RefusedName.Add(1)
+		return checkedRoute{}, http.StatusForbidden
+	}
+	addr, status := p.check(name, literal)
+	if status != 0 {
+		return checkedRoute{}, status
+	}
+	dest := net.JoinHostPort(addr.String(), port)
+	if upstream == nil {
+		return checkedRoute{socket: dest}, 0
+	}
+	if gateway == "" {
+		return checkedRoute{socket: upstream.Host, authority: dest, auth: auth}, 0
+	}
+	// Both lookups must pass the same guard. Dial only the pinned public
+	// gateway IP. The provider resolves the destination on its own network.
+	remote, status := p.check(gateway, netip.Addr{})
+	if status != 0 {
+		return checkedRoute{}, status
+	}
+	return checkedRoute{socket: net.JoinHostPort(remote.String(), upstream.Port()), authority: net.JoinHostPort(name, port), auth: auth}, 0
+}
+
+func (p *egressProxy) check(name string, literal netip.Addr) (netip.Addr, int) {
 	addrs := []netip.Addr{literal}
 	if name != "" {
 		ctx, cancel := context.WithTimeout(p.ctx, proxyResolveLimit)
@@ -324,44 +357,25 @@ func (p *egressProxy) check(host string) (netip.Addr, int) {
 		}
 		addrs = resolved
 	}
-	var v4, v6 netip.Addr
-	for _, a := range addrs {
-		if !p.guard.Allowed(p.ctx, a) {
-			p.stats.RefusedAddress.Add(1)
-			return netip.Addr{}, http.StatusForbidden
-		}
-		a = a.Unmap()
-		if a.Is4() && !v4.IsValid() {
-			v4 = a
-		} else if a.Is6() && !v6.IsValid() {
-			v6 = a
-		}
+	addr, ok := webproxy.Pick(p.ctx, p.guard, addrs)
+	if !ok {
+		p.stats.RefusedAddress.Add(1)
+		return netip.Addr{}, http.StatusForbidden
 	}
-	if v4.IsValid() {
-		return v4, 0
-	}
-	if v6.IsValid() {
-		return v6, 0
-	}
-	return netip.Addr{}, http.StatusForbidden
+	return addr, 0
 }
 
-// dialChecked connects to exactly the checked address: directly, or as the
-// CONNECT target of the configured upstream proxy, as the core relay does.
-func (p *egressProxy) dialChecked(ctx context.Context, target netip.AddrPort) (net.Conn, error) {
+func (p *egressProxy) dialChecked(ctx context.Context, target checkedRoute) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, proxyDialLimit)
 	defer cancel()
-	if p.upstream == nil {
-		return p.dial(ctx, "tcp", target.String())
-	}
-	conn, err := p.dial(ctx, "tcp", p.upstream.Host)
-	if err != nil {
-		return nil, err
+	conn, err := p.dial(ctx, "tcp", target.socket)
+	if err != nil || target.authority == "" {
+		return conn, err
 	}
 	_ = conn.SetDeadline(time.Now().Add(proxyDialLimit))
-	head := "CONNECT " + target.String() + " HTTP/1.1\r\nHost: " + target.String() + "\r\n"
-	if p.upstreamAuth != "" {
-		head += "Proxy-Authorization: " + p.upstreamAuth + "\r\n"
+	head := "CONNECT " + target.authority + " HTTP/1.1\r\nHost: " + target.authority + "\r\n"
+	if target.auth != "" {
+		head += "Proxy-Authorization: " + target.auth + "\r\n"
 	}
 	if _, err = io.WriteString(conn, head+"\r\n"); err != nil {
 		conn.Close()
@@ -397,7 +411,7 @@ func stripHop(h http.Header) {
 
 // forward sends an absolute-form plain-HTTP request in origin form to the
 // checked address (never re-resolving the name) and streams the response.
-func (p *egressProxy) forward(conn net.Conn, req *http.Request, target netip.AddrPort) {
+func (p *egressProxy) forward(conn net.Conn, req *http.Request, target checkedRoute) {
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
 	out := req.Clone(ctx)

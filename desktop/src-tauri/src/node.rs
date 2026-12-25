@@ -106,6 +106,9 @@ impl Endpoints {
     }
 }
 
+#[path = "connections.rs"]
+pub mod connections;
+
 #[derive(Clone, Serialize, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Error {
@@ -304,6 +307,7 @@ pub struct RedditBatchResponse {
     pub accounts: Vec<RedditBatchAccount>,
 }
 struct XLogin {
+    reddit: bool,
     child: Child,
     id: String,
 }
@@ -398,6 +402,9 @@ fn x_login_projection(raw: &[u8]) -> Result<XLoginStatus> {
                     | "login_busy"
                     | "private_storage_unavailable"
                     | "accounts_unavailable"
+                    | "route_unavailable"
+                    | "route_conflict"
+                    | "full"
                     | "login_failed"
                     | "cooldown"
                     | "verification_failed"
@@ -1430,6 +1437,7 @@ impl Node {
         let mut command = self.command(&["desktop", "x-login"])?;
         let child = command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
         *login = Some(XLogin {
+            reddit: false,
             child,
             id: id.clone(),
         });
@@ -1454,7 +1462,7 @@ impl Node {
             return Err(Error::InvalidInput);
         }
         let mut login = self.x_login.lock().await;
-        if login.as_ref().is_none_or(|p| p.id != id) {
+        if login.as_ref().is_none_or(|p| p.reddit || p.id != id) {
             return Err(Error::InvalidInput);
         }
         self.x_login_exchange(
@@ -1562,6 +1570,7 @@ impl Node {
                 child: None,
             });
             Some(XLogin {
+                reddit: true,
                 child,
                 id: id.clone(),
             })
@@ -1699,6 +1708,7 @@ impl Node {
                             let spawned =
                                 command.spawn().map_err(|_| Error::RuntimeUnavailable)?;
                             Some(XLogin {
+                                reddit: true,
                                 child: spawned,
                                 id: String::new(),
                             })
@@ -1715,6 +1725,7 @@ impl Node {
                         child: None,
                     });
                     Some(XLogin {
+                        reddit: true,
                         child: spawned,
                         id: String::new(),
                     })
@@ -2101,8 +2112,8 @@ impl Node {
                 self.stop_log_bound(None);
                 return Ok(());
             }
-            self.call(&["drain"], None, 5).await?;
-            // Closing this owned pipe requests drain without signaling a stale PID.
+            // EOF stops admission and drains accepted jobs in runWithOwner.
+            // Only Pause should create a persistent marker across launches.
             drop(self.owner.lock().await.take());
             {
                 // Node gives accepted work up to two minutes, within its lease.
@@ -3947,12 +3958,12 @@ esac
     }
     #[cfg(unix)]
     #[tokio::test]
-    async fn supervised_runtime_requires_dependencies_and_drains_before_stop() {
+    async fn stop_drains_through_eof_without_turning_stop_into_pause() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("node");
         let helper = temp.path().join("helper");
-        std::fs::write(&binary, "#!/bin/sh\ncase \"$1 $2\" in\n'accounts list') printf '[{\"id\":\"work\",\"service\":\"codex\",\"concurrency\":1}]';;\n'desktop run') cat >/dev/null;;\n'drain ') printf 'drained' > \"$SCARLETT_STATE_DIR/drain-observed\";;\n*) exit 1;;\nesac\n").unwrap();
+        std::fs::write(&binary, "#!/bin/sh\ncase \"$1 $2\" in\n'accounts list') printf '[{\"id\":\"work\",\"service\":\"codex\",\"concurrency\":1}]';;\n'desktop run') cat >/dev/null; printf 'drained' > \"$SCARLETT_STATE_DIR/drain-observed\";;\n'drain ') printf 'paused' > \"$SCARLETT_STATE_DIR/drain\";;\n*) exit 1;;\nesac\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let node = Node::new(temp.path().join("state"), binary, helper.clone());
         assert_eq!(node.start().await, Err(Error::NotPaired));
@@ -3970,6 +3981,11 @@ esac
             std::fs::read_to_string(node.state.join("drain-observed")).unwrap(),
             "drained"
         );
+        assert!(!node.drain_marker());
+        node.start().await.unwrap();
+        node.control("pause").await.unwrap();
+        node.stop().await.unwrap();
+        assert!(node.drain_marker());
         assert_eq!(
             node.control("shell-command").await,
             Err(Error::InvalidInput)

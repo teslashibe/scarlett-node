@@ -419,6 +419,16 @@ impl updater::Shell for AppShell {
 }
 struct TrayUpdate(tauri::menu::MenuItem<tauri::Wry>);
 #[tauri::command]
+async fn manage_connections(
+    window: WebviewWindow,
+    node: State<'_, Arc<Node>>,
+    store: State<'_, node::connections::Store>,
+    request: node::connections::Action,
+) -> node::Result<node::connections::Report> {
+    local_window(&window)?;
+    node.connections(&window, &store, request).await
+}
+#[tauri::command]
 async fn connect_x(
     window: WebviewWindow,
     node: State<'_, Arc<Node>>,
@@ -455,7 +465,6 @@ async fn reconnect_reddit(
 #[tauri::command]
 async fn start_x_login(
     window: WebviewWindow,
-    node: State<'_, Arc<Node>>,
     id: String,
     concurrency: u8,
     reconnect: bool,
@@ -464,6 +473,7 @@ async fn start_x_login(
     aged: Option<bool>,
 ) -> node::Result<node::XLoginStatus> {
     local_window(&window)?;
+    let node = window.state::<Arc<Node>>();
     node.start_x_login(id, concurrency, reconnect, username, password, aged)
         .await
 }
@@ -758,6 +768,7 @@ fn main() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            manage_connections,
             desktop_status,
             desktop_diagnostics,
             claude_status,
@@ -816,6 +827,7 @@ fn main() {
                 &directory.join(format!("scarlett-node{suffix}")),
             )
             .map_err(|_| "private desktop storage unavailable")?;
+            app.manage(node::connections::Store::default());
             app.manage(RuntimeControl(tokio::sync::Mutex::new(())));
             app.manage(Arc::new(
                 Preferences::load(&state, &directory.join(format!("scarlett-node{suffix}")))

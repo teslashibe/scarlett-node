@@ -1,8 +1,7 @@
-//! The supplier's TCP connection to a web target. The node resolves the
-//! name and checks the address before the prover runs, so the prover only
-//! ever dials that literal address: straight from this host, or through a
-//! local HTTP CONNECT or SOCKS5 proxy that tunnels it. TLS stays end to end
-//! between the verifier and the target, so only a non-intercepting tunnel works.
+//! The supplier's TCP connection to a web target. The node checks every
+//! destination. A supported remote gateway gets a hostname over a connection
+//! pinned to its checked gateway IP. Other routes pin the destination IP.
+//! TLS stays end to end between the verifier and the target.
 //!
 //! Proxy settings are local configuration. Nothing here prints the proxy's
 //! address or credentials.
@@ -108,9 +107,8 @@ pub async fn target(ip: IpAddr, port: u16, proxy: Option<&Proxy>) -> Result<TcpS
     Ok(stream)
 }
 
-/// Opens a TCP connection to a fixed DNS target such as x.com:443. Unlike web
-/// hops, X is not pre-resolved by the node: with a proxy, CONNECT carries the
-/// hostname and the residential exit resolves it.
+/// Connect to a DNS target. For X and Reddit it is fixed by provider policy.
+/// Web hops use this only with a pinned gateway and a validated hop URL.
 pub async fn hostname(host: &str, port: u16, proxy: Option<&Proxy>) -> Result<TcpStream, Error> {
     if host.is_empty() || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
         return Err(Error::Connect(anyhow::anyhow!("invalid target hostname")));

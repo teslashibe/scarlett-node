@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/teslashibe/scarlett-node/internal/attempts"
 	"github.com/teslashibe/scarlett-node/internal/localfs"
+	"github.com/teslashibe/scarlett-node/internal/webproxy"
 	"hash/fnv"
 	"io"
 	"net"
@@ -255,44 +256,19 @@ func Load() (Config, error) {
 		}
 		c.Services = strings.Split(os.Getenv("SCARLETT_SERVICES"), ",")
 		c.CodexConcurrency, c.XConcurrency, c.RedditConcurrency, c.XAccountConcurrency, c.WebConcurrency = 1, 1, 1, 32, 4
-		if raw := os.Getenv("SCARLETT_WEB_EGRESS_PROXY"); raw != "" {
-			proxy, err := ParseWebProxy(raw)
+		for _, route := range []struct {
+			service, env, name string
+			dest               **WebProxy
+		}{
+			{"web", "SCARLETT_WEB_EGRESS_PROXY", "web-egress-proxy", &c.WebEgressProxy},
+			{"x_read", "SCARLETT_X_EGRESS_PROXY", "x-egress-proxy", &c.XEgressProxy},
+			{"reddit_read", "SCARLETT_REDDIT_EGRESS_PROXY", "reddit-egress-proxy", &c.RedditEgressProxy},
+		} {
+			proxy, err := loadProxyPair(c.StateDir, route.service, route.env, route.name)
 			if err != nil {
-				return c, err
+				return c, errors.New("invalid " + route.env + " proxy settings")
 			}
-			c.WebEgressProxy = proxy
-		} else if raw := privateProxyFile(c.StateDir, "web-egress-proxy"); raw != "" {
-			proxy, err := ParseWebProxy(raw)
-			if err != nil {
-				return c, errors.New("invalid state-dir web egress proxy file; use http://[user:pass@]host:port")
-			}
-			c.WebEgressProxy = proxy
-		}
-		if raw := os.Getenv("SCARLETT_X_EGRESS_PROXY"); raw != "" {
-			proxy, err := parseXProxy(raw)
-			if err != nil {
-				return c, err
-			}
-			c.XEgressProxy = proxy
-		} else if raw := privateProxyFile(c.StateDir, "x-egress-proxy"); raw != "" {
-			proxy, err := parseXProxy(raw)
-			if err != nil {
-				return c, errors.New("invalid state-dir X egress proxy file; use http://[user:pass@]host:port")
-			}
-			c.XEgressProxy = proxy
-		}
-		if raw := os.Getenv("SCARLETT_REDDIT_EGRESS_PROXY"); raw != "" {
-			proxy, err := parseRedditProxy(raw)
-			if err != nil {
-				return c, err
-			}
-			c.RedditEgressProxy = proxy
-		} else if raw := privateProxyFile(c.StateDir, "reddit-egress-proxy"); raw != "" {
-			proxy, err := parseRedditProxy(raw)
-			if err != nil {
-				return c, errors.New("invalid state-dir Reddit egress proxy file; use (http|socks5)://[user:pass@]host:port")
-			}
-			c.RedditEgressProxy = proxy
+			*route.dest = proxy
 		}
 		concurrency := map[string]*int{"SCARLETT_CODEX_CONCURRENCY": &c.CodexConcurrency, "SCARLETT_X_CONCURRENCY": &c.XConcurrency, "SCARLETT_REDDIT_CONCURRENCY": &c.RedditConcurrency, "SCARLETT_X_ACCOUNT_CONCURRENCY": &c.XAccountConcurrency, "SCARLETT_WEB_CONCURRENCY": &c.WebConcurrency}
 		// auto hands web to the adaptive limit; its ceiling is the slot count.
@@ -563,6 +539,7 @@ func (c *Config) loadWebBrowser(goos string) error {
 // non-intercepting CONNECT tunnels work: TLS runs end to end between the
 // target and the verifier, so the proxy sees only ciphertext.
 type WebProxy struct {
+	Second *WebProxy `json:"-"`
 	// Scheme is "http" for web and X HTTP CONNECT proxies, or "socks5" for
 	// sticky X sessions. Web egress continues to accept only HTTP.
 	Scheme string
@@ -605,6 +582,17 @@ func parseProxy(raw, setting string, allowSOCKS5 bool) (*WebProxy, error) {
 		}
 		p.Authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+password))
 	}
+	if webproxy.Gateway(p.Host) == webproxy.Decodo && p.Port == 7000 {
+		if u.User == nil || strings.Contains(u.User.Username(), ":") || len(u.User.Username()) > 200 {
+			return nil, invalid
+		}
+		if password, ok := u.User.Password(); !ok || password == "" || len(password) > 255 {
+			return nil, invalid
+		}
+	}
+	if p.Host != "" && webproxy.Gateway(p.Host) != "" {
+		p.Host = strings.TrimSuffix(webproxy.Gateway(p.Host), ".")
+	}
 	if !p.valid() {
 		return nil, invalid
 	}
@@ -639,15 +627,8 @@ func parseRedditProxy(raw string) (*WebProxy, error) {
 // RedditEgressProxyURL resolves a Reddit account's sticky proxy for account
 // verification, which runs separately from the node's full run configuration.
 func RedditEgressProxyURL(stateDir, accountID string) string {
-	raw := os.Getenv("SCARLETT_REDDIT_EGRESS_PROXY")
-	if raw == "" {
-		raw = privateProxyFile(stateDir, "reddit-egress-proxy")
-	}
-	proxy, err := parseRedditProxy(raw)
-	if err != nil {
-		return ""
-	}
-	return proxy.ForRedditAccount(accountID).URL()
+	value, _ := AccountProxyURL(stateDir, "reddit_read", accountID)
+	return value
 }
 
 // XEgressProxyURL resolves the proxy for the separate browser-login command,
@@ -655,44 +636,44 @@ func RedditEgressProxyURL(stateDir, accountID string) string {
 // Invalid or absent settings produce no proxy here; `run` still rejects an
 // invalid setting through Load before accepting work.
 func XEgressProxyURL(stateDir string, accountID ...string) string {
-	raw := os.Getenv("SCARLETT_X_EGRESS_PROXY")
-	if raw == "" {
-		raw = privateProxyFile(stateDir, "x-egress-proxy")
-	}
-	proxy, err := parseXProxy(raw)
-	if err != nil {
-		return ""
-	}
+	id := ""
 	if len(accountID) == 1 {
-		proxy = proxy.ForAccount(accountID[0])
+		id = accountID[0]
 	}
-	return proxy.URL()
+	if id == "" {
+		p, _ := loadProxyPair(stateDir, "x_read", "SCARLETT_X_EGRESS_PROXY", "x-egress-proxy")
+		return p.URL()
+	}
+	value, _ := AccountProxyURL(stateDir, "x_read", id)
+	return value
 }
 
-// privateProxyFile reads an optional proxy URL from a private 0600 file in the
+// readPrivateProxy reads an optional proxy URL from a private 0600 file in the
 // node's state directory, so a node started by a launcher that passes no proxy
 // settings (the desktop app) still sends egress through the operator's proxy.
 // One trailing newline is allowed; any other line break, an oversized file,
 // a symlink or a shared file is refused. Missing or empty means no proxy.
-func privateProxyFile(stateDir, name string) string {
+func readPrivateProxy(stateDir, name string) (string, error) {
 	if stateDir == "" || name == "" {
-		return ""
+		return "", nil
 	}
-	path := filepath.Join(stateDir, name)
-	file, err := localfs.OpenPrivate(path)
+	file, err := localfs.OpenPrivate(filepath.Join(stateDir, name))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, 4097))
 	if err != nil || len(raw) > 4096 {
-		return ""
+		return "", errors.New("unreadable proxy file")
 	}
 	text := strings.TrimSuffix(string(raw), "\n")
-	if text == "" || strings.ContainsAny(text, "\r\n") {
-		return ""
+	if strings.ContainsAny(text, "\r\n") {
+		return "", errors.New("invalid proxy file")
 	}
-	return text
+	return text, nil
 }
 
 // URL returns the proxy as the http://[user:pass@]host:port URL the prover and
@@ -716,20 +697,14 @@ func (p *WebProxy) URL() string {
 	return u.String()
 }
 
-// ForAccount assigns one sticky Webshare SOCKS5 endpoint per local X account.
-// The operator supplies the first endpoint from a block of 100; x01 through
-// x100 select them in order and other IDs use a stable hash. This preserves
-// each account's exit across login, warm-up and proofs while spreading accounts
-// over distinct residential addresses. Other proxies pass through unchanged.
+// ForAccount selects a provider and sticky session for an X account.
 func (p *WebProxy) ForAccount(accountID string) *WebProxy {
-	return p.forNumberedAccount(accountID, 'x')
+	return p.accountRoute(accountID, 'x')
 }
 
-// ForRedditAccount is the Reddit equivalent of ForAccount. r01 through r100
-// select consecutive endpoints from the Reddit block, which starts at Webshare
-// ID 994526 immediately after the ten X endpoints; other IDs use a stable hash.
+// ForRedditAccount applies the Reddit source settings and session namespace.
 func (p *WebProxy) ForRedditAccount(accountID string) *WebProxy {
-	return p.forNumberedAccount(accountID, 'r')
+	return p.accountRoute(accountID, 'r')
 }
 
 func (p *WebProxy) forNumberedAccount(accountID string, prefix byte) *WebProxy {
@@ -796,3 +771,6 @@ func (c Config) Enabled(kind string) bool {
 	}
 	return false
 }
+
+// ParseSocialProxy validates a private desktop proxy using the service parser.
+func ParseSocialProxy(value string) (*WebProxy, error) { return parseXProxy(value) }

@@ -58,11 +58,13 @@ type Config struct {
 	// Resolver resolves page-chosen names; default net.DefaultResolver.
 	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	// UpstreamProxy is SCARLETT_WEB_EGRESS_PROXY; the egress proxy then
-	// reaches every checked address through it with CONNECT <ip>:<port>.
+	// uses CONNECT with a checked IP or a name at a supported gateway.
 	UpstreamProxy *url.URL
 	// UpstreamAuthorization is its Proxy-Authorization value, as config.WebProxy
 	// holds it; userinfo in UpstreamProxy is used when this is empty.
 	UpstreamAuthorization string
+	SecondProxy           *url.URL
+	SecondAuthorization   string
 	// Capacity is browser pages at once, 1–4; 0 picks 1 below 16 GiB of
 	// physical memory and 2 otherwise.
 	Capacity int
@@ -1130,7 +1132,7 @@ func (m *Manager) startHelper(ctx context.Context) (*helper, error) {
 			m.cleanup(h)
 		}
 	}()
-	if h.proxy, err = newEgressProxy(m.cfg.Guard, m.cfg.Resolver, m.cfg.UpstreamProxy, m.cfg.UpstreamAuthorization, 32*capacity+16, &m.stats); err != nil {
+	if h.proxy, err = newEgressProxy(m.cfg.Guard, m.cfg.Resolver, m.cfg.UpstreamProxy, m.cfg.UpstreamAuthorization, m.cfg.SecondProxy, m.cfg.SecondAuthorization, 32*capacity+16, &m.stats); err != nil {
 		return nil, errors.New("egress proxy unavailable")
 	}
 	if h.deny, err = newDenyListener(&m.stats); err != nil {

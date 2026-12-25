@@ -130,7 +130,10 @@ func accountsCommand(args []string, input io.Reader, output io.Writer) error {
 // configured X egress proxy for accountID, never dialling session.Proxy from disk.
 func verifyXAccountSession(dir, accountID string) xSessionVerifier {
 	return func(ctx context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
-		proxyURL := config.XEgressProxyURL(dir, accountID)
+		proxyURL, err := config.AccountProxyURL(dir, "x_read", accountID)
+		if err != nil {
+			return worker.VerifiedXIdentity{}, err
+		}
 		forwardURL, closer, err := startXLoginForwardProxy(proxyURL)
 		if err != nil {
 			return worker.VerifiedXIdentity{}, err

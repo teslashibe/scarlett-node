@@ -2,6 +2,7 @@ fn main() {
     compile_release_notes();
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
+            "manage_connections",
             "desktop_status",
             "desktop_diagnostics",
             "claude_status",

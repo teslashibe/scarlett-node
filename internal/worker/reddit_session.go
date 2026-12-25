@@ -75,6 +75,15 @@ func validRedditSession(session RedditSession) bool {
 	return true
 }
 
+// ParseRedditSession validates a private import using the same schema as a stored session.
+func ParseRedditSession(raw []byte) (RedditSession, bool) {
+	var session RedditSession
+	if len(raw) > maxRedditSessionBytes || decodePrivateJSON(raw, &session) != nil || !validRedditSession(session) {
+		return RedditSession{}, false
+	}
+	return session, true
+}
+
 func readRedditSession(path string) (RedditSession, string, error) {
 	var session RedditSession
 	file, err := localfs.OpenPrivate(path)
@@ -91,7 +100,8 @@ func readRedditSession(path string) (RedditSession, string, error) {
 		return session, "", errors.New("Reddit session file unreadable")
 	}
 	defer clear(raw)
-	if err := decodePrivateJSON(raw, &session); err != nil || !validRedditSession(session) {
+	session, ok := ParseRedditSession(raw)
+	if !ok {
 		return RedditSession{}, "", errors.New("invalid or unsupported Reddit session")
 	}
 	sum := sha256.Sum256(raw)

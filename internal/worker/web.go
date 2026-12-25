@@ -20,7 +20,7 @@ import (
 // node's own address while the operator's verifier is the TLS client. The
 // node never sees the page; it resolves each hop host, checks every address
 // against the egress guard and has the helper open the connection to the
-// checked address only. Resolver and Egress replace the system resolver and
+// checked address or a pinned public gateway. Resolver and Egress replace the system resolver and
 // the node-wide guard in tests.
 //
 // A browser job (web_request.mode "browser") first renders the page in the

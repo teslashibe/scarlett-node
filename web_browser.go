@@ -104,8 +104,8 @@ func lookupWebHost(ctx context.Context, host string) ([]netip.Addr, error) {
 }
 
 // upstreamProxyURL is SCARLETT_WEB_EGRESS_PROXY's address for the browser's
-// egress proxy, which then sends CONNECT <checked-ip>:<port> through it as
-// the relay does. Its Proxy-Authorization travels apart, exactly as configured.
+// egress proxy. The browser applies the same gateway policy as the relay.
+// Proxy-Authorization travels separately, exactly as configured.
 func upstreamProxyURL(p *config.WebProxy) *url.URL {
 	if p == nil {
 		return nil

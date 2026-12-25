@@ -517,7 +517,7 @@ test("Browser pages at once offers Auto and 1 to 4, beside Web pages at once", (
   assert.match(select, /<option value="0">Auto \(recommended\)<\/option>/);
   assert.match(layout, /<select id="web-concurrency">.*?<\/select><\/label><label>Browser pages at once<select id="web-browser-concurrency">/);
   // The copy says it is a share of the web pages, and that Auto follows memory.
-  assert.match(layout, /Browser pages at once is how many of those can use the hidden browser, for pages behind bot checks; Auto picks 1 or 2 to suit this device's memory/);
+  assert.match(layout, /Hidden browser pages count toward the web limit\. On Auto, the browser loads 1 or 2 pages at a time based on available memory/);
 });
 test("The hidden browser tile says how many pages it renders at once", () => {
   const ready = (capacity?: number) => hiddenBrowser(webNode({ ...readyWeb, browser: { state: "ready", capacity, in_flight: 0, version: "155.0.8059.39" } }));
@@ -724,4 +724,12 @@ test("X warm-up stages and daily budget render clear status rows and layout expo
     layout,
     /<input id="x-ct0"[^>]*><\/label><button type="submit">Connect X<\/button>\s*<label id="x-aged-row" class="check"><input id="x-aged" type="checkbox">Pre-aged X account · skip new-account warm-up<\/label>/,
   );
+});
+
+test("password Reddit sign-in explains the route book's refusals", async () => {
+  const { redditLoginMessage } = await import("../src/model.ts");
+  assert.match(redditLoginMessage({ status: "error", code: "route_unavailable" }), /Webshare or Decodo/);
+  assert.match(redditLoginMessage({ status: "error", code: "route_conflict" }), /Another account uses this proxy session/);
+  assert.match(redditLoginMessage({ status: "error", code: "full" }), /100 Reddit accounts/);
+  assert.match(redditLoginMessage({ status: "error", code: "account_changed" }), /route changed/);
 });

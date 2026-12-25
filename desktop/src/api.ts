@@ -1,8 +1,10 @@
+import type { Report, Request } from "./connection-model.ts";
 import { invoke } from "@tauri-apps/api/core";
 import type { Snapshot, BrowserProfile, Preferences, ClaudeStatus, XLoginStatus, RedditLoginStatus, RedditBatchResponse } from "./model.ts";
 import type { Diagnostics } from "./diagnostics.ts";
 import type { UpdateStatus } from "./update.ts";
 export const api = {
+  connections: (request: Request) => invoke<Report>("manage_connections", { request }),
   preferences: () => invoke<Preferences>("desktop_preferences"),
   savePreferences: (data: Preferences) => invoke<void>("save_desktop_preferences", { data }),
   // Saved at once; used from the next node start.

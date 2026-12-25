@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.31",
+  "date": "2026-12-24",
+  "title": "Choose proxies for Web pages, X and Reddit",
+  "highlights": [
+    "Use Webshare, Decodo or both for each source and preview account assignments before saving",
+    "Send website names to Webshare and Decodo while checking website and gateway addresses for private networks",
+    "Keep saved connections when adding another provider or changing the other one"
+  ]
+}
