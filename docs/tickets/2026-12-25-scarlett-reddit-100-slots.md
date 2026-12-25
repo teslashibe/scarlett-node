@@ -41,8 +41,8 @@ Settings confirmed by Brendan on 2026-12-25
 
 ## What exists
 
-- `teslashibe/scarlett-node` is public and the current GitHub token has admin, maintain, read and write permissions. Its default branch is `main`.
-- The local checkout `/Users/brendanplayford/teslashibe/scarlett-node` is on `main`, 385 commits behind its remote, with an untracked `.claude/` directory. Do not discard or overwrite it.
+- `teslashibe/scarlett-node` is public and the current GitHub token has write access. Its default branch is `main`.
+- The local checkout is on `main`, 385 commits behind its remote, with an untracked `.claude/` directory. Do not discard or overwrite it.
 - Current source constants include `maxProviderAccounts = 32`, `maxAccountsBytes = 65536`, `desktopXConcurrencyMax = 32`, `MAX_X_CONCURRENCY = 32`, and Reddit concurrency validation against 32.
 - The desktop node is running with 21 ready Reddit accounts and live jobs. Its throughput preference already requests 32 simultaneous X/Reddit jobs.
 - Forty-one supplied Reddit identities still need sign-in. Their current browser sessions are not part of this source change.

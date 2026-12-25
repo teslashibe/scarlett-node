@@ -23,10 +23,10 @@ All times UTC
 | 2026-12-23 | Six supplied Reddit identities were connected through persistent isolated Chrome profiles | Node account directory timestamps and `csv-reddit-r13/Default` |
 | 2026-12-25 15:05 | Node had 18 ready Reddit identities, all unique | `scarlett-node accounts list` |
 | 2026-12-25 15:14–15:16 | Two temporary-profile attempts reached Reddit's `js_challenge=1` page; no session was saved | Browser helper result records |
-| 2026-12-25 15:27 | First persistent-profile helper attempt failed on a missing parenthesis in its input-focus JavaScript | Shell result `sh_2adcc9bb5001efX5U8kD32zcNQ` |
-| 2026-12-25 15:28 | JavaScript syntax fixed; credentials submitted successfully | `node --check` and shell `sh_2adcf2977001pQQaF1VQr0fCl8` |
-| 2026-12-25 15:30 | Persistent profile with no automation flag connected `r18` | Helper shell result and node status |
-| 2026-12-25 15:31 | Persistent profile connected `r21` | Helper shell result and node status |
+| 2026-12-25 15:27 | First persistent-profile helper attempt failed on a missing parenthesis in its input-focus JavaScript | Shell run |
+| 2026-12-25 15:28 | JavaScript syntax fixed; credentials submitted successfully | `node --check` and shell run |
+| 2026-12-25 15:30 | Persistent profile with no automation flag connected `r18` | Shell run and node status |
+| 2026-12-25 15:31 | Persistent profile connected `r21` | Shell run and node status |
 
 ## Scope and baseline
 
@@ -75,7 +75,7 @@ No additional live sign-in was used for this report
 | Candidate: temporary isolated Chrome profile | Reddit `js_challenge=1`, no login session | 15:14–15:16 | `captcha_required`, then `timeout` with challenge URL |
 | Candidate: malformed input-focus JavaScript | No credentials entered | 15:27 | `SyntaxError: Unexpected token ')'` |
 
-How to rerun: browser helper and result files are in the operator's local temporary folder; the corrected JavaScript was checked with `node --check`.
+How to rerun: browser helper and result files are in a local temp folder on the operator's Mac; the corrected JavaScript was checked with `node --check`.
 
 ## Root cause
 
