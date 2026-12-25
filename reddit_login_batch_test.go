@@ -290,3 +290,81 @@ func TestRedditBatchCancelAndPipeCloseInterruptRunningStep(t *testing.T) {
 		}
 	})
 }
+
+func TestRedditBatchRestartResumeAndContinueWithNodeRSPayloads(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("restart_then_resume_harvests_stored_username", func(t *testing.T) {
+		dir := setupRedditLoginState(t)
+		verify := func(_ context.Context, _ worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
+			return worker.VerifiedRedditIdentity{ID: "t2_r01", Username: "User01"}, nil
+		}
+		// Pre-restart: step pauses in challenge and stores expected username.
+		ctrl1 := newRedditLoginBatchController(dir, &fakeRedditBackend{
+			startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+				return &redditBrowserLoginResult{
+					Challenge: &redditBrowserLoginChallenge{ID: "ch-r01", Method: "browser_challenge", ExpiresAt: now.Add(5 * time.Minute)},
+				}, nil
+			},
+		}, verify)
+		ctrl1.now = func() time.Time { return now }
+		ctrl1.handle(context.Background(), redditBatchMessage{Action: "start", IDs: []string{"r01", "r02"}})
+		resp := ctrl1.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r01", Username: "u/User01", Password: "pw"})
+		if resp.Status != "challenge" || resp.Accounts[0].Username != "User01" {
+			t.Fatalf("expected challenge with stored username, got %+v", resp)
+		}
+		ctrl1.close()
+
+		// Post-restart: new controller receives exact node.rs payload {"action":"resume"}.
+		harvestBackend := &fakeRedditBackend{
+			harvestFn: func(_ context.Context, _ redditBrowserLoginOperation) (*redditBrowserLoginResult, error) {
+				return validFakeRedditResult("r01"), nil
+			},
+		}
+		ctrl2 := newRedditLoginBatchController(dir, harvestBackend, verify)
+		ctrl2.now = func() time.Time { return now }
+		var resumeMsg redditBatchMessage
+		if err := json.Unmarshal([]byte(`{"action":"resume"}`), &resumeMsg); err != nil {
+			t.Fatal(err)
+		}
+		resp = ctrl2.handle(context.Background(), resumeMsg)
+		if resp.Status != "active" || resp.CurrentID != "r02" || resp.Accounts[0].State != redditBatchStateSuccess || harvestBackend.harvestCalls != 1 {
+			t.Fatalf("restart resume did not harvest and advance: %+v harvestCalls=%d", resp, harvestBackend.harvestCalls)
+		}
+	})
+
+	t.Run("restart_then_continue_harvests_stored_username", func(t *testing.T) {
+		dir := setupRedditLoginState(t)
+		verify := func(_ context.Context, _ worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
+			return worker.VerifiedRedditIdentity{ID: "t2_r01", Username: "User01"}, nil
+		}
+		ctrl1 := newRedditLoginBatchController(dir, &fakeRedditBackend{
+			startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+				return &redditBrowserLoginResult{
+					Challenge: &redditBrowserLoginChallenge{ID: "ch-r01", Method: "browser_challenge", ExpiresAt: now.Add(5 * time.Minute)},
+				}, nil
+			},
+		}, verify)
+		ctrl1.now = func() time.Time { return now }
+		ctrl1.handle(context.Background(), redditBatchMessage{Action: "start", IDs: []string{"r01", "r02"}})
+		ctrl1.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r01", Username: "User01", Password: "pw"})
+		ctrl1.close()
+
+		// Post-restart: new controller receives exact node.rs continue payload (no username).
+		harvestBackend := &fakeRedditBackend{
+			harvestFn: func(_ context.Context, _ redditBrowserLoginOperation) (*redditBrowserLoginResult, error) {
+				return validFakeRedditResult("r01"), nil
+			},
+		}
+		ctrl2 := newRedditLoginBatchController(dir, harvestBackend, verify)
+		ctrl2.now = func() time.Time { return now }
+		var contMsg redditBatchMessage
+		if err := json.Unmarshal([]byte(`{"action":"continue","id":"r01","challenge_id":"ch-r01","code":""}`), &contMsg); err != nil {
+			t.Fatal(err)
+		}
+		resp := ctrl2.handle(context.Background(), contMsg)
+		if resp.Status != "active" || resp.CurrentID != "r02" || resp.Accounts[0].State != redditBatchStateSuccess || harvestBackend.harvestCalls != 1 {
+			t.Fatalf("restart continue did not harvest and advance: %+v harvestCalls=%d", resp, harvestBackend.harvestCalls)
+		}
+	})
+}

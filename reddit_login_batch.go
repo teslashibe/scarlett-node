@@ -340,17 +340,28 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 			return c.responseFromState(s, "completed")
 		}
 		// If a restart left a stale challenge with no active browser in this
-		// process, harvesting requires an explicit non-empty expected username.
+		// process, harvest using the explicit or stored expected username. If
+		// no expected username was stored, return the state with the stale
+		// challenge cleared so the UI shows the step form instead of a dead end.
 		if s.Accounts[idx].State == redditBatchStateChallenge && c.active == nil {
-			if normalizeExpectedRedditUsername(m.Username) == "" {
-				return fail("invalid_input")
+			expected := normalizeExpectedRedditUsername(m.Username)
+			if expected == "" {
+				expected = normalizeExpectedRedditUsername(s.Accounts[idx].Username)
 			}
-			res := c.runAccountLogin(ctx, &s, idx, redditLoginMessage{
+			if expected == "" {
+				s.Accounts[idx].State = redditBatchStatePending
+				s.Accounts[idx].ChallengeID = ""
+				s.Accounts[idx].Method = ""
+				s.Accounts[idx].ExpiresAt = time.Time{}
+				s.UpdatedAt = c.now().UTC()
+				_ = saveRedditBatchState(c.dir, s)
+				return c.responseFromState(s, "")
+			}
+			return c.runAccountLogin(ctx, &s, idx, redditLoginMessage{
 				Action:   "harvest",
 				ID:       s.Accounts[idx].ID,
-				Username: m.Username,
+				Username: expected,
 			})
-			return res
 		}
 		s.UpdatedAt = c.now().UTC()
 		_ = saveRedditBatchState(c.dir, s)
@@ -410,11 +421,28 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 		}
 		if c.active == nil || c.active.pending == nil {
 			// Process restarted while paused on challenge: harvest the persistent
-			// profile for this account ID before failing.
+			// profile using the explicit or stored expected username. If none is
+			// stored, reset to pending and return restart_login with the accounts
+			// list so the UI shows the step form.
+			expected := normalizeExpectedRedditUsername(m.Username)
+			if expected == "" {
+				expected = normalizeExpectedRedditUsername(s.Accounts[idx].Username)
+			}
+			if expected == "" {
+				s.Accounts[idx].State = redditBatchStatePending
+				s.Accounts[idx].ChallengeID = ""
+				s.Accounts[idx].Method = ""
+				s.Accounts[idx].ExpiresAt = time.Time{}
+				s.UpdatedAt = c.now().UTC()
+				_ = saveRedditBatchState(c.dir, s)
+				resp := c.responseFromState(s, "")
+				resp.Code = "restart_login"
+				return resp
+			}
 			return c.runAccountLogin(ctx, &s, idx, redditLoginMessage{
 				Action:   "harvest",
 				ID:       target,
-				Username: m.Username,
+				Username: expected,
 			})
 		}
 		challengeID := m.ChallengeID
@@ -453,6 +481,9 @@ func (c *redditLoginBatchController) runAccountLogin(ctx context.Context, s *red
 		s.Accounts[idx].ExpiresAt = time.Time{}
 	case "pending":
 		s.Accounts[idx].State = redditBatchStateChallenge
+		if expected := normalizeExpectedRedditUsername(msg.Username); expected != "" {
+			s.Accounts[idx].Username = expected
+		}
 		s.Accounts[idx].ErrorCode = ""
 		s.Accounts[idx].ChallengeID = status.ChallengeID
 		s.Accounts[idx].Method = status.Method

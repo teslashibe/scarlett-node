@@ -456,7 +456,9 @@ func TestRedditLoginRejectsEmptyNormalizedUsernamesInSingleBatchAndHarvest(t *te
 		}
 	}
 
-	// Batch resume after restart on a challenge account with no username must refuse harvest.
+	// Batch resume/continue after restart on a challenge account with NO stored
+	// username must never harvest: resume resets to pending with no error so the
+	// step form shows, and continue resets to pending with restart_login.
 	challengeState := redditLoginBatchState{
 		Version:   1,
 		IDs:       []string{"r11"},
@@ -469,14 +471,25 @@ func TestRedditLoginRejectsEmptyNormalizedUsernamesInSingleBatchAndHarvest(t *te
 	}
 	backend := &fakeRedditBackend{
 		harvestFn: func(_ context.Context, _ redditBrowserLoginOperation) (*redditBrowserLoginResult, error) {
-			t.Fatal("batch resume should not harvest without a non-empty expected username")
+			t.Fatal("batch resume/continue should not harvest without a non-empty expected username")
 			return nil, nil
 		},
 	}
 	ctrl := newRedditLoginBatchController(dir, backend, nil)
 	for _, raw := range []string{"", "u/", "/u/", "U/", " u/ "} {
-		if resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "resume", Username: raw}); resp.Status != "error" || resp.Code != "invalid_input" {
-			t.Fatalf("batch resume accepted empty normalized username %q: %+v", raw, resp)
+		if err := saveRedditBatchState(dir, challengeState); err != nil {
+			t.Fatal(err)
+		}
+		resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "resume", Username: raw})
+		if resp.Status != "active" || resp.Code != "" || resp.CurrentID != "r11" || len(resp.Accounts) != 1 || resp.Accounts[0].State != redditBatchStatePending {
+			t.Fatalf("batch resume without stored username failed for %q: %+v", raw, resp)
+		}
+		if err := saveRedditBatchState(dir, challengeState); err != nil {
+			t.Fatal(err)
+		}
+		resp = ctrl.handle(context.Background(), redditBatchMessage{Action: "continue", ID: "r11", ChallengeID: "ch-1", Username: raw})
+		if resp.Status != "active" || resp.Code != "restart_login" || resp.CurrentID != "r11" || len(resp.Accounts) != 1 || resp.Accounts[0].State != redditBatchStatePending {
+			t.Fatalf("batch continue without stored username failed for %q: %+v", raw, resp)
 		}
 	}
 }
