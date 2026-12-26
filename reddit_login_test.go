@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -631,5 +632,69 @@ func TestRedditWindowAndPasswordSignInShareOneLock(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"login_busy"`) {
 		t.Fatalf("window sign-in not refused: %s", out.String())
+	}
+}
+
+// A sign-in process killed while it drives the browser can't leave
+// reddit-login.lock held: the lock is the kernel's (flock, LockFileEx) and goes
+// with the process, so the next password sign-in starts.
+func TestRedditSignInKilledPartwayLeavesNoLockHeld(t *testing.T) {
+	if dir := os.Getenv("SN_TEST_REDDIT_KILLED_SIGN_IN"); dir != "" {
+		backend := &fakeRedditBackend{startFn: func(context.Context, redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+			fmt.Println("holding")
+			select {}
+		}}
+		op := newRedditLoginOperation(dir, backend)
+		op.skipPrecheck = true
+		op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "User01", Password: "pw"})
+		t.Fatal("the held sign-in returned")
+	}
+	dir := setupRedditLoginState(t)
+	child := exec.Command(os.Args[0], "-test.run=^TestRedditSignInKilledPartwayLeavesNoLockHeld$", "-test.count=1")
+	child.Env = append(os.Environ(), "SN_TEST_REDDIT_KILLED_SIGN_IN="+dir)
+	out, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Process.Kill()
+	ready := make(chan bool, 1)
+	go func() {
+		scanner := bufio.NewScanner(out)
+		for scanner.Scan() {
+			if scanner.Text() == "holding" {
+				ready <- true
+				return
+			}
+		}
+		ready <- false
+	}()
+	select {
+	case ok := <-ready:
+		if !ok {
+			t.Fatal("the child sign-in exited before it held the lock")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the child sign-in never reached the browser")
+	}
+	busy := newRedditLoginOperation(dir, &fakeRedditBackend{})
+	busy.skipPrecheck = true
+	if st := busy.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r02", Username: "User02", Password: "pw"}); st.Code != "login_busy" {
+		t.Fatalf("the child doesn't hold reddit-login.lock: %+v", st)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	now := time.Now().UTC()
+	next := newRedditLoginOperation(dir, &fakeRedditBackend{startFn: func(context.Context, redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+		return &redditBrowserLoginResult{Challenge: &redditBrowserLoginChallenge{ID: "c2", Method: "totp", ExpiresAt: now.Add(time.Minute)}}, nil
+	}})
+	next.skipPrecheck = true
+	defer next.close()
+	if st := next.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r02", Username: "User02", Password: "pw"}); st.Status != "pending" {
+		t.Fatalf("a sign-in after the killed one didn't start: %+v", st)
 	}
 }
