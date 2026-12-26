@@ -4149,7 +4149,7 @@ esac
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("node");
-        std::fs::write(&binary, "#!/bin/sh\ncase \"$1\" in slow) exec sleep 10;; large) head -c 40000 /dev/zero;; esac\n").unwrap();
+        std::fs::write(&binary, "#!/bin/sh\ncase \"$1\" in slow) exec sleep 10;; large) head -c 70000 /dev/zero;; esac\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let node = Node::new(
             temp.path().join("state"),
