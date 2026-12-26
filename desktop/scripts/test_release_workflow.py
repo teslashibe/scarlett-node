@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -198,30 +199,116 @@ def mac_fixture(folder, platform='darwin-arm64', tools=None):
     stubs = folder / 'stubs'
     for name, text in MAC_STUBS.items():
         write_tool(stubs, name, text)
-    # Rust's standalone tarballs, unmerged: rustc, cargo and each std side by side.
-    kit = folder / 'kit' / 'rust-1.95.0-aarch64-apple-darwin'
-    x86_std = folder / 'kit' / 'rust-std-1.95.0-x86_64-apple-darwin'
-    write_tool(kit / 'rustc' / 'bin', 'rustc', MAC_KIT_RUSTC)
-    (kit / 'rustc' / 'lib' / 'rustlib' / 'etc').mkdir(parents=True)
-    write_tool(kit / 'cargo' / 'bin', 'cargo', MAC_KIT_CARGO)
-    for top, triple in ((kit, 'aarch64-apple-darwin'), (x86_std, 'x86_64-apple-darwin')):
-        std = top / ('rust-std-' + triple) / 'lib' / 'rustlib' / triple / 'lib'
-        std.mkdir(parents=True)
-        (std / 'libstd.rlib').write_text('std')
+    # The request's Rust kit, merged at the source (k8s-control#4709): one sysroot,
+    # bin/rustc, bin/cargo and the platform's std, with bin/ on PATH.
+    host = MAC_TOOLS[tools or platform]['FAKE_RUST_HOST']
+    kit = folder / 'kit' / ('rust-1.95-' + host)
+    write_tool(kit / 'bin', 'rustc', MAC_KIT_RUSTC)
+    write_tool(kit / 'bin', 'cargo', MAC_KIT_CARGO)
+    std = kit / 'lib' / 'rustlib' / host / 'lib'
+    std.mkdir(parents=True)
+    (std / 'libstd.rlib').write_text('std')
     out = folder / 'out'
     out.mkdir(mode=0o700)
     (folder / 'tmp').mkdir()
-    env = {'PATH': '%s:%s' % (stubs, system_bin(folder)), 'HOME': str(folder), 'TMPDIR': str(folder / 'tmp'), 'LANG': 'C',
-           'RELEASE_VERSION': VERSION, 'RELEASE_PLATFORM': platform, 'RELEASE_REQUEST_ID': 'mac-release-test',
-           'OUTPUT_DIR': str(out), 'RUST_KIT_ROOT': str(kit), 'RUST_STD_X86_64_DARWIN': str(x86_std),
-           'CALLS': str(folder / 'calls'), 'CARGO_PATHS': str(folder / 'cargo-paths'), 'FAKE_HEAD': HEAD,
-           'FAKE_UNAME': 'arm64', 'FAKE_HEADLESS_PLATFORM': platform}
+    env = {'PATH': '%s:%s:%s' % (stubs, kit / 'bin', system_bin(folder)), 'HOME': str(folder), 'TMPDIR': str(folder / 'tmp'),
+           'LANG': 'C', 'RELEASE_VERSION': VERSION, 'RELEASE_PLATFORM': platform, 'RELEASE_REQUEST_ID': 'mac-release-test',
+           'OUTPUT_DIR': str(out), 'CALLS': str(folder / 'calls'), 'CARGO_PATHS': str(folder / 'cargo-paths'), 'FAKE_HEAD': HEAD,
+           'FAKE_UNAME': 'arm64', 'FAKE_HEADLESS_PLATFORM': platform, 'FAKE_RUST_KIT': str(kit)}
     env.update(MAC_TOOLS[tools or platform])
     return script, env
 
 
 def run_bash(script, env, timeout=60):
     return subprocess.run([BASH, str(script)], env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def load_module(path, name):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def windows_lane(folder):
+    """A synthetic Windows release tree, the lane driver and a camp-sign-client.mjs stand-in."""
+    folder = Path(folder)
+    node = shutil.which('node')
+    identities = json.loads((ROOT / 'desktop' / 'signing' / 'identities.json').read_text())
+    desktop = folder / 'tree' / 'desktop'
+    scripts = desktop / 'scripts'
+    scripts.mkdir(parents=True)
+    for name in ('sign-windows-bundle.py', 'signing_identities.py', 'updater_signatures.py', 'release-manifest.py'):
+        shutil.copy2(SCRIPTS / name, scripts / name)
+    shutil.copytree(ROOT / 'desktop' / 'signing', desktop / 'signing')
+    (scripts / 'check-complete-bundle.py').write_text(
+        'import json, os, sys\n'
+        'open(os.environ["LANE_LOG"], "a").write(json.dumps({"check": sorted(os.listdir(sys.argv[1]))}) + "\\n")\n')
+    root = desktop / 'src-tauri'
+    runtime = {'codex/codex.exe': b'codex', 'browser-reader-NOTICES.txt': b'notices'}
+    for path, data in runtime.items():
+        (root / 'runtime' / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / 'runtime' / path).write_bytes(data)
+    sidecars = {}
+    (root / 'binaries').mkdir()
+    for name in ('scarlett-node', 'scarlett-prover', 'open-agent-api'):
+        sidecars[name] = fake_pe(name.encode())
+        (root / 'binaries' / (name + '-x86_64-pc-windows-msvc.exe')).write_bytes(sidecars[name])
+    (root / 'target' / 'release').mkdir(parents=True)
+    (root / 'target' / 'release' / 'scarlett-node-desktop.exe').write_bytes(fake_pe(b'desktop'))
+    (root / 'tauri.complete.generated.json').write_text('{}\n')
+    components = {'schemaVersion': 1, 'target': 'x86_64-pc-windows-msvc', 'codexVersion': '0.159.2',
+                  'claudeVersion': '2.1.286', 'modelApiVersion': '0.1.32',
+                  'sidecars': [{'name': n, 'bytes': len(d), 'sha256': sha256(d)} for n, d in sidecars.items()],
+                  'files': [{'path': p, 'bytes': len(d), 'sha256': sha256(d)} for p, d in sorted(runtime.items())]}
+    (root / 'runtime' / 'COMPONENTS.json').write_text(json.dumps(components, indent=2) + '\n')
+    pe32 = folder / 'pe32'
+    pe32.write_bytes(fake_pe(b'nsis', 0x10b))
+    # Tauri 2.12.1's NSIS step as far as signing goes: the app again (already
+    # signed), NSIS's uninstaller in its temporary folder, then the installer.
+    write_tool(desktop / 'node_modules' / '@tauri-apps' / 'cli', 'tauri.js', r'''
+const fs = require('fs'), path = require('path'), cp = require('child_process');
+const a = process.argv.slice(2);
+if (a[0] === '--version') { console.log('tauri-cli 2.12.1'); process.exit(0); }
+const configs = a.flatMap((x, i) => (x === '--config' ? [a[i + 1]] : []));
+const sign = JSON.parse(fs.readFileSync(configs[1], 'utf8')).bundle.windows.signCommand;
+fs.appendFileSync(process.env.LANE_LOG, JSON.stringify({ tauri: a, tmp: process.env.TMP, signCommand: sign }) + '\n');
+const root = path.join(process.cwd(), 'src-tauri');
+const run = (f) => { const r = cp.spawnSync(sign.cmd, sign.args.map((x) => (x === '%1' ? f : x)), { stdio: 'inherit' }); if (r.status !== 0) process.exit(1); };
+run(path.join(root, 'target', 'release', 'scarlett-node-desktop.exe'));
+const nst = path.join(process.env.TMP, 'nst1A2B.tmp');
+fs.copyFileSync(process.env.FAKE_PE32, nst); run(nst); fs.rmSync(nst);
+const nsis = path.join(root, 'target', 'release', 'bundle', 'nsis');
+fs.mkdirSync(nsis, { recursive: true });
+const installer = path.join(nsis, process.env.FAKE_INSTALLER);
+fs.copyFileSync(process.env.FAKE_PE32, installer); run(installer);
+''')
+    # camp-sign-client.mjs's contract: sign unless already signed, in place.
+    client = write_tool(folder / 'guest', 'camp-sign-client.mjs', r'''
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const file = process.argv[2];
+appendFileSync(process.env.LANE_LOG, JSON.stringify({ sign: file, root: process.env.CAMP_SIGN_ROOT, preserved: process.env.CAMP_SIGN_PRESERVED }) + '\n');
+if (process.env.FAKE_CLIENT_NOOP) process.exit(0);
+const data = readFileSync(file);
+const optional = data.readUInt32LE(0x3c) + 24;
+const dirs = optional + (data.readUInt16LE(optional) === 0x20b ? 112 : 96);
+if (data.readUInt32LE(dirs + 36) > 0) process.exit(0);
+data.writeUInt32LE(data.length, dirs + 32);
+data.writeUInt32LE(8, dirs + 36);
+writeFileSync(file, Buffer.concat([data, Buffer.from('SIGNATUR')]));
+''')
+    driver = folder / 'driver' / 'camp-lane-driver.py'
+    driver.parent.mkdir()
+    driver.write_text(here_string('laneDriver'))
+    log = folder / 'lane.log'
+    out = folder / 'artifacts'
+    out.mkdir()
+    installer_name = 'Scarlett Node_%s_x64-setup.exe' % VERSION
+    env = dict(os.environ, LANE_LOG=str(log), FAKE_PE32=str(pe32), FAKE_INSTALLER=installer_name,
+               CAMP_SIGN_ROOT=str(root), CAMP_SIGN_PRESERVED=str(folder / 'preserved.jsonl'),
+               TMPDIR=str(folder), TMP=str(folder), TEMP=str(folder))
+    args = lambda output: [sys.executable, '-B', str(driver), 'sign', str(desktop), node, str(client), str(output), VERSION]  # noqa: E731
+    return types.SimpleNamespace(**dict(locals()))
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
@@ -428,12 +515,11 @@ esac
                 'package.sh %s arm64' % VERSION,
                 'test-install.sh arm64',
             ])
-            # cargo ran from the merged sysroot, not from the unmerged kit.
+            # cargo ran from the kit's own sysroot, through the channel wrapper: the
+            # script copies and merges no toolchain of its own.
             cargo_paths = call_lines(env['CARGO_PATHS'])
-            self.assertEqual(len(cargo_paths), 3)
-            for path in cargo_paths:
-                self.assertFalse(path.startswith(env['RUST_KIT_ROOT']), path)
-                self.assertTrue(path.endswith('/rust/bin/cargo'), path)
+            self.assertEqual(cargo_paths, [str(Path(env['FAKE_RUST_KIT']) / 'bin' / 'cargo')] * 3)
+            self.assertNotIn('RUST_KIT_ROOT', CAMP_MAC.read_text())
             out = Path(env['OUTPUT_DIR'])
             bundle = 'scarlett-node-%s-darwin-arm64.tar.gz' % VERSION
             self.assertEqual(sorted(os.listdir(out)), ['headless-darwin-arm64', 'unsigned-darwin-arm64'])
@@ -660,10 +746,18 @@ esac
         # Every native step is judged by its exit code (Windows PowerShell and stderr).
         self.assertIn("$ErrorActionPreference = 'Continue'\n        & $Step\n        if ($LASTEXITCODE -ne 0)", block)
         self.assertIn('$client = $env:CAMP_WIN_SIGN_CLIENT', block)
-        self.assertIn("python $driver (Join-Path $Root 'desktop') $node $client $env:OUTPUT_DIR $env:RELEASE_VERSION", block)
-        # Until installed acceptance has a home, lane mode ends in a failure, so the
-        # updater signer never signs a version whose assembly cannot pass.
-        self.assertRegex(block, r"throw 'Installed acceptance needs an interactive Windows desktop[^']*'\n    \} finally \{")
+        self.assertIn('$acceptClient = $env:CAMP_WIN_ACCEPT_CLIENT', block)
+        self.assertLess(block.index("throw 'CAMP_WIN_ACCEPT_CLIENT must name the guest acceptance client'"), block.index('Push-Location'),
+                        'A lane without the acceptance client stops before it builds')
+        # The fixture check-windows-install.ps1 runs, built as the release CI builds it.
+        self.assertIn("Invoke-LaneNative 'Building the x-login-runtime fixture' { go test -c -o $xLoginFixture ./internal/xloginruntime }", block)
+        # Signing and packaging, then the installed acceptance of that installer, which
+        # alone writes its evidence: the lane's last step, with no stop of its own after it.
+        sign = block.index("{ python $driver sign (Join-Path $Root 'desktop') $node $client $env:OUTPUT_DIR $env:RELEASE_VERSION }")
+        accept = block.index("{ python $driver accept (Join-Path $Root 'desktop') $node $acceptClient $env:OUTPUT_DIR $env:RELEASE_VERSION $xLoginFixture $head }")
+        self.assertLess(sign, accept)
+        self.assertRegex(block[accept:], r"^[^\n]*\n        Write-Output \('Camp Windows release ready in '[^\n]*\n    \} finally \{")
+        self.assertNotIn('Installed acceptance needs an interactive Windows desktop', block)
 
     def test_camp_windows_lane_refuses_signing_variables_by_name(self):
         text, start, end = lane_block()
@@ -677,8 +771,10 @@ esac
         # What win-runner.mjs gives the release, and what Windows adds, is no signing variable.
         for name in ('RELEASE_VERSION', 'RELEASE_PLATFORM', 'RELEASE_REQUEST_ID', 'CAMP_PROVENANCE', 'CAMP_RELEASE_ID',
                      'CAMP_RELEASE_COMMIT', 'PATH', 'TMPDIR', 'TEMP', 'TMP', 'ARTIFACTS', 'OUTPUT_DIR', 'CI', 'CAMP_WIN_LANE',
-                     'CAMP_WIN_SIGN_CLIENT', 'CAMP_SIGN_ROOT', 'CAMP_SIGN_PRESERVED', 'SystemRoot', 'PSModulePath',
-                     'LOCALAPPDATA', 'ComSpec', 'PATHEXT'):
+                     'CAMP_WIN_SIGN_CLIENT', 'CAMP_SIGN_ROOT', 'CAMP_SIGN_PRESERVED', 'CAMP_WIN_ACCEPT_CLIENT',
+                     'CAMP_WIN_ACCEPTANCE', 'CAMP_WIN_ACCEPT_SOURCE', 'SystemRoot', 'windir', 'SystemDrive', 'PSModulePath',
+                     'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData', 'OS',
+                     'ComSpec', 'PATHEXT'):
             with self.subTest(name=name):
                 self.assertIsNone(pattern.search(name))
 
@@ -705,84 +801,11 @@ esac
 
     @unittest.skipUnless(shutil.which('node'), 'Node is required for the Windows lane driver')
     def test_camp_windows_lane_signs_through_the_client_then_packages(self):
-        node = shutil.which('node')
-        identities = json.loads((ROOT / 'desktop' / 'signing' / 'identities.json').read_text())
         with tempfile.TemporaryDirectory(prefix='scarlett-windows-lane-') as temp:
-            folder = Path(temp)
-            desktop = folder / 'tree' / 'desktop'
-            scripts = desktop / 'scripts'
-            scripts.mkdir(parents=True)
-            for name in ('sign-windows-bundle.py', 'signing_identities.py', 'updater_signatures.py'):
-                shutil.copy2(SCRIPTS / name, scripts / name)
-            shutil.copytree(ROOT / 'desktop' / 'signing', desktop / 'signing')
-            (scripts / 'check-complete-bundle.py').write_text(
-                'import json, os, sys\n'
-                'open(os.environ["LANE_LOG"], "a").write(json.dumps({"check": sorted(os.listdir(sys.argv[1]))}) + "\\n")\n')
-            root = desktop / 'src-tauri'
-            runtime = {'codex/codex.exe': b'codex', 'browser-reader-NOTICES.txt': b'notices'}
-            for path, data in runtime.items():
-                (root / 'runtime' / path).parent.mkdir(parents=True, exist_ok=True)
-                (root / 'runtime' / path).write_bytes(data)
-            sidecars = {}
-            (root / 'binaries').mkdir()
-            for name in ('scarlett-node', 'scarlett-prover', 'open-agent-api'):
-                sidecars[name] = fake_pe(name.encode())
-                (root / 'binaries' / (name + '-x86_64-pc-windows-msvc.exe')).write_bytes(sidecars[name])
-            (root / 'target' / 'release').mkdir(parents=True)
-            (root / 'target' / 'release' / 'scarlett-node-desktop.exe').write_bytes(fake_pe(b'desktop'))
-            (root / 'tauri.complete.generated.json').write_text('{}\n')
-            components = {'schemaVersion': 1, 'target': 'x86_64-pc-windows-msvc', 'codexVersion': '0.159.2',
-                          'claudeVersion': '2.1.286', 'modelApiVersion': '0.1.32',
-                          'sidecars': [{'name': n, 'bytes': len(d), 'sha256': sha256(d)} for n, d in sidecars.items()],
-                          'files': [{'path': p, 'bytes': len(d), 'sha256': sha256(d)} for p, d in sorted(runtime.items())]}
-            (root / 'runtime' / 'COMPONENTS.json').write_text(json.dumps(components, indent=2) + '\n')
-            pe32 = folder / 'pe32'
-            pe32.write_bytes(fake_pe(b'nsis', 0x10b))
-            # Tauri 2.12.1's NSIS step as far as signing goes: the app again (already
-            # signed), NSIS's uninstaller in its temporary folder, then the installer.
-            write_tool(desktop / 'node_modules' / '@tauri-apps' / 'cli', 'tauri.js', r'''
-const fs = require('fs'), path = require('path'), cp = require('child_process');
-const a = process.argv.slice(2);
-if (a[0] === '--version') { console.log('tauri-cli 2.12.1'); process.exit(0); }
-const configs = a.flatMap((x, i) => (x === '--config' ? [a[i + 1]] : []));
-const sign = JSON.parse(fs.readFileSync(configs[1], 'utf8')).bundle.windows.signCommand;
-fs.appendFileSync(process.env.LANE_LOG, JSON.stringify({ tauri: a, tmp: process.env.TMP, signCommand: sign }) + '\n');
-const root = path.join(process.cwd(), 'src-tauri');
-const run = (f) => { const r = cp.spawnSync(sign.cmd, sign.args.map((x) => (x === '%1' ? f : x)), { stdio: 'inherit' }); if (r.status !== 0) process.exit(1); };
-run(path.join(root, 'target', 'release', 'scarlett-node-desktop.exe'));
-const nst = path.join(process.env.TMP, 'nst1A2B.tmp');
-fs.copyFileSync(process.env.FAKE_PE32, nst); run(nst); fs.rmSync(nst);
-const nsis = path.join(root, 'target', 'release', 'bundle', 'nsis');
-fs.mkdirSync(nsis, { recursive: true });
-const installer = path.join(nsis, process.env.FAKE_INSTALLER);
-fs.copyFileSync(process.env.FAKE_PE32, installer); run(installer);
-''')
-            # camp-sign-client.mjs's contract: sign unless already signed, in place.
-            client = write_tool(folder / 'guest', 'camp-sign-client.mjs', r'''
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
-const file = process.argv[2];
-appendFileSync(process.env.LANE_LOG, JSON.stringify({ sign: file, root: process.env.CAMP_SIGN_ROOT, preserved: process.env.CAMP_SIGN_PRESERVED }) + '\n');
-if (process.env.FAKE_CLIENT_NOOP) process.exit(0);
-const data = readFileSync(file);
-const optional = data.readUInt32LE(0x3c) + 24;
-const dirs = optional + (data.readUInt16LE(optional) === 0x20b ? 112 : 96);
-if (data.readUInt32LE(dirs + 36) > 0) process.exit(0);
-data.writeUInt32LE(data.length, dirs + 32);
-data.writeUInt32LE(8, dirs + 36);
-writeFileSync(file, Buffer.concat([data, Buffer.from('SIGNATUR')]));
-''')
-            driver = folder / 'driver' / 'camp-lane-driver.py'
-            driver.parent.mkdir()
-            driver.write_text(here_string('laneDriver'))
-            log = folder / 'lane.log'
-            out = folder / 'artifacts'
-            out.mkdir()
-            installer_name = 'Scarlett Node_%s_x64-setup.exe' % VERSION
-            env = dict(os.environ, LANE_LOG=str(log), FAKE_PE32=str(pe32), FAKE_INSTALLER=installer_name,
-                       CAMP_SIGN_ROOT=str(root), CAMP_SIGN_PRESERVED=str(folder / 'preserved.jsonl'),
-                       TMPDIR=str(folder), TMP=str(folder), TEMP=str(folder))
-            args = lambda output: [sys.executable, '-B', str(driver), str(desktop), node, str(client), str(output), VERSION]  # noqa: E731
-
+            lane = windows_lane(temp)
+            node, identities, folder, root, sidecars, components = (lane.node, lane.identities, lane.folder, lane.root,
+                                                                    lane.sidecars, lane.components)
+            client, log, out, installer_name, env, args = lane.client, lane.log, lane.out, lane.installer_name, lane.env, lane.args
             noop = subprocess.run(args(out), env=dict(env, FAKE_CLIENT_NOOP='1'), capture_output=True, text=True, timeout=120)
             self.assertEqual(noop.returncode, 1, noop.stdout + noop.stderr)
             self.assertIn('camp-win-sign returned no new signature for open-agent-api', noop.stderr)
@@ -833,6 +856,127 @@ writeFileSync(file, Buffer.concat([data, Buffer.from('SIGNATUR')]));
             self.assertEqual(again.returncode, 1, 'A signed build is never signed again')
             self.assertFalse(fresh.exists())
 
+    @unittest.skipUnless(shutil.which('node'), 'Node is required for the Windows lane driver')
+    def test_camp_windows_lane_accepts_in_the_desktop_session_then_writes_evidence(self):
+        with tempfile.TemporaryDirectory(prefix='scarlett-windows-lane-') as temp:
+            lane = windows_lane(temp)
+            folder, root, out, env = lane.folder, lane.root, lane.out, lane.env
+            signed_run = subprocess.run(lane.args(out), env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(signed_run.returncode, 0, signed_run.stdout + signed_run.stderr)
+            signed = out / 'signed-windows-amd64'
+            installer = signed / ('Scarlett-Node-%s-windows-amd64.exe' % VERSION)
+            windows = lane.identities['windows']
+            # What camp-accept-client.mjs leaves: the installed folder (its one stdout
+            # line) and sign-windows-bundle.py's three acceptance files in --evidence.
+            installed = folder / 'camp-a' / 't' / 'Scarlett Installed UI Acceptance'
+            (installed / 'runtime').mkdir(parents=True)
+            shutil.copyfile(str(signed / 'COMPONENTS.json'), str(installed / 'runtime' / 'COMPONENTS.json'))
+            accept_client = write_tool(folder / 'guest', 'camp-accept-client.mjs', r"""
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const a = process.argv.slice(2);
+appendFileSync(process.env.LANE_LOG, JSON.stringify({ accept: a }) + '\n');
+if (process.env.FAKE_ACCEPT_EXIT) process.exit(Number(process.env.FAKE_ACCEPT_EXIT));
+const evidence = a[a.indexOf('--evidence') + 1];
+mkdirSync(evidence, { recursive: true });
+for (const f of ['windows-installed-ui.json', 'windows-preferences-ui.json', 'windows-browser-import-ui.json']) {
+  if (f !== process.env.FAKE_ACCEPT_SKIP) writeFileSync(join(evidence, f), '{}\n');
+}
+process.stdout.write(process.env.FAKE_INSTALLED + '\n');
+""")
+            stubs = folder / 'stubs'
+            write_tool(stubs, 'powershell.exe', '#!/bin/sh\n'
+                       'printf \'%s\\n\' "$*" >> "$SIGNATURE_CALLS"\n'
+                       'while [ "$#" -gt 1 ]; do [ "$1" = -EvidenceFile ] && cp "$FAKE_SIGNATURES" "$2"; shift; done\n')
+            built = {name: sha256((root / 'binaries' / (name + '-x86_64-pc-windows-msvc.exe')).read_bytes()) for name in lane.sidecars}
+            built['scarlett-node-desktop'] = sha256((root / 'target' / 'release' / 'scarlett-node-desktop.exe').read_bytes())
+            installer_sha = sha256(installer.read_bytes())
+
+            def signatures(**changes):
+                value = {'signature': 'self-signed-stable', 'publisherThumbprint': windows['sha1'].upper(),
+                         'certificateSha256': windows['sha256'], 'trustResult': '0x800B0109',
+                         'installer': {'sha256': installer_sha},
+                         'installedExecutables': {n: {'sha256': h} for n, h in built.items()}}
+                value.update(changes)
+                path = folder / ('signatures-%s.json' % '-'.join(sorted(changes)) if changes else 'signatures.json')
+                path.write_text(json.dumps(value))
+                return path
+            fixture = folder / 'scarlett-x-login-runtime-test.exe'
+            fixture.write_bytes(fake_pe(b'fixture'))
+            accept_env = dict(env, PATH='%s:%s' % (stubs, env['PATH']), FAKE_INSTALLED=str(installed),
+                              FAKE_SIGNATURES=str(signatures()), SIGNATURE_CALLS=str(folder / 'signature-calls'))
+            accept = [sys.executable, '-B', str(lane.driver), 'accept', str(lane.desktop), lane.node, str(accept_client),
+                      str(out), VERSION, str(fixture), HEAD]
+            evidence = signed / ('Scarlett-Node-%s-windows-amd64.evidence.json' % VERSION)
+
+            # Each failure leaves no evidence, so nothing goes on to the updater signer.
+            for extra, says in (({'FAKE_ACCEPT_EXIT': '1'}, 'Installed acceptance failed with exit code 1'),
+                                ({'FAKE_ACCEPT_SKIP': 'windows-preferences-ui.json'}, 'left no windows-preferences-ui.json'),
+                                ({'FAKE_INSTALLED': str(folder / 'nowhere')}, 'named no installed folder'),
+                                ({'FAKE_SIGNATURES': str(signatures(installer={'sha256': '0' * 64}))}, 'Installer changed'),
+                                ({'FAKE_SIGNATURES': str(signatures(trustResult='0x0'))}, 'differs from the selected pins')):
+                with self.subTest(extra=sorted(extra)):
+                    failed = subprocess.run(accept, env=dict(accept_env, **extra), capture_output=True, text=True, timeout=120)
+                    self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                    self.assertIn(says, failed.stderr)
+                    self.assertFalse(evidence.exists())
+            accept_env['FAKE_SIGNATURES'] = str(signatures())
+            Path(accept_env['SIGNATURE_CALLS']).unlink()
+            lane.log.unlink()
+
+            result = subprocess.run(accept, env=accept_env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = [json.loads(line) for line in lane.log.read_text().splitlines()]
+            self.assertEqual(len(calls), 1)
+            given = calls[0]['accept']
+            self.assertEqual(given[:4], ['--installer', str(installer), '--x-login-fixture', str(fixture)])
+            self.assertEqual(given[4], '--evidence')
+            self.assertTrue(Path(given[5]).is_absolute())
+            self.assertFalse(Path(given[5]).exists(), 'The acceptance folder is the run\'s own, and is gone after it')
+            checked = Path(accept_env['SIGNATURE_CALLS']).read_text().split()
+            self.assertEqual(checked[checked.index('-Installer') + 1], str(installer))
+            self.assertEqual(checked[checked.index('-InstalledDirectory') + 1:checked.index('-ExpectedPublisherThumbprint')],
+                             str(installed).split())
+            self.assertEqual(sorted(os.listdir(signed)), sorted(['COMPONENTS.json', installer.name, evidence.name]))
+            for name in os.listdir(signed):
+                self.assertTrue(RELEASE_ARTIFACT.fullmatch('signed-windows-amd64/' + name), name)
+            record = json.loads(evidence.read_text())
+            manifest = load_module(SCRIPTS / 'release-manifest.py', 'release_manifest_for_test')
+            manifest.check_evidence(record, 'windows-amd64', windows, installer_sha, installer.stat().st_size,
+                                    sha256((signed / 'COMPONENTS.json').read_bytes()), HEAD)
+            self.assertIs(record['installedFromThisInstaller'], True)
+            self.assertIs(record['nativeInstalledLifecyclePreferencesAndBrowserAcceptance'], True)
+            self.assertEqual(record['installerSha256'], installer_sha)
+
+            again = subprocess.run(accept, env=accept_env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(again.returncode, 1, 'One acceptance per release')
+            self.assertIn('Accept only the signed release', again.stderr)
+
+    def test_camp_windows_lane_refuses_evidence_missing_either_field(self):
+        with tempfile.TemporaryDirectory(prefix='scarlett-windows-lane-') as temp:
+            driver = Path(temp) / 'camp_lane_driver.py'
+            driver.write_text(here_string('laneDriver'))
+            module = load_module(driver, 'camp_lane_driver_evidence')
+        manifest = load_module(SCRIPTS / 'release-manifest.py', 'release_manifest_for_evidence')
+        identity = json.loads((ROOT / 'desktop' / 'signing' / 'identities.json').read_text())['windows']
+        installer, components = 'a' * 64, 'b' * 64
+        good = {'schemaVersion': 1, 'sourceCommit': HEAD, 'signature': 'self-signed-stable',
+                'publisherThumbprint': identity['sha1'].upper(), 'certificateSha1': identity['sha1'],
+                'certificateSha256': identity['sha256'], 'installerSha256': installer,
+                'componentManifestSha256': components, 'installedFromThisInstaller': True,
+                'nativeInstalledLifecyclePreferencesAndBrowserAcceptance': True, 'vendorBytesPreserved': True,
+                'providerJobs': 0, 'realAccountLoginAndUpgradeAcceptance': 'separate gates required',
+                'trustResult': '0x800B0109'}
+        module.check_release_evidence(manifest, good, identity, installer, 1, components, HEAD)
+        for field in ('installedFromThisInstaller', 'nativeInstalledLifecyclePreferencesAndBrowserAcceptance'):
+            for record in ({k: v for k, v in good.items() if k != field}, dict(good, **{field: False}),
+                           dict(good, **{field: 'true'})):
+                with self.subTest(field=field, value=record.get(field, 'missing')):
+                    with self.assertRaises(module.LaneFailure):
+                        module.check_release_evidence(manifest, record, identity, installer, 1, components, HEAD)
+        with self.assertRaises(module.LaneFailure):
+            module.check_release_evidence(manifest, good, identity, 'c' * 64, 1, components, HEAD)
+
     def test_windows_rust_wrapper_takes_only_the_pinned_channel(self):
         rustc = shutil.which('rustc')
         if not rustc:
@@ -846,9 +990,9 @@ writeFileSync(file, Buffer.concat([data, Buffer.from('SIGNATUR')]));
             env = dict(os.environ, CAMP_SHIM_TOOL=str(tool), CAMP_SHIM_CHANNEL=RUST_CHANNEL, TMPDIR=str(folder))
             build = [rustc, '--edition', '2021', '-o', str(shim), str(source)]
             attempts = [build]
-            # Rust's unmerged standalone tarball (a kit's RUST_KIT_ROOT): its std is a sysroot of its own.
-            for std in sorted(Path(os.environ.get('RUST_KIT_ROOT') or '/nonexistent').glob('rust-std-*')):
-                attempts.append(build + ['--sysroot', str(std)] + (['-C', 'linker=' + os.environ['CC']] if os.environ.get('CC') else []))
+            # The check's kits link through their own C toolchain (CC), not a system cc.
+            if os.environ.get('CC'):
+                attempts.append(build + ['-C', 'linker=' + os.environ['CC']])
             for attempt in attempts:
                 if subprocess.run(attempt, env=env, capture_output=True, timeout=300).returncode == 0:
                     break

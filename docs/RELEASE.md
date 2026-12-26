@@ -51,10 +51,15 @@ green. A new version runs, at that commit:
   `desktop/scripts/camp-windows-release.ps1` in lane mode builds the app, and
   camp-win-sign signs each file on the host through the guest's
   camp-sign-client.mjs. Tauri packages NSIS with that client as its
-  signCommand. **For now the Windows step stops here, on purpose:** the
-  release's Windows evidence needs installed UI acceptance
-  (`check-windows-install.ps1`) on an interactive Windows desktop, and the guest
-  has none. No release publishes until that is settled (k8s-control#4710).
+  signCommand. Then the signed installer's installed UI acceptance
+  (`check-windows-install.ps1`) runs in the desktop session of the image's
+  autologon user, a local non-admin account, through the guest's
+  camp-accept-client.mjs. The build itself runs as SYSTEM with no desktop.
+  `check-windows-signatures.ps1` checks the installed folder, and only that run
+  writes `Scarlett-Node-<version>-windows-amd64.evidence.json`, the evidence
+  `release-manifest.py` requires (installed from this installer; lifecycle,
+  preferences and browser import accepted). Without it the release stops before
+  any updater signature.
 - **Linux** (a check pod): `desktop/scripts/camp-linux-release.sh` builds and
   tests `scarlett-node-<version>-linux-amd64.tar.gz` and its `.sha256`.
 

@@ -33,9 +33,8 @@
 #
 # Rust: desktop/src-tauri/rust-toolchain.toml names the channel. With rustup it
 # selects that toolchain. Without rustup (the lane's kit), the toolchain on PATH
-# must be that channel. A kit unpacked as Rust's standalone tarball
-# (RUST_KIT_ROOT, and RUST_STD_X86_64_DARWIN for the x86_64 std) has rustc,
-# cargo and std in separate trees: they are merged into one sysroot here.
+# must be that channel, one sysroot with the platform's std (the delivery kits
+# merge Rust's standalone tarball at the source, k8s-control#4709).
 # The complete runtime's build calls `cargo +<channel>` and `rustc +<channel>`:
 # without rustup, small wrappers take that selector for the pinned channel only.
 #
@@ -114,35 +113,11 @@ if command -v rustup > /dev/null 2>&1; then
   # from the repository root: name the channel for every proxy instead.
   export RUSTUP_TOOLCHAIN="$RUST_CHANNEL"
 else
-  if [[ -n "${RUST_KIT_ROOT:-}" ]]; then
-    # Rust's standalone tarball: rustc/, cargo/ and rust-std-<target>/ side by
-    # side, and rustc finds std only in its own sysroot (the folder above its bin/).
-    for tool in rustc/bin/rustc cargo/bin/cargo; do
-      if [[ ! -x "$RUST_KIT_ROOT/$tool" ]]; then
-        echo "RUST_KIT_ROOT has no $tool" >&2
-        exit 2
-      fi
-    done
-    RUST_HOME="$WORK/rust"
-    mkdir -p "$RUST_HOME"
-    cp -R "$RUST_KIT_ROOT/rustc/." "$RUST_HOME/"
-    cp "$RUST_KIT_ROOT/cargo/bin/cargo" "$RUST_HOME/bin/cargo"
-    mkdir -p "$RUST_HOME/lib/rustlib"
-    std_roots=("$RUST_KIT_ROOT")
-    if [[ -n "${RUST_STD_X86_64_DARWIN:-}" ]]; then
-      std_roots+=("$RUST_STD_X86_64_DARWIN")
-    fi
-    for std_root in "${std_roots[@]}"; do
-      for std in "$std_root"/rust-std-*/lib/rustlib/*/; do
-        if [[ -d "$std" ]]; then
-          cp -R "${std%/}" "$RUST_HOME/lib/rustlib/"
-        fi
-      done
-    done
-    RUST_BIN="$RUST_HOME/bin"
-  else
-    RUST_BIN="$(cd "$(dirname "$(command -v rustc)")" && pwd)"
+  if ! command -v rustc > /dev/null 2>&1; then
+    echo 'Rust is not on PATH (the request names no Rust kit)' >&2
+    exit 2
   fi
+  RUST_BIN="$(cd "$(dirname "$(command -v rustc)")" && pwd)"
   mkdir -p "$WORK/bin"
   for tool in cargo rustc rustdoc; do
     [[ -x "$RUST_BIN/$tool" ]] || continue

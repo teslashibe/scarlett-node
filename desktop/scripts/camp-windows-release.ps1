@@ -21,22 +21,29 @@
 # imports nothing. It builds with --config src-tauri/tauri.complete.generated.json,
 # signs the three sidecars and the app through the client, then packages NSIS
 # with the client as Tauri's signCommand (CAMP_SIGN_ROOT and CAMP_SIGN_PRESERVED
-# reach it unchanged), all with sign-windows-bundle.py's own checks. It leaves
-# OUTPUT_DIR (default: ARTIFACTS) holding
+# reach it unchanged), all with sign-windows-bundle.py's own checks.
+# Then the signed installer's installed-UI acceptance: the guest's
+# camp-accept-client.mjs (CAMP_WIN_ACCEPT_CLIENT) runs check-windows-install.ps1
+# in the desktop session of the image's autologon user, since the release runs
+# as SYSTEM in session 0 (em's ruling A, k8s-control#4708). The lane checks the
+# installed folder it names with check-windows-signatures.ps1, and writes the
+# evidence only from that run. release-manifest.py check_evidence accepts nothing
+# less, and nothing else. It leaves OUTPUT_DIR (default: ARTIFACTS) holding
 #   signed-windows-amd64\Scarlett-Node-<version>-windows-amd64.exe
+#   signed-windows-amd64\Scarlett-Node-<version>-windows-amd64.evidence.json
 #   signed-windows-amd64\COMPONENTS.json
-# and then fails on purpose: the release's Windows evidence needs installed UI
-# acceptance (check-windows-install.ps1) on an interactive Windows desktop, and
-# the guest has none, so this installer is not approved for publication.
-# Failing here stops the release before the updater signer signs the version.
+# Any failure, the acceptance's included, fails the release before the updater
+# signer signs the version: win-runner.mjs checks the acceptance's record again.
 #
 # Lane environment (win-runner.mjs sets all but OUTPUT_DIR's default):
-#   RELEASE_VERSION      Desktop version matching tauri.conf.json
-#   CAMP_WIN_SIGN_CLIENT The guest's camp-sign-client.mjs
-#   CAMP_SIGN_ROOT       This checkout's desktop\src-tauri (the client's signing root)
-#   CAMP_SIGN_PRESERVED  The client's record of provider files kept unsigned
-#   OUTPUT_DIR           Absolute, empty directory (default: ARTIFACTS)
-#   CAMP_RELEASE_COMMIT  When set, the commit the checkout must be at
+#   RELEASE_VERSION        Desktop version matching tauri.conf.json
+#   CAMP_WIN_SIGN_CLIENT   The guest's camp-sign-client.mjs
+#   CAMP_SIGN_ROOT         This checkout's desktop\src-tauri (the client's signing root)
+#   CAMP_SIGN_PRESERVED    The client's record of provider files kept unsigned
+#   CAMP_WIN_ACCEPT_CLIENT The guest's camp-accept-client.mjs, which also reads
+#                          CAMP_WIN_ACCEPTANCE and CAMP_WIN_ACCEPT_SOURCE
+#   OUTPUT_DIR             Absolute, empty directory (default: ARTIFACTS)
+#   CAMP_RELEASE_COMMIT    When set, the commit the checkout must be at
 $ErrorActionPreference = 'Stop'
 
 if ($env:CAMP_WIN_LANE -eq '1') {
@@ -54,6 +61,10 @@ if ($env:CAMP_WIN_LANE -eq '1') {
     $client = $env:CAMP_WIN_SIGN_CLIENT
     if (-not $client -or -not [System.IO.Path]::IsPathRooted($client) -or -not (Test-Path -LiteralPath $client -PathType Leaf)) {
         throw 'CAMP_WIN_SIGN_CLIENT must name the guest signing client'
+    }
+    $acceptClient = $env:CAMP_WIN_ACCEPT_CLIENT
+    if (-not $acceptClient -or -not [System.IO.Path]::IsPathRooted($acceptClient) -or -not (Test-Path -LiteralPath $acceptClient -PathType Leaf)) {
+        throw 'CAMP_WIN_ACCEPT_CLIENT must name the guest acceptance client'
     }
     $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
     $signRoot = [System.IO.Path]::GetFullPath((Join-Path $Root 'desktop\src-tauri')).TrimEnd('\')
@@ -81,6 +92,8 @@ if ($env:CAMP_WIN_LANE -eq '1') {
     if (-not $env:SystemDrive -and $env:SystemRoot) { $env:SystemDrive = $env:SystemRoot.Substring(0, 2) }
     if (-not $env:ComSpec -and $env:SystemRoot) { $env:ComSpec = Join-Path $env:SystemRoot 'System32\cmd.exe' }
     if (-not $env:PATHEXT) { $env:PATHEXT = '.COM;.EXE;.BAT;.CMD' }
+    # check-windows-signatures.ps1 runs only where OS says Windows_NT.
+    if (-not $env:OS -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $env:OS = 'Windows_NT' }
 
     # rustup's toolchain selector (build-complete-runtime.sh's `cargo +1.95`,
     # prepare-complete-bundle.mjs's `rustc +1.95`) for the one pinned channel the
@@ -111,14 +124,18 @@ fn main() {
 }
 '@
 
-    # Signing and packaging: sign-windows-bundle.py's checks and order, with
-    # camp-win-sign through the client as the signer. Usage:
-    #   python driver.py DESKTOP NODE CLIENT OUTPUT_DIR VERSION
+    # Signing and packaging, then the installed acceptance and its evidence:
+    # sign-windows-bundle.py's checks and order, with camp-win-sign through the
+    # client as the signer and camp-accept-client.mjs running the UI acceptance
+    # in the autologon user's desktop. Usage:
+    #   python driver.py sign DESKTOP NODE SIGN_CLIENT OUTPUT_DIR VERSION
+    #   python driver.py accept DESKTOP NODE ACCEPT_CLIENT OUTPUT_DIR VERSION X_LOGIN_FIXTURE COMMIT
     $laneDriver = @'
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -128,7 +145,12 @@ import tempfile
 # makensis compresses the whole payload twice (the uninstaller, then the installer).
 NSIS_SECONDS = 3600
 SIGN_SECONDS = 600
+# camp-accept-client.mjs's own limits: 15 minutes for the desktop session, 25 for the run.
+ACCEPT_SECONDS = 45 * 60
+SIGNATURES_SECONDS = 600
 TAURI_CLI = 'tauri-cli 2.12.1'
+# sign-windows-bundle.py's acceptance files: check-windows-install.ps1 writes each.
+ACCEPTANCE_UI = ('windows-installed-ui.json', 'windows-preferences-ui.json', 'windows-browser-import-ui.json')
 
 
 class LaneFailure(Exception):
@@ -139,7 +161,7 @@ def lane_name(installer, version):
     """Tauri's NSIS installer name, as the release names it (no spaces)."""
     if installer != 'Scarlett Node_%s_x64-setup.exe' % version:
         raise LaneFailure('Expected the installer Scarlett Node_%s_x64-setup.exe, not %s' % (version, installer))
-    return 'Scarlett-Node-%s-windows-amd64.exe' % version
+    return release_installer(version)
 
 
 def signing_config(node, client):
@@ -164,11 +186,37 @@ def authenticode_signed(path):
     return size > 0
 
 
-def load_bundle_tools(scripts):
-    spec = importlib.util.spec_from_file_location('sign_windows_bundle', str(scripts / 'sign-windows-bundle.py'))
+def load_script(path, name):
+    spec = importlib.util.spec_from_file_location(name, str(path))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_bundle_tools(scripts):
+    return load_script(scripts / 'sign-windows-bundle.py', 'sign_windows_bundle')
+
+
+def release_installer(version):
+    return 'Scarlett-Node-%s-windows-amd64.exe' % version
+
+
+def release_evidence(version):
+    return 'Scarlett-Node-%s-windows-amd64.evidence.json' % version
+
+
+def check_release_evidence(manifest, record, identity, installer_sha256, installer_bytes, components_sha256, commit):
+    """The assembler's own check_evidence, before the lane says the installer passed."""
+    try:
+        manifest.check_evidence(record, 'windows-amd64', identity, installer_sha256, installer_bytes,
+                                components_sha256, commit)
+    except ValueError as error:
+        raise LaneFailure('The Windows evidence would not pass release-manifest.py: %s' % error) from None
+    for field in ('installedFromThisInstaller', 'nativeInstalledLifecyclePreferencesAndBrowserAcceptance'):
+        if record.get(field) is not True:
+            raise LaneFailure('The Windows evidence does not say %s: true' % field)
+    if record.get('installerSha256') != installer_sha256:
+        raise LaneFailure('The Windows evidence names another installer')
 
 
 def step(operation, arguments, cwd, env, seconds):
@@ -182,7 +230,7 @@ def step(operation, arguments, cwd, env, seconds):
         raise LaneFailure('%s failed with exit code %d' % (operation, code))
 
 
-def main(desktop, node, client, output, version):
+def sign(desktop, node, client, output, version):
     desktop, output = Path(desktop), Path(output)
     if not desktop.is_absolute() or not output.is_absolute() or not Path(client).is_absolute():
         raise LaneFailure('Supply absolute paths')
@@ -243,13 +291,99 @@ def main(desktop, node, client, output, version):
     print('Signed installer: signed-windows-amd64/%s sha256 %s' % (name, tools.digest(signed / name)), flush=True)
 
 
+def accept(desktop, node, client, output, version, fixture, commit):
+    """The signed installer's installed acceptance, and the release evidence from it."""
+    desktop, output = Path(desktop), Path(output)
+    if not all(Path(p).is_absolute() for p in (desktop, output, client, fixture)):
+        raise LaneFailure('Supply absolute paths')
+    if not re.fullmatch('[0-9a-f]{40}', commit):
+        raise LaneFailure('Name the release commit')
+    tools = load_bundle_tools(desktop / 'scripts')
+    manifest_tool = load_script(desktop / 'scripts' / 'release-manifest.py', 'release_manifest')
+    root = desktop / 'src-tauri'
+    env = dict(os.environ)
+    identities = tools.signing_identities.load({})
+    scheme, publisher, certificate, _ = tools.release_identity(
+        {'SCARLETT_SIGNING_SCHEME': 'self-signed-stable',
+         'SCARLETT_WINDOWS_PUBLISHER_THUMBPRINT': identities['windows']['sha1']}, identities)
+    signed = output / 'signed-windows-amd64'
+    installer = signed / release_installer(version)
+    components = signed / 'COMPONENTS.json'
+    evidence = signed / release_evidence(version)
+    if signed.is_symlink() or not signed.is_dir() or sorted(os.listdir(signed)) != sorted([installer.name, components.name]):
+        raise LaneFailure('Accept only the signed release: %s and COMPONENTS.json, nothing else' % installer.name)
+    installer_hash = tools.digest(tools.regular(installer))
+    components_hash = tools.digest(tools.regular(components))
+    if not authenticode_signed(installer):
+        raise LaneFailure('The NSIS installer is not signed')
+    if components_hash != tools.digest(tools.regular(root / 'runtime/COMPONENTS.json')):
+        raise LaneFailure('COMPONENTS.json differs from the signed build')
+    with tempfile.TemporaryDirectory(prefix='scarlett-windows-acceptance-') as folder:
+        acceptance = Path(folder) / 'scarlett-installed-evidence'
+        signature_file = Path(folder) / 'scarlett-signed-release-signatures.json'
+        print('Installed acceptance in the autologon desktop (camp-accept-client.mjs)', flush=True)
+        try:
+            got = subprocess.run([node, client, '--installer', str(installer), '--x-login-fixture', fixture,
+                                  '--evidence', str(acceptance)], cwd=str(desktop), env=env, stdout=subprocess.PIPE,
+                                 timeout=ACCEPT_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise LaneFailure('Installed acceptance timed out after %d seconds' % ACCEPT_SECONDS) from None
+        if got.returncode:
+            raise LaneFailure('Installed acceptance failed with exit code %d (camp-accept-client.mjs)' % got.returncode)
+        lines = got.stdout.decode('utf-8', 'replace').splitlines()
+        installed = Path(lines[0]) if len(lines) == 1 else None
+        if installed is None or not installed.is_absolute() or installed.is_symlink() or not installed.is_dir():
+            raise LaneFailure('camp-accept-client.mjs named no installed folder')
+        for name in ACCEPTANCE_UI:
+            if acceptance.joinpath(name).is_symlink() or not acceptance.joinpath(name).is_file():
+                raise LaneFailure('The installed acceptance left no %s' % name)
+        powershell = shutil.which('powershell.exe')
+        if not powershell:
+            raise LaneFailure('Windows PowerShell is required for the signature acceptance')
+        step('Signature acceptance',
+             [powershell, '-NoProfile', '-NonInteractive', '-File', str(desktop / 'scripts/check-windows-signatures.ps1'),
+              '-Installer', str(installer), '-InstalledDirectory', str(installed), '-ExpectedPublisherThumbprint', publisher,
+              '-Scheme', scheme, '-CertificateSha256', certificate, '-EvidenceFile', str(signature_file)],
+             desktop, env, SIGNATURES_SECONDS)
+        signatures = json.loads(tools.regular(signature_file).read_text())
+        if signatures.get('signature') != scheme or signatures.get('publisherThumbprint') != publisher or \
+                signatures.get('certificateSha256') != certificate or signatures.get('trustResult') != tools.UNTRUSTED_ROOT:
+            raise LaneFailure('Native signature evidence differs from the selected pins')
+        if tools.digest(installer) != installer_hash or (signatures.get('installer') or {}).get('sha256') != installer_hash:
+            raise LaneFailure('Installer changed during installed acceptance')
+        if tools.digest(tools.regular(installed / 'runtime/COMPONENTS.json')) != components_hash:
+            raise LaneFailure('Installed component manifest differs from the signed build')
+        executables = signatures.get('installedExecutables') or {}
+        for name in sorted(tools.SIDECARS | {'scarlett-node-desktop'}):
+            built = tools.sidecar(root, name) if name in tools.SIDECARS else root / 'target/release/scarlett-node-desktop.exe'
+            if (executables.get(name) or {}).get('sha256') != tools.digest(built):
+                raise LaneFailure('Installed signed executable differs from the signed build: ' + name)
+    # sign-windows-bundle.py's record, from this run only.
+    record = {'schemaVersion': 1, 'sourceCommit': commit, 'signature': scheme,
+              'publisherThumbprint': publisher, 'certificateSha1': publisher.lower(), 'certificateSha256': certificate,
+              'installerSha256': installer_hash,
+              'componentManifestSha256': components_hash, 'installedFromThisInstaller': True,
+              'nativeInstalledLifecyclePreferencesAndBrowserAcceptance': True,
+              'vendorBytesPreserved': True, 'providerJobs': 0,
+              'realAccountLoginAndUpgradeAcceptance': 'separate gates required', 'trustResult': tools.UNTRUSTED_ROOT}
+    check_release_evidence(manifest_tool, record, identities['windows'], installer_hash, installer.stat().st_size,
+                           components_hash, commit)
+    with evidence.open('x') as file:
+        json.dump(record, file, indent=2)
+        file.write('\n')
+    print('Installed acceptance passed: signed-windows-amd64/%s' % evidence.name, flush=True)
+
+
 if __name__ == '__main__':
-    if len(sys.argv) != 6:
-        raise SystemExit('usage: driver.py DESKTOP NODE CLIENT OUTPUT_DIR VERSION')
+    usage = {'sign': (sign, 'DESKTOP NODE SIGN_CLIENT OUTPUT_DIR VERSION'),
+             'accept': (accept, 'DESKTOP NODE ACCEPT_CLIENT OUTPUT_DIR VERSION X_LOGIN_FIXTURE COMMIT')}
+    command = usage.get(sys.argv[1]) if len(sys.argv) > 1 else None
+    if not command or len(sys.argv) - 2 != len(command[1].split()):
+        raise SystemExit('usage: driver.py sign %s | accept %s' % (usage['sign'][1], usage['accept'][1]))
     try:
-        main(*sys.argv[1:])
+        command[0](*sys.argv[2:])
     except Exception as error:  # noqa: BLE001 - one line names the failed step
-        print('Windows lane signing failed: %s: %s' % (type(error).__name__, error), file=sys.stderr)
+        print('Windows lane %s failed: %s: %s' % (sys.argv[1], type(error).__name__, error), file=sys.stderr)
         raise SystemExit(1) from None
 '@
 
@@ -299,6 +433,10 @@ if __name__ == '__main__':
 
         $runtimeOut = Join-Path $work 'scarlett-runtime'
         Invoke-LaneNative 'build-complete-runtime.sh' { bash desktop/scripts/build-complete-runtime.sh win32-x64 $runtimeOut }
+        # check-windows-install.ps1's reviewed native X-login fixture, as the
+        # release CI builds it (camp-accept-client.mjs hands it to the session).
+        $xLoginFixture = Join-Path $work 'scarlett-x-login-runtime-test.exe'
+        Invoke-LaneNative 'Building the x-login-runtime fixture' { go test -c -o $xLoginFixture ./internal/xloginruntime }
         Invoke-LaneNative 'npm ci' { npm --prefix desktop ci --ignore-scripts }
         Push-Location (Join-Path $Root 'desktop')
         try {
@@ -312,14 +450,12 @@ if __name__ == '__main__':
         $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Path
         $driver = Join-Path $work 'camp-lane-driver.py'
         [System.IO.File]::WriteAllText($driver, $laneDriver)
-        Invoke-LaneNative 'Windows lane signing and packaging' { python $driver (Join-Path $Root 'desktop') $node $client $env:OUTPUT_DIR $env:RELEASE_VERSION }
-
-        # The release's Windows evidence (release-manifest.py check_evidence) is
-        # installedFromThisInstaller and nativeInstalledLifecyclePreferencesAndBrowserAcceptance,
-        # which only check-windows-install.ps1's UI acceptance on an interactive
-        # desktop gives. The guest runs this as SYSTEM in session 0. Stop here, before
-        # the updater signer signs the version: the release needs em's ruling first.
-        throw 'Installed acceptance needs an interactive Windows desktop, which the release guest does not have: the installer has no release evidence and is not approved for publication (k8s-control#4710)'
+        Invoke-LaneNative 'Windows lane signing and packaging' { python $driver sign (Join-Path $Root 'desktop') $node $client $env:OUTPUT_DIR $env:RELEASE_VERSION }
+        # The evidence check_evidence needs (installedFromThisInstaller and
+        # nativeInstalledLifecyclePreferencesAndBrowserAcceptance) comes only from
+        # this installer's acceptance in the autologon user's desktop.
+        Invoke-LaneNative 'Windows installed acceptance' { python $driver accept (Join-Path $Root 'desktop') $node $acceptClient $env:OUTPUT_DIR $env:RELEASE_VERSION $xLoginFixture $head }
+        Write-Output ('Camp Windows release ready in ' + (Join-Path $env:OUTPUT_DIR 'signed-windows-amd64'))
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
         Pop-Location
