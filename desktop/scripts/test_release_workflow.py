@@ -744,7 +744,11 @@ esac
         self.assertEqual([b.rstrip() for b in re.findall(r'npm run tauri build[^\n}]*', block)],
                          ['npm run tauri build -- --no-bundle --config src-tauri/tauri.complete.generated.json'])
         # Every native step is judged by its exit code (Windows PowerShell and stderr).
-        self.assertIn("$ErrorActionPreference = 'Continue'\n        & $Step\n        if ($LASTEXITCODE -ne 0)", block)
+        self.assertIn("$ErrorActionPreference = 'Continue'\n", block)
+        # sec L1 on #153: a step whose native command never ran is a failure, never the step before's 0.
+        self.assertIn("        $global:LASTEXITCODE = 1\n        & $Step\n        if ($LASTEXITCODE -ne 0)", block)
+        # sec L2 on #153: CAMP_SIGN_ROOT is an absolute path, never one GetFullPath resolves against the working folder.
+        self.assertIn("-not [System.IO.Path]::IsPathRooted($env:CAMP_SIGN_ROOT) -or [System.IO.Path]::GetFullPath($env:CAMP_SIGN_ROOT)", block)
         self.assertIn('$client = $env:CAMP_WIN_SIGN_CLIENT', block)
         self.assertIn('$acceptClient = $env:CAMP_WIN_ACCEPT_CLIENT', block)
         self.assertLess(block.index("throw 'CAMP_WIN_ACCEPT_CLIENT must name the guest acceptance client'"), block.index('Push-Location'),
@@ -752,11 +756,14 @@ esac
         # The fixture check-windows-install.ps1 runs, built as the release CI builds it.
         self.assertIn("Invoke-LaneNative 'Building the x-login-runtime fixture' { go test -c -o $xLoginFixture ./internal/xloginruntime }", block)
         # Signing and packaging, then the installed acceptance of that installer, which
-        # alone writes its evidence: the lane's last step, with no stop of its own after it.
+        # alone writes its evidence: the lane's last step (then exit 0: the next test).
         sign = block.index("{ python $driver sign (Join-Path $Root 'desktop') $node $client $env:OUTPUT_DIR $env:RELEASE_VERSION }")
         accept = block.index("{ python $driver accept (Join-Path $Root 'desktop') $node $acceptClient $env:OUTPUT_DIR $env:RELEASE_VERSION $xLoginFixture $head }")
         self.assertLess(sign, accept)
         self.assertRegex(block[accept:], r"^[^\n]*\n        Write-Output \('Camp Windows release ready in '[^\n]*\n    \} finally \{")
+        # platform-smore's and sec-smore's B1 on #153: the block ends the script with 0, so it never falls through to the
+        # PFX checks after it (test_camp_windows_lane_exits_0_and_never_reaches_the_pfx_path reads its statements).
+        self.assertRegex(block, r"\n    \} finally \{\n(        [^\n]*\n)+    \}\n(    #[^\n]*\n)*    exit 0\n?$")
         self.assertNotIn('Installed acceptance needs an interactive Windows desktop', block)
 
     def test_camp_windows_lane_refuses_signing_variables_by_name(self):
@@ -934,6 +941,8 @@ process.stdout.write(process.env.FAKE_INSTALLED + '\n');
             self.assertTrue(Path(given[5]).is_absolute())
             self.assertFalse(Path(given[5]).exists(), 'The acceptance folder is the run\'s own, and is gone after it')
             checked = Path(accept_env['SIGNATURE_CALLS']).read_text().split()
+            # sec L4 on #153: as camp-accept-client.mjs runs check-windows-install.ps1, whatever the guest's policy.
+            self.assertEqual(checked[:5], ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File'])
             self.assertEqual(checked[checked.index('-Installer') + 1], str(installer))
             self.assertEqual(checked[checked.index('-InstalledDirectory') + 1:checked.index('-ExpectedPublisherThumbprint')],
                              str(installed).split())
@@ -1013,6 +1022,76 @@ process.stdout.write(process.env.FAKE_INSTALLED + '\n');
             self.assertIn('only Rust %s is installed here, not +nightly' % RUST_CHANNEL, refused.stderr)
             self.assertFalse(args.exists())
             self.assertEqual(run('+' + RUST_CHANNEL, TOOL_EXIT='7').returncode, 7)
+
+    def test_camp_windows_lane_exits_0_and_never_reaches_the_pfx_path(self):
+        # sec B1 on #153: a lane run that succeeds stops there, exit 0, and never goes on to the
+        # PFX path below it, which lane mode refuses. The pod has no PowerShell, so this reads the
+        # block's own statements: the lines one level in, outside the here-strings.
+        text, start, end = lane_block()
+        self.assertTrue(text[end:].startswith('\n}\n\nif (-not $env:RELEASE_VERSION)'))
+        top, exits, in_here = [], [], False
+        for line in text[start:end].split('\n')[1:]:
+            if in_here:
+                in_here = not (line.startswith("'@") or line.startswith('"@'))
+                continue
+            self.assertFalse(line.startswith('}'), 'the lane block closes only at its end: ' + line)
+            code = line.split('#', 1)[0] if line.lstrip().startswith('#') else line
+            exits += re.findall(r'\bexit\s+(\S+)', code)
+            if re.match(r'^    [^ #]', line):
+                top.append(line.strip())
+            in_here = bool(re.search(r"@['\"]\s*$", line))
+        self.assertEqual(top[-3:], ['} finally {', '}', 'exit 0'], 'after the try/finally, the block ends the script with 0')
+        self.assertFalse([t for t in top if t.startswith('} catch')], 'nothing in the block swallows a failed step')
+        self.assertEqual(exits, ['2', '0'], 'the refusal (2) and the end of a run (0): no other way out of the block')
+        # The finally holds no exit or return that would hide a failure, and a throw in the try
+        # ends the script non-zero: 'Stop' is set before the block.
+        tail = text[start:end][text[start:end].rindex('    } finally {'):]
+        self.assertNotRegex(tail.split('\n    }\n')[0], r'\b(exit|return)\b')
+        self.assertLess(text.index("$ErrorActionPreference = 'Stop'"), start)
+
+    def test_camp_windows_lane_driver_refuses_a_truncated_pe_header(self):
+        # sec L3 on #153: a header cut between the PE signature and the optional header's magic is
+        # unsigned, never a struct.error.
+        with tempfile.TemporaryDirectory(prefix='scarlett-windows-pe-') as temp:
+            driver = Path(temp) / 'camp-lane-driver.py'
+            driver.write_text(here_string('laneDriver'))
+            module = load_module(driver, 'camp_lane_driver_pe')
+            whole = fake_pe(b'x')
+            pe = struct.unpack_from('<I', whole, 0x3c)[0]
+            for cut in (pe + 24, pe + 25):
+                with self.subTest(cut=cut):
+                    path = Path(temp) / ('cut-%d.exe' % cut)
+                    path.write_bytes(whole[:cut])
+                    self.assertFalse(module.authenticode_signed(path))
+            path = Path(temp) / 'whole.exe'
+            path.write_bytes(whole)
+            self.assertFalse(module.authenticode_signed(path), 'an empty certificate table is unsigned')
+
+    def test_mac_and_linux_lanes_refuse_an_output_dir_that_is_a_link(self):
+        # sec L5 on #153: a dangling link is not -e, but it is still a link.
+        for name in ('mac', 'linux'):
+            with self.subTest(lane=name), tempfile.TemporaryDirectory(prefix='scarlett %s link ' % name) as temp:
+                folder = Path(temp)
+                if name == 'mac':
+                    script, env = mac_fixture(folder)
+                else:
+                    script = folder / 'tree' / 'desktop' / 'scripts' / 'camp-linux-release.sh'
+                    script.parent.mkdir(parents=True)
+                    shutil.copy2(CAMP_LINUX_RELEASE, script)
+                    env = {'PATH': system_bin(folder), 'TMPDIR': str(folder), 'HOME': str(folder), 'RELEASE_VERSION': VERSION,
+                           'NODE_COMMIT': 'cd' * 20, 'CALLS': str(folder / 'calls')}
+                for target in (folder / 'nowhere', folder / 'elsewhere'):
+                    with self.subTest(target=target.name):
+                        link = folder / ('out-' + target.name)
+                        if target.name == 'elsewhere':
+                            target.mkdir()
+                        link.symlink_to(target)
+                        Path(env['CALLS']).unlink(missing_ok=True)
+                        result = run_bash(script, dict(env, OUTPUT_DIR=str(link)))
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn('OUTPUT_DIR must be a new or empty directory', result.stderr)
+                        self.assertFalse(target.exists() and any(target.iterdir()))
+                        self.assertEqual(call_lines(env['CALLS']), [], 'nothing ran')
 
     def test_camp_windows_lane_refusal_runs(self):
         shell = shutil.which('pwsh') or shutil.which('powershell.exe')

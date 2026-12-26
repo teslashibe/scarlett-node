@@ -68,7 +68,7 @@ if ($env:CAMP_WIN_LANE -eq '1') {
     }
     $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
     $signRoot = [System.IO.Path]::GetFullPath((Join-Path $Root 'desktop\src-tauri')).TrimEnd('\')
-    if (-not $env:CAMP_SIGN_ROOT -or [System.IO.Path]::GetFullPath($env:CAMP_SIGN_ROOT).TrimEnd('\') -ne $signRoot) {
+    if (-not $env:CAMP_SIGN_ROOT -or -not [System.IO.Path]::IsPathRooted($env:CAMP_SIGN_ROOT) -or [System.IO.Path]::GetFullPath($env:CAMP_SIGN_ROOT).TrimEnd('\') -ne $signRoot) {
         throw 'CAMP_SIGN_ROOT must be this checkout''s desktop\src-tauri'
     }
     if (-not $env:CAMP_SIGN_PRESERVED -or -not [System.IO.Path]::IsPathRooted($env:CAMP_SIGN_PRESERVED)) {
@@ -175,7 +175,7 @@ def authenticode_signed(path):
     if len(head) < 64 or head[:2] != b'MZ':
         return False
     pe = struct.unpack_from('<I', head, 0x3c)[0]
-    if pe + 24 > len(head) or head[pe:pe + 4] != b'PE\0\0':
+    if pe + 26 > len(head) or head[pe:pe + 4] != b'PE\0\0':
         return False
     optional = pe + 24
     magic = struct.unpack_from('<H', head, optional)[0]
@@ -341,7 +341,7 @@ def accept(desktop, node, client, output, version, fixture, commit):
         if not powershell:
             raise LaneFailure('Windows PowerShell is required for the signature acceptance')
         step('Signature acceptance',
-             [powershell, '-NoProfile', '-NonInteractive', '-File', str(desktop / 'scripts/check-windows-signatures.ps1'),
+             [powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(desktop / 'scripts/check-windows-signatures.ps1'),
               '-Installer', str(installer), '-InstalledDirectory', str(installed), '-ExpectedPublisherThumbprint', publisher,
               '-Scheme', scheme, '-CertificateSha256', certificate, '-EvidenceFile', str(signature_file)],
              desktop, env, SIGNATURES_SECONDS)
@@ -392,6 +392,8 @@ if __name__ == '__main__':
     # fatal: each native step runs with 'Continue' and its exit code decides.
     function Invoke-LaneNative([string]$What, [scriptblock]$Step) {
         $ErrorActionPreference = 'Continue'
+        # A step whose native command never ran (not found) fails: never a stale 0 from the step before.
+        $global:LASTEXITCODE = 1
         & $Step
         if ($LASTEXITCODE -ne 0) { throw ($What + ' failed') }
     }
@@ -460,6 +462,8 @@ if __name__ == '__main__':
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
         Pop-Location
     }
+    # The lane is done: never on into the PFX path below, which lane mode refuses (sec B1 on scarlett-node#153).
+    exit 0
 }
 
 if (-not $env:RELEASE_VERSION) { throw 'RELEASE_VERSION is required' }

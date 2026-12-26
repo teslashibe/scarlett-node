@@ -82,7 +82,7 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-if [[ -e "$OUTPUT_DIR" ]]; then
+if [[ -e "$OUTPUT_DIR" || -L "$OUTPUT_DIR" ]]; then
   if [[ -L "$OUTPUT_DIR" || ! -d "$OUTPUT_DIR" || -n "$(ls -A "$OUTPUT_DIR")" ]]; then
     echo 'OUTPUT_DIR must be a new or empty directory' >&2
     exit 2
