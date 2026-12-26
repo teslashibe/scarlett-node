@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/teslashibe/scarlett-node/internal/config"
 )
 
 // TestFakeHelperProcess is the helper when the Manager starts this test
@@ -664,9 +666,15 @@ func TestThresholdsScaleWithCapacityAndMemory(t *testing.T) {
 		physical      uint64
 		recycle, kill float64
 	}{
-		{1, 0, 2.0, 3.5}, {2, 0, 2.75, 4.25}, {4, 0, 4.25, 5.75},
+		{1, 0, 2.0, 3.5}, {2, 0, 2.75, 4.25}, {4, 0, 4.25, 5.75}, {8, 0, 7.25, 8.75}, {16, 0, 13.25, 14.75},
 		// kill = max(recycle + 1.5 GiB, physical / 4)
 		{1, 8 << 30, 2.0, 3.5}, {2, 16 << 30, 2.75, 4.25}, {2, 24 << 30, 2.75, 6}, {2, 64 << 30, 2.75, 16}, {4, 32 << 30, 4.25, 8},
+		{4, 8 << 30, 4.25, 5.75}, {16, 32 << 30, 13.25, 14.75}, {16, 128 << 30, 13.25, 32},
+		// A 24 GiB pod: strictly inside its limit at 4, 8 and 16 pages.
+		{4, 24 << 30, 4.25, 6}, {8, 24 << 30, 7.25, 8.75}, {16, 24 << 30, 13.25, 14.75},
+		// Bounded by memory less its reserve (a quarter, at least 2 GiB),
+		// recycle 1.5 GiB below kill: a 16 GiB pod at 16 pages, 8 GiB at 8.
+		{16, 16 << 30, 10.5, 12}, {8, 8 << 30, 4.5, 6}, {16, 8 << 30, 4.5, 6},
 	} {
 		recycle, kill := Thresholds(c.capacity, c.physical)
 		if float64(recycle)/gib != c.recycle || float64(kill)/gib != c.kill {
@@ -674,6 +682,22 @@ func TestThresholdsScaleWithCapacityAndMemory(t *testing.T) {
 		}
 		if jobMemoryLimit(kill) != kill+2*gib {
 			t.Errorf("job limit for %d", kill)
+		}
+	}
+}
+
+// With memory known, 0 < recycle < kill < memory at every capacity, the
+// kill size leaves the reserve free, and neither size grows past the
+// unbounded formula's.
+func TestThresholdsStayInsideMemory(t *testing.T) {
+	for _, memory := range []uint64{64 << 20, 512 << 20, 1 << 30, 2 << 30, 3 << 30, 4 << 30, 6 << 30, 8 << 30, 12 << 30, 16 << 30, 24 << 30, 25769803776 - 4096, 32 << 30, 64 << 30, 128 << 30, 1 << 40} {
+		for capacity := 1; capacity <= 16; capacity++ {
+			recycle, kill := Thresholds(capacity, memory)
+			plainRecycle, plainKill := Thresholds(capacity, 0)
+			reserve := min(max(memory/4, memoryReserveMin), memory/2)
+			if !(0 < recycle && recycle < kill && kill < memory) || kill > memory-reserve || recycle > plainRecycle || kill > max(plainKill, memory/4) {
+				t.Errorf("capacity %d, %d MiB: recycle %d, kill %d", capacity, memory>>20, recycle, kill)
+			}
 		}
 	}
 }
@@ -957,6 +981,92 @@ func TestFetchRequestValidationAndBusy(t *testing.T) {
 	}
 	cancel()
 	wg.Wait()
+}
+
+// A browser with 16 page slots in a 24 GiB pod: the helper is told 16
+// pages, health reports 16 slots and a kill size inside the pod; 16 pages
+// render at once, a 17th is busy, and a finished page's slot takes the next.
+// A configured 17 is held to 16.
+func TestSixteenPagesAtOnce(t *testing.T) {
+	s := newTestManager(t, "hang")
+	s.m.cfg.Capacity = 17
+	s.m.d.physical = func() (uint64, error) { return 24 << 30, nil }
+	if err := s.m.prepare(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h := s.m.Health()
+	if h.State != "ready" || h.Capacity != config.MaxWebBrowserConcurrency || h.KillBytes != 14*gib+3*gib/4 || h.KillBytes >= 24<<30 {
+		t.Fatalf("health %+v", h)
+	}
+	busy := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for s.m.Health().InFlight != want && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := s.m.Health().InFlight; got != want {
+			t.Fatalf("%d pages in flight, want %d", got, want)
+		}
+	}
+	var wg sync.WaitGroup
+	cancels := make([]context.CancelFunc, 0, 17)
+	start := func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancels = append(cancels, cancel)
+		wg.Add(1)
+		go func() { defer wg.Done(); s.fetch(ctx) }()
+	}
+	defer func() {
+		for _, cancel := range cancels {
+			cancel()
+		}
+		wg.Wait()
+	}()
+	for i := 0; i < 16; i++ {
+		start()
+	}
+	busy(16)
+	if _, err := s.fetch(context.Background()); !errors.Is(err, ErrBusy) {
+		t.Fatalf("17th page with 16 in flight: %v", err)
+	}
+	// The helper was started for 16 pages.
+	entries, _ := os.ReadDir(s.dump)
+	pages := ""
+	for _, e := range entries {
+		var env struct {
+			Pages string `json:"pages"`
+		}
+		if raw, err := os.ReadFile(filepath.Join(s.dump, e.Name())); err == nil && strings.HasPrefix(e.Name(), "env-") && json.Unmarshal(raw, &env) == nil {
+			pages = env.Pages
+		}
+	}
+	if pages != "16" {
+		t.Fatalf("WEB_MAX_PAGES=%q", pages)
+	}
+	// Release one, re-admit the next.
+	cancels[0]()
+	busy(15)
+	start()
+	busy(16)
+	if _, err := s.fetch(context.Background()); !errors.Is(err, ErrBusy) {
+		t.Fatalf("17th page after re-admit: %v", err)
+	}
+}
+
+// The configured capacity is held to 1..16, and capacity 4 still prepares
+// a 4-slot browser.
+func TestCapacityBounds(t *testing.T) {
+	for configured, want := range map[int]int{1: 1, 4: 4, 8: 8, 16: 16, 17: 16, 64: 16} {
+		s := newTestManager(t, "ok")
+		s.m.cfg.Capacity = configured
+		if err := s.m.prepare(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if h := s.m.Health(); h.State != "ready" || h.Capacity != want {
+			t.Errorf("capacity %d: %+v", configured, h)
+		}
+		s.m.Close(context.Background())
+	}
 }
 
 func TestDescendantsWalkParentsAcrossProcessGroups(t *testing.T) {

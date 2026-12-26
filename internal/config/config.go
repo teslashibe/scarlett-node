@@ -118,8 +118,9 @@ type Config struct {
 	// and Linux and off by default on Windows in this release.
 	WebBrowser bool
 	// WebBrowserConcurrency is how many pages the browser renders at once
-	// (SCARLETT_WEB_BROWSER_CONCURRENCY, 1-4). Zero means automatic: 1 below
-	// 16 GiB of physical memory, else 2. It never exceeds WebConcurrency.
+	// (SCARLETT_WEB_BROWSER_CONCURRENCY, 1 to MaxWebBrowserConcurrency).
+	// Zero means automatic: 1 below 16 GiB of memory, else 2. It never
+	// exceeds WebConcurrency.
 	WebBrowserConcurrency int
 	// WebBrowserIdle is how long an idle browser helper stays up
 	// (SCARLETT_WEB_BROWSER_IDLE_SECONDS, 30-3600, default 120).
@@ -133,6 +134,13 @@ type Config struct {
 	MaxInputBytes    int
 	MaxOutputTokens  int
 }
+
+// MaxWebBrowserConcurrency is the most pages the browser tier renders at
+// once (SCARLETT_WEB_BROWSER_CONCURRENCY), the coordinator's ceiling for a
+// browser report's capacity. Browser pages are web pages too, so the browser
+// never has more slots than web (WebConcurrency). The desktop app offers 1
+// to 4.
+const MaxWebBrowserConcurrency = 16
 
 // The adaptive web limit (SCARLETT_WEB_CONCURRENCY=auto) stays within
 // WebAutoMin and WebAutoMax web pages at once and starts at WebAutoStart, the
@@ -440,7 +448,7 @@ func (c Config) Validate() error {
 		if c.RedditEgressProxy != nil && !seen["reddit_read"] {
 			return errors.New("SCARLETT_REDDIT_EGRESS_PROXY requires reddit_read in SCARLETT_SERVICES")
 		}
-		if c.WebBrowserConcurrency < 0 || c.WebBrowserConcurrency > 4 || c.WebBrowser && c.WebBrowserConcurrency > c.WebConcurrency || c.WebBrowserIdle != 0 && (c.WebBrowserIdle < 30*time.Second || c.WebBrowserIdle > time.Hour) {
+		if c.WebBrowserConcurrency < 0 || c.WebBrowserConcurrency > MaxWebBrowserConcurrency || c.WebBrowser && c.WebBrowserConcurrency > c.WebConcurrency || c.WebBrowserIdle != 0 && (c.WebBrowserIdle < 30*time.Second || c.WebBrowserIdle > time.Hour) {
 			return errors.New("invalid web browser configuration")
 		}
 		if c.WebSolvers != nil && (!c.WebBrowser || !c.WebSolvers.valid()) {
@@ -519,8 +527,8 @@ func (c *Config) loadWebBrowser(goos string) error {
 	c.WebBrowser = c.WebBrowser && c.Enabled("web")
 	if value := os.Getenv("SCARLETT_WEB_BROWSER_CONCURRENCY"); value != "" {
 		n, err := strconv.Atoi(value)
-		if err != nil || n < 1 || n > 4 {
-			return errors.New("invalid SCARLETT_WEB_BROWSER_CONCURRENCY; use 1-4")
+		if err != nil || n < 1 || n > MaxWebBrowserConcurrency {
+			return errors.New("invalid SCARLETT_WEB_BROWSER_CONCURRENCY; use 1-16")
 		}
 		c.WebBrowserConcurrency = n
 	}

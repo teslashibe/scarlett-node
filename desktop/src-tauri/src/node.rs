@@ -3978,11 +3978,12 @@ esac
         assert_eq!(pages(&node).is_some(), !cfg!(windows));
         node.set_web_browser_concurrency(0).unwrap();
         assert_eq!(pages(&node), None);
-        // The node's rules this mirrors: 1-4, never above web, and Auto web's
-        // ceiling of 16.
+        // The node's rules this mirrors: the desktop's 1-4 sits inside the
+        // node's 1-16, never above web, and Auto web's ceiling of 16.
         let config = include_str!("../../../internal/config/config.go");
         for rule in [
-            r#"return errors.New("invalid SCARLETT_WEB_BROWSER_CONCURRENCY; use 1-4")"#,
+            r#"return errors.New("invalid SCARLETT_WEB_BROWSER_CONCURRENCY; use 1-16")"#,
+            "const MaxWebBrowserConcurrency = 16",
             "c.WebBrowser && c.WebBrowserConcurrency > c.WebConcurrency",
             "c.WebConcurrencyAuto, c.WebConcurrency = true, WebAutoMax",
             "WebAutoMax   = 16",

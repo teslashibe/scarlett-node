@@ -177,7 +177,7 @@ type ServiceHealth struct {
 type BrowserHealth struct {
 	State    string `json:"state"`             // "ready" or "unavailable"
 	Reason   string `json:"reason,omitempty"`  // present exactly when unavailable
-	Capacity int    `json:"capacity"`          // 1-4 when ready, 0 when unavailable
+	Capacity int    `json:"capacity"`          // 1-16 when ready, 0 when unavailable
 	InFlight int    `json:"in_flight"`         // 0-Capacity
 	Version  string `json:"version,omitempty"` // Chrome for Testing version, when ready
 	// KillBytes is the browser tree size above which the node kills its

@@ -12,6 +12,7 @@ import (
 
 	yaml "go.yaml.in/yaml/v2"
 
+	"github.com/teslashibe/scarlett-node/internal/config"
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
@@ -138,11 +139,18 @@ func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 	if h, b := browserEntry(t, p); h.InFlight != 0 || b.InFlight != 0 || h.State != "ready" {
 		t.Fatalf("released: %+v %+v", h, b)
 	}
-	// Capacity never exceeds web's, nor 4.
+	// Capacity never exceeds web's, nor 16.
 	tier.set(readyBrowser(9))
 	if _, b := browserEntry(t, p); b.Capacity != 4 {
-		t.Fatalf("browser capacity above 4: %+v", b)
+		t.Fatalf("browser capacity above web's 4: %+v", b)
 	}
+	p.config.WebConcurrency = 32
+	p.entries["web"].capacity = 32
+	tier.set(readyBrowser(17))
+	if h, b := browserEntry(t, p); b.Capacity != 16 || h.Capacity != 32 {
+		t.Fatalf("browser capacity above 16: %+v in %+v", b, h)
+	}
+	tier.set(readyBrowser(9))
 	p.config.WebConcurrency = 1
 	p.entries["web"].capacity = 1
 	if h, b := browserEntry(t, p); b.Capacity != 1 || b.Capacity > h.Capacity {
@@ -163,9 +171,126 @@ func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 	}
 }
 
+// A cloud supplier's browser: 16 slots inside 24 web slots. 16 browser
+// leases run at once, a 17th is refused while relay work fills web's other 8
+// slots, and a released slot takes the next lease. A browser whose tier
+// reports more than web is held to web's capacity and never overcommits it.
+func TestWebBrowserSixteenSlotsInsideWebCapacity(t *testing.T) {
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
+	p := poolFixture(t, "web")
+	p.config.WebBrowser = true
+	tier := &stubBrowser{}
+	p.browser = tier
+	p.config.WebConcurrency = 24
+	p.entries["web"].capacity = 24
+	tier.set(readyBrowser(16))
+	if h, b := browserEntry(t, p); b.State != "ready" || b.Capacity != 16 || h.Capacity != 24 {
+		t.Fatalf("sixteen in 24: %+v in %+v", b, h)
+	}
+	var browsers []*accountLease
+	for i := 0; i < 16; i++ {
+		l, ok := p.acquireAccount("web", "browser")
+		if !ok {
+			t.Fatal("browser slot refused at", i)
+		}
+		browsers = append(browsers, l)
+	}
+	if _, ok := p.acquireAccount("web", "browser"); ok {
+		t.Fatal("17th browser lease")
+	}
+	var relays []*accountLease
+	for i := 0; i < 8; i++ {
+		l, ok := p.acquireAccount("web")
+		if !ok {
+			t.Fatal("relay slot refused beside 16 browser pages at", i)
+		}
+		relays = append(relays, l)
+	}
+	if _, ok := p.acquireAccount("web"); ok {
+		t.Fatal("web exceeded its capacity")
+	}
+	if h, b := browserEntry(t, p); h.InFlight != 24 || b.InFlight != 16 || b.Capacity != 16 {
+		t.Fatalf("full: web %+v, browser %+v", h, b)
+	}
+	// Release one browser page: the next browser lease takes its slot.
+	p.finishAccount(browsers[0], "")
+	if _, b := browserEntry(t, p); b.InFlight != 15 {
+		t.Fatalf("released: %+v", b)
+	}
+	again, ok := p.acquireAccount("web", "browser")
+	if !ok {
+		t.Fatal("re-admit refused")
+	}
+	browsers[0] = again
+	if _, ok := p.acquireAccount("web", "browser"); ok {
+		t.Fatal("17th browser lease after re-admit")
+	}
+	for _, l := range append(browsers, relays...) {
+		p.finishAccount(l, "")
+	}
+	if h, b := browserEntry(t, p); h.InFlight != 0 || b.InFlight != 0 {
+		t.Fatalf("drained: %+v %+v", h, b)
+	}
+	// Overcommit: a 16-slot tier inside web 12 advertises and takes 12.
+	p.config.WebConcurrency = 12
+	p.entries["web"].capacity = 12
+	if _, b := browserEntry(t, p); b.Capacity != 12 {
+		t.Fatalf("browser above web 12: %+v", b)
+	}
+	var twelve []*accountLease
+	for i := 0; i < 12; i++ {
+		l, ok := p.acquireAccount("web", "browser")
+		if !ok {
+			t.Fatal("browser slot refused inside web 12 at", i)
+		}
+		twelve = append(twelve, l)
+	}
+	if _, ok := p.acquireAccount("web", "browser"); ok {
+		t.Fatal("browser lease past web's capacity")
+	}
+	if h, b := browserEntry(t, p); b.InFlight != 12 || h.InFlight != 12 || b.InFlight > b.Capacity || b.Capacity > h.Capacity {
+		t.Fatalf("web 12 full: %+v %+v", h, b)
+	}
+	for _, l := range twelve {
+		p.finishAccount(l, "")
+	}
+	// Web lowered under browser pages already running (the adaptive limit):
+	// running pages keep their slots, so web and the browser inside it read
+	// 8 of 8 rather than more in flight than slots, and nothing more is
+	// admitted until they drain under the new limit.
+	p.config.WebConcurrency = 16
+	p.entries["web"].capacity = 16
+	var held []*accountLease
+	for i := 0; i < 8; i++ {
+		l, ok := p.acquireAccount("web", "browser")
+		if !ok {
+			t.Fatal("browser slot refused at", i)
+		}
+		held = append(held, l)
+	}
+	p.entries["web"].capacity = 4
+	if h, b := browserEntry(t, p); b.Capacity != 8 || b.InFlight != 8 || h.Capacity != 8 || h.InFlight != 8 {
+		t.Fatalf("lowered web: %+v in %+v", b, h)
+	}
+	if _, ok := p.acquireAccount("web", "browser"); ok {
+		t.Fatal("browser lease while web is over its new limit")
+	}
+	for _, l := range held {
+		p.finishAccount(l, "")
+	}
+	// Compatibility: a 4-slot browser inside web 4.
+	p.config.WebConcurrency = 4
+	p.entries["web"].capacity = 4
+	tier.set(readyBrowser(4))
+	if h, b := browserEntry(t, p); b.Capacity != 4 || h.Capacity != 4 {
+		t.Fatalf("four in four: %+v in %+v", b, h)
+	}
+}
+
 // Every browser entry the node can send satisfies the spec: required on an
 // enabled web entry and nowhere else, a closed reason exactly when
-// unavailable, capacity within 1-4 and web's capacity, in-flight within it.
+// unavailable, capacity within 1-16 and web's capacity, in-flight within it.
 func TestWebBrowserHeartbeatMatchesTheSpec(t *testing.T) {
 	worker.ResetRelayHaltForTests()
 	t.Cleanup(worker.ResetRelayHaltForTests)
@@ -182,6 +307,12 @@ func TestWebBrowserHeartbeatMatchesTheSpec(t *testing.T) {
 	reasons := []string{}
 	for _, r := range properties["reason"].(map[any]any)["enum"].([]any) {
 		reasons = append(reasons, r.(string))
+	}
+	// The spec's ceiling is the node's: 16 slots, 16 in flight.
+	for _, field := range []string{"capacity", "in_flight"} {
+		if max, _ := properties[field].(map[any]any)["maximum"].(int); max != config.MaxWebBrowserConcurrency {
+			t.Fatalf("BrowserHealth.%s maximum %v", field, properties[field].(map[any]any)["maximum"])
+		}
 	}
 	p := poolFixture(t, "codex", "x_read", "web")
 	tier := &stubBrowser{}
@@ -210,7 +341,7 @@ func TestWebBrowserHeartbeatMatchesTheSpec(t *testing.T) {
 			webCapacity := int(s["capacity"].(float64))
 			switch state {
 			case "ready":
-				if reason != nil || b["version"] == nil || b["kill_bytes"] == nil || capacity < 1 || capacity > 4 || capacity > webCapacity {
+				if reason != nil || b["version"] == nil || b["kill_bytes"] == nil || capacity < 1 || capacity > config.MaxWebBrowserConcurrency || capacity > webCapacity {
 					t.Fatalf("%s: ready entry %v (web capacity %d)", label, b, webCapacity)
 				}
 			case "unavailable":
@@ -241,6 +372,25 @@ func TestWebBrowserHeartbeatMatchesTheSpec(t *testing.T) {
 	check("busy then failed")
 	p.finishAccount(held, "web_browser_failed")
 	check("released")
+	// A cloud supplier: 16 browser slots inside web 24, idle and full.
+	p.config.WebConcurrency = 24
+	p.entries["web"].capacity = 24
+	tier.set(readyBrowser(16))
+	check("sixteen idle")
+	var sixteen []*accountLease
+	for i := 0; i < 16; i++ {
+		l, ok := p.acquireAccount("web", "browser")
+		if !ok {
+			t.Fatal("browser slot refused at", i)
+		}
+		sixteen = append(sixteen, l)
+	}
+	check("sixteen full")
+	for _, l := range sixteen {
+		p.finishAccount(l, "")
+	}
+	p.config.WebConcurrency = 4
+	p.entries["web"].capacity = 4
 	worker.HaltRelay("test")
 	check("relay halted")
 	// The status file and the local status command carry the entry too.

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -639,11 +640,17 @@ func TestWebBrowserConfiguration(t *testing.T) {
 		t.Fatal("browser on without web")
 	}
 	os.Unsetenv("SCARLETT_WEB_BROWSER")
-	for value, want := range map[string]int{"1": 1, "4": 4, "0": -1, "5": -1, "two": -1} {
+	if MaxWebBrowserConcurrency != 16 {
+		t.Fatalf("MaxWebBrowserConcurrency=%d, want 16", MaxWebBrowserConcurrency)
+	}
+	for value, want := range map[string]int{"1": 1, "4": 4, "5": 5, "8": 8, "16": 16, "0": -1, "17": -1, "32": -1, "-1": -1, "two": -1, "16 ": -1} {
 		t.Setenv("SCARLETT_WEB_BROWSER_CONCURRENCY", value)
 		c, err := load("darwin")
 		if (err == nil) != (want > 0) || want > 0 && c.WebBrowserConcurrency != want {
 			t.Errorf("SCARLETT_WEB_BROWSER_CONCURRENCY=%q: %v %d", value, err, c.WebBrowserConcurrency)
+		}
+		if want < 0 && (err == nil || err.Error() != "invalid SCARLETT_WEB_BROWSER_CONCURRENCY; use 1-16") {
+			t.Errorf("SCARLETT_WEB_BROWSER_CONCURRENCY=%q error %v", value, err)
 		}
 	}
 	os.Unsetenv("SCARLETT_WEB_BROWSER_CONCURRENCY")
@@ -678,6 +685,46 @@ func TestWebBrowserConfiguration(t *testing.T) {
 	if c, err := Load(); err != nil || !c.WebBrowser || c.WebBrowserConcurrency != 2 {
 		t.Fatal("browser concurrency at web concurrency", err)
 	}
+	// Up to 16 browser pages, each inside web capacity: the cloud supplier
+	// stages 4, 8 (web 16) and 16 (web 24 or 32). 17 is refused even with web
+	// room for it, and so is a browser larger than web.
+	for _, tc := range []struct {
+		web, browser string
+		ok           bool
+	}{
+		{"4", "4", true}, {"16", "4", true}, {"16", "8", true}, {"8", "8", true}, {"24", "16", true}, {"32", "16", true}, {"16", "16", true},
+		{"auto", "16", true}, {"4", "8", false}, {"12", "16", false}, {"15", "16", false}, {"32", "17", false}, {"auto", "17", false},
+	} {
+		t.Setenv("SCARLETT_WEB_CONCURRENCY", tc.web)
+		t.Setenv("SCARLETT_WEB_BROWSER_CONCURRENCY", tc.browser)
+		c, err := Load()
+		if (err == nil) != tc.ok {
+			t.Errorf("web %s, browser %s: %v", tc.web, tc.browser, err)
+			continue
+		}
+		if err == nil && (!c.WebBrowser || strconv.Itoa(c.WebBrowserConcurrency) != tc.browser || c.WebBrowserConcurrency > c.WebConcurrency) {
+			t.Errorf("web %s, browser %s: loaded %d of %d", tc.web, tc.browser, c.WebBrowserConcurrency, c.WebConcurrency)
+		}
+	}
+	// Validate holds the same bounds for a Config built in code.
+	t.Setenv("SCARLETT_WEB_CONCURRENCY", "32")
+	t.Setenv("SCARLETT_WEB_BROWSER_CONCURRENCY", "16")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for browser, ok := range map[int]bool{0: true, 1: true, 16: true, 17: false, -1: false} {
+		c.WebBrowserConcurrency = browser
+		if (c.Validate() == nil) != ok {
+			t.Errorf("Validate with browser %d: %v", browser, c.Validate())
+		}
+	}
+	c.WebConcurrency, c.WebBrowserConcurrency = 8, 16
+	if c.Validate() == nil {
+		t.Fatal("browser 16 above web 8 validated")
+	}
+	t.Setenv("SCARLETT_WEB_CONCURRENCY", "2")
+	t.Setenv("SCARLETT_WEB_BROWSER_CONCURRENCY", "2")
 	t.Setenv("SCARLETT_WEB_BROWSER", "off")
 	t.Setenv("SCARLETT_WEB_BROWSER_CONCURRENCY", "4")
 	if c, err := Load(); err != nil || c.WebBrowser {

@@ -736,23 +736,28 @@ components:
           description: >-
             Required exactly when unavailable. disabled: SCARLETT_WEB_BROWSER=off (the Windows
             default in this release). web_unavailable: web is not configured or ready, or keyed
-            relay is halted. memory_low: under 8 GiB of physical RAM. disk_low: not enough free disk
+            relay is halted. memory_low: under 8 GiB of memory (physical RAM, or the Linux cgroup limit when lower). disk_low: not enough free disk
             to extract, download or start. runtime_missing / runtime_invalid: the bundled runtime
             archive is absent or failed verification. browser_downloading / browser_download_failed
             / browser_invalid: the pinned browser download is in progress, failed (retrying with
             backoff) or failed verification. deps_missing: Linux shared libraries are missing.
             sandbox_unavailable: Linux unprivileged user namespaces are blocked; the browser never
             runs unsandboxed. helper_failed: three helper start failures within 10 minutes.
-        capacity: {type: integer, minimum: 0, maximum: 4, description: "1-4 when ready, 0 when unavailable"}
-        in_flight: {type: integer, minimum: 0, maximum: 4, description: At most capacity}
+        capacity: {type: integer, minimum: 0, maximum: 16, description: "1-16 when ready (SCARLETT_WEB_BROWSER_CONCURRENCY, never more than the web entry's capacity; the desktop app offers 1-4), 0 when unavailable"}
+        in_flight: {type: integer, minimum: 0, maximum: 16, description: At most capacity}
         version: {type: string, maxLength: 64, description: Chrome for Testing version; present exactly when ready}
         kill_bytes:
           type: integer
           minimum: 1
           description: >-
             Present exactly when ready. The browser process tree size, in bytes, above which this
-            node kills its browser: max(recycle + 1.5 GiB, physical memory / 4), where recycle is
-            1.25 GiB + 0.75 GiB × capacity. Above recycle (or at macOS memory pressure warn above
+            node kills its browser: max(recycle + 1.5 GiB, memory / 4), where recycle is
+            1.25 GiB + 0.75 GiB × capacity, bounded by memory less a reserve for the node process,
+            /dev/shm and the page cache (a quarter of memory, at least 2 GiB), with recycle at least
+            1.5 GiB below it, so recycle < kill_bytes < memory. Memory is physical memory, or on
+            Linux the node's cgroup memory limit when lower (cgroup v2 memory.max, else v1
+            memory.limit_in_bytes): a node in a 24 GiB pod reports kill_bytes inside the pod's
+            limit, 14.75 GiB at capacity 16, whatever the host's memory. Above recycle (or at macOS memory pressure warn above
             recycle) the browser only drains: the pages in flight finish, then it restarts. While a
             page is in flight, macOS memory pressure critical also kills it. A killed page is
             reported in the browser-result manifest as dom memory with tree_peak_bytes; the

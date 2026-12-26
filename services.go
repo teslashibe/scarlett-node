@@ -380,8 +380,11 @@ func (p *servicePool) refreshWeb(now time.Time) {
 }
 
 // acquireWebLocked takes a web slot, and for a browser-mode lease a browser
-// slot too, which needs the browser tier ready. Account files, their health
-// and their errors never apply: a web-only node may have no accounts at all.
+// slot too, which needs the browser tier ready. The browser's slots are
+// min(the tier's, config.MaxWebBrowserConcurrency, web's), so browser leases
+// never outnumber either the browser's slots or web's. Account files, their
+// health and their errors never apply: a web-only node may have no accounts
+// at all.
 func (p *servicePool) acquireWebLocked(browser bool) (*accountLease, bool) {
 	s := p.entries["web"]
 	if !s.enabled || s.state != "configured" && s.state != "ready" || s.inFlight >= s.capacity {
@@ -414,7 +417,8 @@ var browserReasons = map[string]bool{
 // browserHealthLocked is the browser entry inside web, whose advertised
 // capacity is webCapacity: off by configuration, unavailable while web itself
 // is not offerable (relay halted, helper missing, proxy rest), else what the
-// tier reports, with capacity at most web's and in-flight at most capacity.
+// tier reports, with capacity at most config.MaxWebBrowserConcurrency (16)
+// and web's, and in-flight at most capacity.
 // Caller holds p.mu with web refreshed.
 func (p *servicePool) browserHealthLocked(webCapacity int) coordinator.BrowserHealth {
 	s := p.entries["web"]
@@ -436,7 +440,7 @@ func (p *servicePool) browserHealthLocked(webCapacity int) coordinator.BrowserHe
 		}
 		return unavailable(status.Reason)
 	}
-	capacity := min(status.Capacity, 4, webCapacity)
+	capacity := min(status.Capacity, config.MaxWebBrowserConcurrency, webCapacity)
 	if capacity < 1 || status.Version == "" || len(status.Version) > 64 {
 		return unavailable("helper_failed")
 	}

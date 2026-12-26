@@ -325,7 +325,7 @@ func TestOpenAPIDescribesTheBrowserTier(t *testing.T) {
 		return out
 	}
 	schemas := get(spec, "components", "schemas")
-	if get(schemas, "ServiceHealth", "properties", "browser", "$ref") != "#/components/schemas/BrowserHealth" || !slices.Equal(strs(get(schemas, "BrowserHealth", "properties", "state", "enum")), []string{"ready", "unavailable"}) || get(schemas, "BrowserHealth", "properties", "capacity", "maximum") != 4 {
+	if get(schemas, "ServiceHealth", "properties", "browser", "$ref") != "#/components/schemas/BrowserHealth" || !slices.Equal(strs(get(schemas, "BrowserHealth", "properties", "state", "enum")), []string{"ready", "unavailable"}) || get(schemas, "BrowserHealth", "properties", "capacity", "maximum") != 16 {
 		t.Fatal("browser health")
 	}
 	reasons := strs(get(schemas, "BrowserHealth", "properties", "reason", "enum"))
