@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -566,6 +568,43 @@ func TestRedditPasswordLoginRefusesUnavailableAndConflictingRoutes(t *testing.T)
 	}
 }
 
+// A new password sign-in with every Reddit slot taken says full, as the
+// window sign-in does, before any browser starts.
+func TestRedditPasswordLoginRefusesANewAccountWhenFull(t *testing.T) {
+	dir := setupRedditLoginState(t)
+	reg := accountFile{Version: 1, Accounts: []providerAccount{}}
+	for i := 1; i <= maxAccountsForService("reddit_read"); i++ {
+		id := fmt.Sprintf("r%02d", i)
+		reg.Accounts = append(reg.Accounts, providerAccount{ID: id, Service: "reddit_read", Path: filepath.Join(dir, "accounts", "reddit_read-"+id, "session.json"), Concurrency: 1})
+	}
+	raw, err := json.Marshal(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLocalFile(filepath.Dir(accountFilePath(dir)), filepath.Base(accountFilePath(dir)), raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, code := redditTarget(dir, "r101", false); code != "full" {
+		t.Fatalf("window sign-in route check = %q, want full", code)
+	}
+	backend := &fakeRedditBackend{}
+	op := newRedditLoginOperation(dir, backend)
+	op.skipPrecheck = true
+	op.verify = syntheticRedditCLIIdentity
+	st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r101", Username: "FixtureUser", Password: "pw"})
+	if st.Status != "error" || st.Code != "full" {
+		t.Fatalf("full registry: %+v", st)
+	}
+	if backend.startCalls != 0 || backend.harvestCalls != 0 {
+		t.Fatal("a full registry reached the browser")
+	}
+	// An ID already in the registry is not a new account: it stays invalid_input.
+	st = newRedditLoginOperation(dir, backend).handle(context.Background(), redditLoginMessage{Action: "start", ID: "r05", Username: "FixtureUser", Password: "pw"})
+	if st.Status != "error" || st.Code != "invalid_input" {
+		t.Fatalf("existing ID without reconnect: %+v", st)
+	}
+}
+
 // The window and password sign-ins share one lock, so two browsers never
 // drive Reddit sign-in on this node at once.
 func TestRedditWindowAndPasswordSignInShareOneLock(t *testing.T) {
@@ -593,5 +632,73 @@ func TestRedditWindowAndPasswordSignInShareOneLock(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"login_busy"`) {
 		t.Fatalf("window sign-in not refused: %s", out.String())
+	}
+}
+
+// A sign-in process killed while it drives the browser can't leave
+// reddit-login.lock held: the lock is the kernel's (flock, LockFileEx) and goes
+// with the process, so the next password sign-in starts.
+func TestRedditSignInKilledPartwayLeavesNoLockHeld(t *testing.T) {
+	if dir := os.Getenv("SN_TEST_REDDIT_KILLED_SIGN_IN"); dir != "" {
+		backend := &fakeRedditBackend{startFn: func(context.Context, redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+			fmt.Println("holding")
+			select {}
+		}}
+		op := newRedditLoginOperation(dir, backend)
+		op.skipPrecheck = true
+		op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "User01", Password: "pw"})
+		t.Fatal("the held sign-in returned")
+	}
+	dir := setupRedditLoginState(t)
+	child := exec.Command(os.Args[0], "-test.run=^TestRedditSignInKilledPartwayLeavesNoLockHeld$", "-test.count=1", "-test.timeout=2m")
+	child.Env = append(os.Environ(), "SN_TEST_REDDIT_KILLED_SIGN_IN="+dir)
+	out, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
+	ready := make(chan bool, 1)
+	go func() {
+		scanner := bufio.NewScanner(out)
+		for scanner.Scan() {
+			if scanner.Text() == "holding" {
+				ready <- true
+				return
+			}
+		}
+		ready <- false
+	}()
+	select {
+	case ok := <-ready:
+		if !ok {
+			t.Fatal("the child sign-in exited before it held the lock")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the child sign-in never reached the browser")
+	}
+	busy := newRedditLoginOperation(dir, &fakeRedditBackend{})
+	busy.skipPrecheck = true
+	if st := busy.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r02", Username: "User02", Password: "pw"}); st.Code != "login_busy" {
+		t.Fatalf("the child doesn't hold reddit-login.lock: %+v", st)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	// The killed account itself signs in again.
+	now := time.Now().UTC()
+	next := newRedditLoginOperation(dir, &fakeRedditBackend{startFn: func(context.Context, redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
+		return &redditBrowserLoginResult{Challenge: &redditBrowserLoginChallenge{ID: "c2", Method: "totp", ExpiresAt: now.Add(time.Minute)}}, nil
+	}})
+	next.skipPrecheck = true
+	defer next.close()
+	if st := next.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "User01", Password: "pw"}); st.Status != "pending" {
+		t.Fatalf("a sign-in after the killed one didn't start: %+v", st)
 	}
 }

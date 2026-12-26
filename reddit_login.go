@@ -508,16 +508,29 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 			o.prior, err = readLocalFile(o.original.Path, 65536)
 		}
 	}
+	full := false
 	if err == nil && !m.Reconnect {
 		candidate := f
 		candidate.Accounts = append(candidate.Accounts, providerAccount{ID: m.ID, Service: "reddit_read", Path: filepath.Join(o.dir, "accounts", "reddit_read-"+m.ID, "session.json"), Concurrency: 1})
 		if !validAccounts(candidate) {
 			err = errors.New("duplicate or over-limit account")
+			// Say full, as the window sign-in does, when a new ID has no
+			// Reddit slot left; redditTarget's own check sees the same count.
+			reddit := 0
+			for _, a := range f.Accounts {
+				if a.Service == "reddit_read" {
+					reddit++
+				}
+			}
+			full = o.original == nil && reddit >= maxAccountsForService("reddit_read")
 		}
 	}
 	registry.Close()
 	if err != nil {
 		o.close()
+		if full {
+			return fail("full")
+		}
 		return fail("invalid_input")
 	}
 

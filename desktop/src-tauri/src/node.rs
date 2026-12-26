@@ -321,6 +321,19 @@ struct RedditLoginSlot {
     in_flight: bool,
     child: Option<XLogin>,
 }
+/// Clears a parked Reddit sign-in whose helper has exited, killed or crashed.
+/// Its reddit-login.lock went with the process, so the slot must not go on
+/// holding updates and later sign-ins. An in-flight slot is left alone: its
+/// exchange owns the child and clears the slot when the read fails.
+fn reap_exited_reddit_login(slot: &mut Option<RedditLoginSlot>) {
+    let exited = slot.as_mut().is_some_and(|s| {
+        !s.in_flight
+            && s.child.as_mut().is_some_and(|p| matches!(p.child.try_wait(), Ok(Some(_))))
+    });
+    if exited {
+        *slot = None;
+    }
+}
 fn reddit_login_projection(raw: &[u8]) -> Result<RedditLoginStatus> {
     let result: RedditLoginStatus =
         serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
@@ -1257,9 +1270,19 @@ impl Node {
     pub(crate) fn binary(&self) -> &Path {
         &self.binary
     }
-    /// A provider login is in progress; an update waits for it.
+    /// A provider login is in progress; an update waits for it. That covers
+    /// Reddit's password and batch sign-ins, which hold the Reddit slot while
+    /// parked as well as in flight. Each lock is released before the next.
     pub(crate) async fn login_in_progress(&self) -> bool {
-        self.login.lock().await.is_some() || self.x_login.lock().await.is_some()
+        if self.login.lock().await.is_some() {
+            return true;
+        }
+        if self.x_login.lock().await.is_some() {
+            return true;
+        }
+        let mut slot = self.reddit_login.lock().await;
+        reap_exited_reddit_login(&mut slot);
+        slot.is_some()
     }
     /// Whether the operator's pause (the node's drain marker) is set.
     pub(crate) fn drain_marker(&self) -> bool {
@@ -1558,6 +1581,7 @@ impl Node {
         }
         let mut child = {
             let mut slot = self.reddit_login.lock().await;
+            reap_exited_reddit_login(&mut slot);
             if slot.is_some() {
                 return Err(Error::LoginBusy);
             }
@@ -1694,6 +1718,7 @@ impl Node {
     async fn reddit_batch_exchange(&self, message: Value) -> Result<RedditBatchResponse> {
         let mut child = {
             let mut slot = self.reddit_login.lock().await;
+            reap_exited_reddit_login(&mut slot);
             match slot.as_mut() {
                 Some(active) if active.mode != RedditLoginMode::Batch || active.in_flight => {
                     return Err(Error::LoginBusy);
@@ -3523,6 +3548,79 @@ esac
         assert!(node.state.join("codex-logins/codex-2").is_dir());
         assert!(node.login.lock().await.is_none());
         assert!(node.accounts().await.unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn reddit_password_and_batch_sign_ins_hold_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = Node::new(
+            temp.path().join("state"),
+            temp.path().join("node"),
+            temp.path().join("helper"),
+        );
+        assert!(!node.login_in_progress().await);
+        for mode in [RedditLoginMode::Single, RedditLoginMode::Batch] {
+            for in_flight in [true, false] {
+                *node.reddit_login.lock().await = Some(RedditLoginSlot {
+                    mode,
+                    in_flight,
+                    child: None,
+                });
+                assert!(node.login_in_progress().await);
+                *node.reddit_login.lock().await = None;
+                assert!(!node.login_in_progress().await);
+            }
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_killed_parked_reddit_sign_in_holds_neither_updates_nor_sign_ins() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = Node::new(
+            temp.path().join("state"),
+            temp.path().join("node"),
+            temp.path().join("helper"),
+        );
+        for mode in [RedditLoginMode::Single, RedditLoginMode::Batch] {
+            let child = Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap().to_string();
+            *node.reddit_login.lock().await = Some(RedditLoginSlot {
+                mode,
+                in_flight: false,
+                child: Some(XLogin {
+                    reddit: true,
+                    child,
+                    id: "r01".into(),
+                }),
+            });
+            // A live parked sign-in still holds updates.
+            assert!(node.login_in_progress().await);
+            let killed = std::process::Command::new("kill")
+                .args(["-KILL", &pid])
+                .status()
+                .unwrap();
+            assert!(killed.success());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while node.login_in_progress().await {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "killed sign-in still holds updates"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(node.reddit_login.lock().await.is_none());
+        }
+        // An in-flight slot is the exchange's to clear, whatever its child does.
+        *node.reddit_login.lock().await = Some(RedditLoginSlot {
+            mode: RedditLoginMode::Single,
+            in_flight: true,
+            child: None,
+        });
+        assert!(node.login_in_progress().await);
     }
     #[cfg(unix)]
     #[tokio::test]
