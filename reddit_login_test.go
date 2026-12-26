@@ -650,7 +650,7 @@ func TestRedditSignInKilledPartwayLeavesNoLockHeld(t *testing.T) {
 		t.Fatal("the held sign-in returned")
 	}
 	dir := setupRedditLoginState(t)
-	child := exec.Command(os.Args[0], "-test.run=^TestRedditSignInKilledPartwayLeavesNoLockHeld$", "-test.count=1")
+	child := exec.Command(os.Args[0], "-test.run=^TestRedditSignInKilledPartwayLeavesNoLockHeld$", "-test.count=1", "-test.timeout=2m")
 	child.Env = append(os.Environ(), "SN_TEST_REDDIT_KILLED_SIGN_IN="+dir)
 	out, err := child.StdoutPipe()
 	if err != nil {
@@ -659,7 +659,10 @@ func TestRedditSignInKilledPartwayLeavesNoLockHeld(t *testing.T) {
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer child.Process.Kill()
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
 	ready := make(chan bool, 1)
 	go func() {
 		scanner := bufio.NewScanner(out)
@@ -688,13 +691,14 @@ func TestRedditSignInKilledPartwayLeavesNoLockHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = child.Wait()
+	// The killed account itself signs in again.
 	now := time.Now().UTC()
 	next := newRedditLoginOperation(dir, &fakeRedditBackend{startFn: func(context.Context, redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 		return &redditBrowserLoginResult{Challenge: &redditBrowserLoginChallenge{ID: "c2", Method: "totp", ExpiresAt: now.Add(time.Minute)}}, nil
 	}})
 	next.skipPrecheck = true
 	defer next.close()
-	if st := next.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r02", Username: "User02", Password: "pw"}); st.Status != "pending" {
+	if st := next.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "User01", Password: "pw"}); st.Status != "pending" {
 		t.Fatalf("a sign-in after the killed one didn't start: %+v", st)
 	}
 }
