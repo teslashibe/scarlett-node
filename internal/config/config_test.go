@@ -344,11 +344,11 @@ func TestXAndWebProxyStateFiles(t *testing.T) {
 }
 
 func TestXProxySOCKS5AssignsStickyAccounts(t *testing.T) {
-	proxy, err := parseXProxy("socks5://qvxmslta-us-994516:password@p.webshare.io:1080")
+	proxy, err := parseXProxy("socks5://fixtuser-us-994516:password@p.webshare.io:1080")
 	if err != nil || proxy.Scheme != "socks5" {
 		t.Fatal("SOCKS5 proxy rejected", err)
 	}
-	for account, want := range map[string]string{"x01": "qvxmslta-us-994516", "x02": "qvxmslta-us-994517", "x03": "qvxmslta-us-994518", "x100": "qvxmslta-us-994615"} {
+	for account, want := range map[string]string{"x01": "fixtuser-us-994516", "x02": "fixtuser-us-994517", "x03": "fixtuser-us-994518", "x100": "fixtuser-us-994615"} {
 		u, err := url.Parse(proxy.ForAccount(account).URL())
 		if err != nil || u.Scheme != "socks5" || u.User.Username() != want {
 			t.Fatalf("%s received the wrong sticky endpoint: %v %v", account, u, err)
@@ -365,11 +365,11 @@ func TestXProxySOCKS5AssignsStickyAccounts(t *testing.T) {
 }
 
 func TestRedditProxySOCKS5AssignsStickyAccounts(t *testing.T) {
-	proxy, err := parseRedditProxy("socks5://qvxmslta-us-994526:password@p.webshare.io:1080")
+	proxy, err := parseRedditProxy("socks5://fixtuser-us-994526:password@p.webshare.io:1080")
 	if err != nil || proxy.Scheme != "socks5" {
 		t.Fatal("SOCKS5 Reddit proxy rejected", err)
 	}
-	for account, want := range map[string]string{"r01": "qvxmslta-us-994526", "r02": "qvxmslta-us-994527", "r03": "qvxmslta-us-994528", "r10": "qvxmslta-us-994535", "r100": "qvxmslta-us-994625"} {
+	for account, want := range map[string]string{"r01": "fixtuser-us-994526", "r02": "fixtuser-us-994527", "r03": "fixtuser-us-994528", "r10": "fixtuser-us-994535", "r100": "fixtuser-us-994625"} {
 		u, err := url.Parse(proxy.ForRedditAccount(account).URL())
 		if err != nil || u.Scheme != "socks5" || u.User.Username() != want {
 			t.Fatalf("%s received the wrong Reddit sticky endpoint: %v %v", account, u, err)
@@ -380,7 +380,7 @@ func TestRedditProxySOCKS5AssignsStickyAccounts(t *testing.T) {
 		t.Fatal("custom Reddit account endpoint assignment is not stable and distinct")
 	}
 	parsed, _ := url.Parse(proxy.ForAccount("r02").URL())
-	if parsed.User.Username() == "qvxmslta-us-994527" {
+	if parsed.User.Username() == "fixtuser-us-994527" {
 		t.Fatal("X routing consumed Reddit's numbered lane")
 	}
 }

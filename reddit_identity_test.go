@@ -18,7 +18,7 @@ import (
 )
 
 func syntheticRedditCLIIdentity(_ context.Context, session worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
-	identity := worker.VerifiedRedditIdentity{ID: "t2_fixture", Username: "Annual-Monitor6423"}
+	identity := worker.VerifiedRedditIdentity{ID: "t2_fixture", Username: "RedditUser01"}
 	if strings.Contains(session.Token, "distinct") || strings.Contains(session.Token, "external") {
 		identity.ID, identity.Username = "t2_other", "Other-User"
 	}
@@ -30,7 +30,7 @@ func fixtureRedditAccountsCommand(args []string, input io.Reader, output io.Writ
 }
 
 func redditCredential(token string) string {
-	return `{"username":"Annual-Monitor6423","token":"` + token + `","cookies":{"token_v2":"` + token + `","reddit_session":"session","csrf_token":"csrf"},"proxy":"socks5://user:pass@p.webshare.io:1080"}`
+	return `{"username":"RedditUser01","token":"` + token + `","cookies":{"token_v2":"` + token + `","reddit_session":"session","csrf_token":"csrf"},"proxy":"socks5://user:pass@p.webshare.io:1080"}`
 }
 
 func TestRedditAccountCLIConnectListAndDuplicate(t *testing.T) {
@@ -44,11 +44,11 @@ func TestRedditAccountCLIConnectListAndDuplicate(t *testing.T) {
 		t.Fatal("Reddit account not registered", registry, err)
 	}
 	identity, err := verifiedRedditIdentity(dir, registry.Accounts[0].Path)
-	if err != nil || identity.ID != "t2_fixture" || identity.Username != "Annual-Monitor6423" {
+	if err != nil || identity.ID != "t2_fixture" || identity.Username != "RedditUser01" {
 		t.Fatal("verified Reddit identity missing", identity, err)
 	}
 	output.Reset()
-	if err := fixtureRedditAccountsCommand([]string{"list"}, nil, &output); err != nil || !strings.Contains(output.String(), `"username":"Annual-Monitor6423"`) || strings.Contains(output.String(), "t2_fixture") {
+	if err := fixtureRedditAccountsCommand([]string{"list"}, nil, &output); err != nil || !strings.Contains(output.String(), `"username":"RedditUser01"`) || strings.Contains(output.String(), "t2_fixture") {
 		t.Fatal("Reddit account list projection incorrect", output.String(), err)
 	}
 	output.Reset()
@@ -76,7 +76,7 @@ func TestRedditAccountCLIExternalAddUsesSavedStickyProxy(t *testing.T) {
 		}
 		return syntheticRedditCLIIdentity(context.Background(), session)
 	}
-	t.Setenv("SCARLETT_REDDIT_EGRESS_PROXY", "socks5://qvxmslta-us-994526:password@p.webshare.io:1080")
+	t.Setenv("SCARLETT_REDDIT_EGRESS_PROXY", "socks5://fixtuser-us-994526:password@p.webshare.io:1080")
 	if err := accountsCommandWithVerifiers([]string{"add", "reddit_read", "r01", path, "1"}, nil, &output, syntheticCLIIdentity, verify); err != nil || calls != 1 {
 		t.Fatal("external saved Reddit session rejected", err, calls)
 	}
@@ -84,11 +84,11 @@ func TestRedditAccountCLIExternalAddUsesSavedStickyProxy(t *testing.T) {
 
 func TestRedditAccountCLIAssignsGlobalStickyProxyByAccountID(t *testing.T) {
 	identityRegistryFixture(t)
-	t.Setenv("SCARLETT_REDDIT_EGRESS_PROXY", "socks5://qvxmslta-us-994526:password@p.webshare.io:1080")
+	t.Setenv("SCARLETT_REDDIT_EGRESS_PROXY", "socks5://fixtuser-us-994526:password@p.webshare.io:1080")
 	var output bytes.Buffer
 	verify := func(_ context.Context, session worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
 		u, err := url.Parse(session.Proxy)
-		if err != nil || u.User.Username() != "qvxmslta-us-994527" {
+		if err != nil || u.User.Username() != "fixtuser-us-994527" {
 			t.Fatal("r02 did not receive consecutive sticky endpoint", session.Proxy, err)
 		}
 		return syntheticRedditCLIIdentity(context.Background(), session)
@@ -133,7 +133,7 @@ func TestRedditAccountCLIConcurrentAddsRecheckIdentity(t *testing.T) {
 	verify := func(context.Context, worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
 		started <- struct{}{}
 		<-release
-		return worker.VerifiedRedditIdentity{ID: "t2_fixture", Username: "Annual-Monitor6423"}, nil
+		return worker.VerifiedRedditIdentity{ID: "t2_fixture", Username: "RedditUser01"}, nil
 	}
 	var outputs [2]bytes.Buffer
 	var results [2]error
@@ -166,7 +166,7 @@ func TestRedditIdentitySidecarPrivateBoundedAndStampBound(t *testing.T) {
 	dir := identityRegistryFixture(t)
 	path := filepath.Join(dir, "session.json")
 	writePrivateFixture(path, []byte(redditCredential("saved")), 0600)
-	identity := worker.VerifiedRedditIdentity{ID: "2lop85efz2", Username: "Annual-Monitor6423", Stamp: worker.RedditSessionStamp(path)}
+	identity := worker.VerifiedRedditIdentity{ID: "0fixture01", Username: "RedditUser01", Stamp: worker.RedditSessionStamp(path)}
 	if err := saveRedditIdentity(dir, path, identity); err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestRedditCredentialVerificationRejectsLateCancellation(t *testing.T) {
 	defer cancel()
 	identity, err := verifyRedditCredential(ctx, dir, "r01", path, func(context.Context, worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
 		cancel()
-		return worker.VerifiedRedditIdentity{ID: "t2_fixture", Username: "Annual-Monitor6423"}, nil
+		return worker.VerifiedRedditIdentity{ID: "t2_fixture", Username: "RedditUser01"}, nil
 	})
 	if err == nil || identity.ID != "" {
 		t.Fatal("cancelled Reddit verification accepted late success")

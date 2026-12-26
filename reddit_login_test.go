@@ -523,7 +523,7 @@ func TestRedditPasswordLoginRefusesUnavailableAndConflictingRoutes(t *testing.T)
 		op.verify = syntheticRedditCLIIdentity
 		return op.handle(context.Background(), redditLoginMessage{Action: "start", ID: id, Reconnect: reconnect, Username: user, Password: "pw"})
 	}
-	if st := start("r01", "Annual-Monitor6423", false, refused); st.Status != "error" || st.Code != "route_unavailable" {
+	if st := start("r01", "RedditUser01", false, refused); st.Status != "error" || st.Code != "route_unavailable" {
 		t.Fatalf("no route: %+v", st)
 	}
 
@@ -554,7 +554,7 @@ func TestRedditPasswordLoginRefusesUnavailableAndConflictingRoutes(t *testing.T)
 		verified = s.Proxy
 		return syntheticRedditCLIIdentity(ctx, s)
 	}
-	st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Reconnect: true, Username: "Annual-Monitor6423", Password: "pw"})
+	st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Reconnect: true, Username: "RedditUser01", Password: "pw"})
 	if st.Status != "updated" || renew.startCalls != 1 || verified != own {
 		t.Fatalf("reconnect did not keep the exact override: %+v", st)
 	}
@@ -618,7 +618,7 @@ func TestRedditWindowAndPasswordSignInShareOneLock(t *testing.T) {
 	}}
 	op := newRedditLoginOperation(dir, held)
 	op.skipPrecheck = true
-	if st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "Annual-Monitor6423", Password: "pw"}); st.Status != "pending" {
+	if st := op.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "RedditUser01", Password: "pw"}); st.Status != "pending" {
 		t.Fatalf("expected a pending password sign-in: %+v", st)
 	}
 	defer op.close()
