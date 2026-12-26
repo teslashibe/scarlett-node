@@ -285,8 +285,8 @@ test("X rows distinguish verified handles, unverified identity and duplicate quo
   assert.match(errorMessage("duplicate_account"), /already connected under another local name/);
 });
 test("Reddit rows show verified usernames and session health", () => {
-  const account = { id: "r01", service: "reddit_read" as const, concurrency: 1, username: "Annual-Monitor6423" };
-  assert.equal(accountTitle(base, account), "Reddit · @Annual-Monitor6423 · r01");
+  const account = { id: "r01", service: "reddit_read" as const, concurrency: 1, username: "RedditUser01" };
+  assert.equal(accountTitle(base, account), "Reddit · @RedditUser01 · r01");
   const snapshot: Snapshot = {
     ...base,
     accounts: [account],

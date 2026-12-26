@@ -3698,11 +3698,11 @@ esac
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let binary = tmp.path().join("node");
-        let script = "#!/bin/sh\ncase \"$1 $2\" in\n'accounts list') printf '[{\"id\":\"r01\",\"service\":\"reddit_read\",\"concurrency\":1,\"username\":\"Annual-Monitor6423\"}]';;\n'accounts connect'|'accounts reconnect') cat > \"$SCARLETT_STATE_DIR/captured.json\"; printf '%s\\n' \"$@\" > \"$SCARLETT_STATE_DIR/args\"; printf '{\"status\":\"updated\"}';;\n*) exit 1;;\nesac\n";
+        let script = "#!/bin/sh\ncase \"$1 $2\" in\n'accounts list') printf '[{\"id\":\"r01\",\"service\":\"reddit_read\",\"concurrency\":1,\"username\":\"RedditUser01\"}]';;\n'accounts connect'|'accounts reconnect') cat > \"$SCARLETT_STATE_DIR/captured.json\"; printf '%s\\n' \"$@\" > \"$SCARLETT_STATE_DIR/args\"; printf '{\"status\":\"updated\"}';;\n*) exit 1;;\nesac\n";
         std::fs::write(&binary, script).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let node = Node::new(tmp.path().join("state"), binary, tmp.path().join("helper"));
-        let session = r#"{"username":"Annual-Monitor6423","token":"secret-token","cookies":{"token_v2":"secret-token","reddit_session":"secret-session","csrf_token":"secret-csrf"},"proxy":"socks5://user:pass@p.webshare.io:1080"}"#;
+        let session = r#"{"username":"RedditUser01","token":"secret-token","cookies":{"token_v2":"secret-token","reddit_session":"secret-session","csrf_token":"secret-csrf"},"proxy":"socks5://user:pass@p.webshare.io:1080"}"#;
         node.connect_reddit("r01".into(), 1, session.into())
             .await
             .unwrap();

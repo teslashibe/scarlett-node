@@ -46,13 +46,13 @@ func TestVerifyRedditSessionBootstrapsAndUsesMeWithStickySession(t *testing.T) {
 			ensure: func(context.Context) error { calls = append(calls, "bootstrap"); return nil },
 			me: func(context.Context) (*reddit.Identity, error) {
 				calls = append(calls, "me")
-				return &reddit.Identity{ID: "2lop85efz2", Name: "Annual-Monitor6423"}, nil
+				return &reddit.Identity{ID: "0fixture01", Name: "RedditUser01"}, nil
 			},
 		}
 	}
 	t.Cleanup(func() { newRedditIdentityClient = old })
 	identity, err := VerifyRedditSession(context.Background(), session)
-	if err != nil || identity.ID != "2lop85efz2" || identity.Username != "Annual-Monitor6423" {
+	if err != nil || identity.ID != "0fixture01" || identity.Username != "RedditUser01" {
 		t.Fatal("authenticated identity not returned", identity, err)
 	}
 	if !reflect.DeepEqual(calls, []string{"bootstrap", "me"}) {

@@ -18,8 +18,8 @@ const { FakeClock } = await import("./fake-clock.js");
 const originalLaunch = chromium.launchPersistentContext.bind(chromium);
 
 test("Reddit usernames strip spreadsheet text markers", () => {
- assert.equal(runtime.normalizeRedditUsername("'Annual-Monitor6423"), "Annual-Monitor6423");
- assert.equal(runtime.normalizeRedditUsername("  ''Ok-Bar-9165  "), "Ok-Bar-9165");
+ assert.equal(runtime.normalizeRedditUsername("'RedditUser01"), "RedditUser01");
+ assert.equal(runtime.normalizeRedditUsername("  ''Fixture-User-0002  "), "Fixture-User-0002");
 });
 
 const request = (platform, key, limits = {}) => ({
