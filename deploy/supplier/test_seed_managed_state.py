@@ -154,11 +154,11 @@ class SeedCase(unittest.TestCase):
         mount_secret(self.shard, data, stamp)
         return data["manifest.json"]
 
-    def run_seed(self, pod=SHARD, state=None, env=None):
+    def run_seed(self, pod=SHARD, state=None, env=None, args=()):
         environ = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "POD_NAME": pod}
         environ.update(env or {})
         proc = subprocess.run([sys.executable, "-I", "-B", SCRIPT, "--shard-dir", self.shard,
-                               "--state", state or self.state], env=environ, capture_output=True, timeout=60)
+                               "--state", state or self.state, *args], env=environ, capture_output=True, timeout=60)
         self.runs.append(proc)
         return proc
 
@@ -310,8 +310,22 @@ class RefusalTest(SeedCase):
     def test_shard_mismatch(self):
         self.mount(bundle_files(self.state))
         self.refused(self.run_seed(pod="scarlett-supplier-1"), "shard_mismatch")
-        self.refused(self.run_seed(pod=""), "pod_name_missing")
+        self.refused(self.run_seed(pod=""), "shard_missing")
         self.assert_nothing_written()
+
+    def test_shard_comes_from_the_workload_before_the_pod_name(self):
+        # Two 1-replica StatefulSets: pod scarlett-supplier-0-0 seeds shard
+        # scarlett-supplier-0, named by SCARLETT_SHARD or --shard.
+        self.mount(bundle_files(self.state))
+        self.refused(self.run_seed(pod="scarlett-supplier-0-0"), "shard_mismatch")
+        self.refused(self.run_seed(pod="scarlett-supplier-0-0", env={"SCARLETT_SHARD": "scarlett-supplier-1"}), "shard_mismatch")
+        self.assert_nothing_written()
+        self.seeded(self.run_seed(pod="scarlett-supplier-0-0", env={"SCARLETT_SHARD": SHARD}))
+
+    def test_shard_flag_wins_over_the_environment(self):
+        self.mount(bundle_files(self.state))
+        self.refused(self.run_seed(env={"SCARLETT_SHARD": SHARD}, args=["--shard", "scarlett-supplier-1"]), "shard_mismatch")
+        self.seeded(self.run_seed(pod="x", env={"SCARLETT_SHARD": "y"}, args=["--shard", SHARD]))
 
     def test_state_dir_mismatch(self):
         self.mount(bundle_files(self.state), state="/var/lib/scarlett-node/state")

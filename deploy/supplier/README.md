@@ -32,12 +32,15 @@ docker build -f deploy/supplier/Dockerfile --platform linux/amd64 .
 
 ## Seeding
 
-The init container runs, with `POD_NAME` from the downward API and the
-pod's shard Secret mounted read-only:
+The init container runs with its own shard Secret mounted read-only. Each
+pod mounts only its own shard, from one 1-replica StatefulSet per shard, and
+the workload names the shard:
 
 ```
-seed-managed-state --shard-dir /run/shard --state /var/lib/scarlett-node/state
+seed-managed-state --shard scarlett-supplier-0 --shard-dir /run/shard --state /var/lib/scarlett-node/state
 ```
+
+`--shard` defaults to `$SCARLETT_SHARD`, else `$POD_NAME`.
 
 It prints one JSON line with counts, `manifest_sha256` (12 hex) and `run_id`.
 Both pods must log the same `run_id`. Exit 1 is a refusal with a reason code.

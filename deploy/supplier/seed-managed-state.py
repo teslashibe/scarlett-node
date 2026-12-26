@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Seed a scarlett-supplier pod's managed state from its shard Secret.
 
-    POD_NAME=scarlett-supplier-0 seed-managed-state --shard-dir /run/shard \\
+    seed-managed-state --shard scarlett-supplier-0 --shard-dir /run/shard \\
         --state /var/lib/scarlett-node/state
 
 k8s-control#4738. It runs in the supplier pod's init container as uid 10001,
@@ -16,8 +16,10 @@ The Secret holds one key per file plus manifest.json:
      "dirs": [{"path", "mode": "0700"}],
      "files": [{"key", "path", "mode": "0600", "sha256", "policy"}]}
 
-1. Refuse unless manifest.shard == $POD_NAME and manifest.state_dir == --state
-   (and $SCARLETT_STATE_DIR, when set).
+1. Refuse unless manifest.shard == --shard (default $SCARLETT_SHARD, else
+   $POD_NAME) and manifest.state_dir == --state (and $SCARLETT_STATE_DIR, when
+   set). Each pod's workload names its shard: a pod mounts only its own
+   shard Secret, so pods and shards are bound one to one.
 2. Read every listed key (only inside --shard-dir) and verify its sha256.
 3. Paths come only from the manifest, never from key names, and must be
    relative with no `.` or `..`: accounts/<service>-<id>/session.json,
@@ -288,7 +290,7 @@ def write_file(directory, name, data, exclusive):
 def seed(shard_dir, state, pod):
     counts = {"files": 0, "written": 0, "kept": 0, "dirs_created": 0, "accounts_removed": 0}
     if not pod:
-        raise Refuse("pod_name_missing")
+        raise Refuse("shard_missing")
     if not os.path.isabs(state) or os.path.normpath(state) != state:
         raise Refuse("state_not_absolute")
     env_state = os.environ.get("SCARLETT_STATE_DIR")
@@ -392,6 +394,8 @@ def seed(shard_dir, state, pod):
 
 def parse_args(argv):
     p = argparse.ArgumentParser(prog="seed-managed-state", description=__doc__.split("\n\n")[0])
+    p.add_argument("--shard", default=os.environ.get("SCARLETT_SHARD") or os.environ.get("POD_NAME", ""),
+                   help="the shard this pod seeds (default: $SCARLETT_SHARD, else $POD_NAME)")
     p.add_argument("--shard-dir", default="/run/shard", help="the shard Secret's read-only mount")
     p.add_argument("--state", default=os.environ.get("SCARLETT_STATE_DIR", ""),
                    help="SCARLETT_STATE_DIR (default: $SCARLETT_STATE_DIR)")
@@ -401,7 +405,7 @@ def parse_args(argv):
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        summary = seed(args.shard_dir, args.state, os.environ.get("POD_NAME", ""))
+        summary = seed(args.shard_dir, args.state, args.shard)
     except Refuse as r:
         emit(sys.stderr, dict(r.details, seed="refused", reason=r.reason))
         return 1
