@@ -68,7 +68,7 @@ async function fixture(t, platform) {
   const signup = new AccountSignup({
     openSession,
     phoneFactory: async () => ({
-      phoneNumber: "7402160620",
+      phoneNumber: "2025550142",
       waitForVerification: async requested => ({ code: requested === "x" ? "7K2P9Q" : "482901" }),
     }),
     mailFactory: async () => ({
@@ -90,7 +90,7 @@ async function fixture(t, platform) {
 
 test("X native browser onboarding completes TextVerified phone signup", async t => {
   const { signup, observed } = await fixture(t, "x");
-  const result = await signup.signup("x", { phoneNumber: "7402160620" }, "http://proxy.invalid:8080", "x-profile");
+  const result = await signup.signup("x", { phoneNumber: "2025550142" }, "http://proxy.invalid:8080", "x-profile");
   assert.equal(result.ok, true);
   assert.equal(result.session.auth_token, "auth");
   assert.equal(result.session.ct0, "csrf");
@@ -116,14 +116,14 @@ test("TextVerified provider logs in and reads the X SMS code", async t => {
   await context.exposeFunction("loginTextVerified", () => { authenticated = true; });
   await context.route("https://app.textverified.com/**", async route => {
     const url = route.request().url();
-    let body = `<html><body>${authenticated ? '<h2>+1 (740) 216-0620</h2><button onclick="messages()">Messages</button>' : '<a href="/login">Sign in</a>'}</body></html>`;
+    let body = `<html><body>${authenticated ? '<h2>+1 (202) 555-0142</h2><button onclick="messages()">Messages</button>' : '<a href="/login">Sign in</a>'}</body></html>`;
     if (url.includes("/login")) body = `<html><body><script>
       function password(){document.body.innerHTML='<input aria-label="Password" type="password"><button onclick="login()">Login with Password</button>'}
       async function login(){await window.loginTextVerified();document.body.innerHTML='Logged in'}
     </script><input aria-label="Email address"><button onclick="password()">Next</button></body></html>`;
     await route.fulfill({ contentType: "text/html", body: `${body}<script>function messages(){document.body.innerHTML='X login code: 123456'}</script>` });
   });
-  const phone = new TextVerifiedPhone({ context, phoneNumber: "7402160620", email: "fixture@euploading.com", password: "secret" });
+  const phone = new TextVerifiedPhone({ context, phoneNumber: "2025550142", email: "fixture@euploading.com", password: "secret" });
   const result = await phone.waitForVerification("x");
   assert.equal(result.code, "123456");
 });

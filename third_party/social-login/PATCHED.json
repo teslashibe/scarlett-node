@@ -9,7 +9,7 @@
     "inject-capsolver-key.mjs": "f0ddb442d28b7d9e94f79292585963661c4afd34ddead7f7a83c02e607fba04e",
     "package-lock.json": "ce62e924e70c3070878493507bb8bd11e7f6bd1a56a550a3ebabfa09bd4a2236",
     "package.json": "9d620ea3b26d107883b2beeb3ff3b3542102c22421e642219b655378e6d192b5",
-    "patches/interactive-x.patch": "6a0359c6566eff00ed9fabc6a68ec05852001073b9967b4ce84b6ffaacdb2279",
+    "patches/interactive-x.patch": "584ea2c6c7a7bcceff217b42c63ae0ca90144a7bdab155c9453f6f15510294d5",
     "src/email/mailtm.js": "4bddc2b8ed11404f47ed172274ae5402d82888de9e99ebf947c22c8f878b83b5",
     "src/email/proxy-fetch.js": "17b0d9ff11329539014a6742c464f53055ad3926bebf069d4f1bc92c5cec0c2b",
     "src/http/envelopes.js": "df0d6a1ee05c0a74b5ef3912ccb67694b291fad67095ed09c1036aa0a1f74748",
@@ -46,8 +46,8 @@
     "test/prewarm.test.js": "8366a67e135d57ef7dcbbc7dcaf0e8ba379c659c8f7ed5992a0063fdaea136bc",
     "test/profile-delete.test.js": "7aa2ca2b41aa177c86746f93cf75d828818e723ce1b870ca483e362085d4454f",
     "test/recovery-contract.test.js": "a96ae070b9f501184461cbb7b59bec2caaded9832ff640e580c8dcdf591bf0b4",
-    "test/signup-browser.test.js": "0a47084adce1e45d8e64e042b82b43d4358e2bf7ee877f8e488543d61eeb2f91",
-    "test/signup-service.test.js": "78ae2faa18b6d759b9222b93726e89f3d5e55a7306db632db413dcc3744a5d20",
+    "test/signup-browser.test.js": "fcbaaa34e045932b527679af7b1b4f505aded696908d37ae1fe7b06b43fdfc37",
+    "test/signup-service.test.js": "a61bfe2a7a032ecc0187abe908a2caed4485ed07303608beed73c7cfb204585d",
     "test/signup-state.test.js": "72a9c4c9af60b653845dff5ebf4143483b3f01643fa4c089ed6780c820866f32"
   }
 }

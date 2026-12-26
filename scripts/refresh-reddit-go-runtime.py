@@ -16,6 +16,9 @@ from pathlib import Path
 
 MODULE = "github.com/teslashibe/reddit-go"
 REPOSITORY = "https://github.com/teslashibe/reddit-go"
+# Upstream's post-insights test runs on a page captured while signed in, which
+# identifies the account. Upstream keeps it; public snapshots leave it out.
+LOGGED_IN_CAPTURES = ("testdata/poststats_", "poststats_unit_test.go")
 
 
 def git(source, *args):
@@ -37,6 +40,7 @@ def main():
     names = sorted(git(args.source, "ls-tree", "-r", "--name-only", revision).decode().splitlines())
     # Keep upstream engineering notes and CI configuration out of public releases.
     names = [name for name in names if not name.startswith(("docs/", ".claude/", ".cursor/", ".github/"))]
+    names = [name for name in names if not name.startswith(LOGGED_IN_CAPTURES)]
     if not names or not any(name.endswith(".go") for name in names):
         raise SystemExit("Upstream source is missing")
     root = Path(__file__).resolve().parents[1]
@@ -62,7 +66,7 @@ def main():
         "version": args.version,
         "source_repository": args.repository,
         "source_revision": revision,
-        "scope": "Upstream source, commands, tests and fixtures without internal documentation or CI configuration. No local changes. Every shipped file is hashed so offline builds use exactly the reviewed source.",
+        "scope": "Upstream source, commands, tests and fixtures without internal documentation, CI configuration or the signed-in post-insights page capture and its test (testdata/poststats_*, poststats_unit_test.go). No local changes. Every shipped file is hashed so offline builds use exactly the reviewed source.",
         "refresh": f"python3 scripts/refresh-reddit-go-runtime.py /path/to/upstream <revision> --version <module-version> --module {args.module} --repository {args.repository} --destination {destination_name}",
         "sha256": hashes,
     }
