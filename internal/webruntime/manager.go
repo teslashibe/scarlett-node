@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/teslashibe/scarlett-node/internal/config"
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
@@ -65,8 +66,9 @@ type Config struct {
 	UpstreamAuthorization string
 	SecondProxy           *url.URL
 	SecondAuthorization   string
-	// Capacity is browser pages at once, 1–4; 0 picks 1 below 16 GiB of
-	// physical memory and 2 otherwise.
+	// Capacity is browser pages at once, 1 to
+	// config.MaxWebBrowserConcurrency (16); 0 picks 1 below 16 GiB of memory
+	// and 2 otherwise.
 	Capacity int
 	// IdleTimeout stops an idle helper; 0 means 120 s.
 	IdleTimeout time.Duration
@@ -93,14 +95,39 @@ func (c Config) withDefaults() Config {
 }
 
 // Thresholds are the helper tree's recycle and kill sizes for a capacity on
-// a machine with physical bytes of memory (0 when unknown): recycle above
-// 1.25 GiB + 0.75 GiB × capacity, kill above max(recycle + 1.5 GiB,
-// physical / 4). Above recycle the helper drains (the pages in flight
-// finish, then it restarts); above kill it is killed at once.
-func Thresholds(capacity int, physical uint64) (recycle, kill uint64) {
+// a machine with memory bytes (0 when unknown; on Linux the smaller of
+// physical memory and the node's cgroup limit): recycle above 1.25 GiB +
+// 0.75 GiB × capacity, kill above max(recycle + 1.5 GiB, memory / 4). Above
+// recycle the helper drains (the pages in flight finish, then it restarts);
+// above kill it is killed at once.
+//
+// Known memory also bounds both, so 0 < recycle < kill < memory: kill stays
+// at most memory less a reserve for the node process, /dev/shm and the page
+// cache (a quarter of memory, at least memoryReserveMin, at most half), and
+// recycle at least killMargin (1.5 GiB, or half of kill when kill is
+// smaller) below kill. In a container the browser therefore drains and is
+// killed inside the container's limit rather than the host's: on a 24 GiB
+// pod, capacity 16 recycles at 13.25 GiB and kills at 14.75 GiB. On 8 GiB
+// or more the reserve only lowers sizes above three quarters of memory, so
+// capacities 1 to 4 keep their sizes.
+func Thresholds(capacity int, memory uint64) (recycle, kill uint64) {
 	recycle = 5*gib/4 + uint64(capacity)*3*gib/4
-	return recycle, max(recycle+3*gib/2, physical/4)
+	kill = max(recycle+killMargin, memory/4)
+	if memory == 0 {
+		return recycle, kill
+	}
+	reserve := min(max(memory/4, memoryReserveMin), memory/2)
+	kill = min(kill, memory-reserve)
+	recycle = min(recycle, kill-min(killMargin, kill/2))
+	return recycle, kill
 }
+
+// killMargin is the gap between the recycle and kill sizes, and
+// memoryReserveMin the least memory Thresholds leaves outside the browser.
+const (
+	killMargin       = 3 * gib / 2
+	memoryReserveMin = 2 * gib
+)
 
 // jobMemoryLimit is the Windows Job Object commit limit for a kill size: a
 // backstop 2 GiB above it, since recycle and kill read the working set.
@@ -750,7 +777,7 @@ func (m *Manager) prepare(ctx context.Context) (err error) {
 	m.mu.Unlock()
 	physical, perr := m.d.physical()
 	if perr == nil && physical < minPhysical {
-		return fail(ReasonMemoryLow, "less than 8 GiB of physical memory")
+		return fail(ReasonMemoryLow, "less than 8 GiB of memory")
 	}
 	capacity := m.cfg.Capacity
 	if capacity <= 0 {
@@ -759,7 +786,7 @@ func (m *Manager) prepare(ctx context.Context) (err error) {
 			capacity = 2
 		}
 	}
-	capacity = min(max(capacity, 1), 4)
+	capacity = min(max(capacity, 1), config.MaxWebBrowserConcurrency)
 	if err = stateDir(m.cfg.StateDir); err != nil {
 		return fail(ReasonRuntimeInvalid, "private node state inaccessible")
 	}

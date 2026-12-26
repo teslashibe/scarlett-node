@@ -210,6 +210,13 @@ class OptionSetTests(unittest.TestCase):
         self.assertEqual(self.session._config.max_pages, 3)
         self.assertIsNotNone(self.session._config.proxy_rotator)  # launch mode, fresh context per fetch
 
+    def test_sixteen_pages_build_cleanly(self):
+        self.assertEqual(helper.MAX_PAGES, 16)
+        session = helper.new_session(sys.executable, UA, "http://127.0.0.1:1111", "http://127.0.0.1:2222", helper.MAX_PAGES, self.profile)
+        self.assertEqual((session.max_pages, session._config.max_pages), (16, 16))
+        self.assertNotIn("max_pages", helper.option_problems(session, 16))
+        self.assertIn("max_pages", helper.option_problems(session, 4))
+
     def test_scrapling_logger_disabled(self):
         self.assertTrue(logging.getLogger("scrapling").disabled)
 
@@ -366,6 +373,41 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertTrue(os.path.basename(seen[0][0]).startswith(helper.PROFILE_PREFIX))
         self.assertEqual(seen[0][1], [])
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_serve_takes_1_to_16_pages(self):
+        class Built(Exception):
+            pass
+        seen = []
+
+        def fake_session(executable, ua, proxy, deny, capacity, profile):
+            seen.append(capacity)
+            raise Built()
+        saved = (helper.new_session, os.environ.copy(), os.dup(1), tempfile.tempdir)
+        refused = []
+        try:
+            helper.new_session = fake_session
+            tempfile.tempdir = self.root
+            os.environ.pop("WEB_SOLVER_CONFIG", None)
+            os.environ.update({"WEB_BROWSER_EXECUTABLE": sys.executable, "WEB_USER_AGENT": UA,
+                               "WEB_EGRESS_PROXY": "http://127.0.0.1:1", "WEB_DENY_PROXY": "http://127.0.0.1:2"})
+            for pages in ("0", "17", "-1", "32"):
+                os.environ.update({"WEB_HELPER_BEARER": "ab" * 32, "WEB_MAX_PAGES": pages})
+                with self.assertRaises(SystemExit) as caught:
+                    run(helper.serve())
+                refused.append(caught.exception.code)
+            for pages in ("1", "4", "8", "16"):
+                os.environ.update({"WEB_HELPER_BEARER": "ab" * 32, "WEB_MAX_PAGES": pages})
+                with self.assertRaises(Built):
+                    run(helper.serve())
+        finally:
+            helper.new_session, env, stdout, tempfile.tempdir = saved
+            os.dup2(stdout, 1)
+            os.close(stdout)
+            os.environ.clear()
+            os.environ.update(env)
+        self.assertEqual(refused, [2, 2, 2, 2])
+        self.assertEqual(seen, [1, 4, 8, 16])
         self.assertEqual(os.listdir(self.root), [])
 
     def test_serve_refuses_a_bad_solver_config(self):
@@ -914,6 +956,82 @@ class FetchTests(unittest.TestCase):
             data = self.fetch(FakeSession([page]))
         self.assertEqual(page.navigations, 1)
         self.assertEqual((data["outcome"], data["error"], read_dom(data)), ("failed", "navigation_failed", ""))
+
+
+class GatedSession(FakeSession):
+    """A FakeSession whose fetches each wait for their own gate, counting
+    how many are inside the session at once."""
+
+    def __init__(self, n):
+        super().__init__([FakePage(PAGE) for _ in range(n)])
+        self.active = self.peak = self.started = 0
+        self.gates = []
+
+    async def fetch(self, url, **kwargs):
+        self.active += 1
+        self.started += 1
+        self.peak = max(self.peak, self.active)
+        gate = asyncio.Event()
+        self.gates.append(gate)
+        try:
+            await gate.wait()
+            return await super().fetch(url, **kwargs)
+        finally:
+            self.active -= 1
+
+
+class PageSlotTests(unittest.TestCase):
+    def setUp(self):
+        clear_dom_files()
+        self.addCleanup(clear_dom_files)
+
+    def test_sixteen_pages_at_once_then_the_next(self):
+        async def settle(check):
+            for _ in range(500):
+                if check():
+                    return
+                await asyncio.sleep(0.002)
+
+        async def go():
+            session = GatedSession(18)
+            fetcher = helper.Fetcher(session, "http://127.0.0.1:1111", helper.MAX_PAGES)
+            tasks = [asyncio.create_task(fetcher.fetch(request(url="https://example.com/%d" % i))) for i in range(18)]
+            await settle(lambda: session.started >= 16)
+            await asyncio.sleep(0.05)
+            # 16 pages render at once; the 17th and 18th wait for a slot.
+            at_sixteen = (session.started, session.active)
+            # One page ends: exactly one waiting fetch takes its slot.
+            session.gates[0].set()
+            first = await tasks[0]
+            await settle(lambda: session.started >= 17)
+            await asyncio.sleep(0.05)
+            readmitted = (session.started, session.active)
+            while not all(t.done() for t in tasks):
+                for gate in session.gates:
+                    gate.set()
+                await asyncio.sleep(0.002)
+            rest = await asyncio.gather(*tasks[1:])
+            return at_sixteen, readmitted, session.peak, [first, *rest]
+
+        at_sixteen, readmitted, peak, results = run(go())
+        self.assertEqual(at_sixteen, (16, 16))
+        self.assertEqual(readmitted, (17, 16))
+        self.assertEqual(peak, 16)
+        self.assertEqual([r["data"]["outcome"] for r in results], ["ok"] * 18)
+
+    def test_capabilities_report_sixteen_pages(self):
+        class Fetcher:
+            async def fetch(self, req):
+                raise AssertionError("not called")
+        server = helper.Server("ab" * 32, Fetcher(), "155.0.8059.39", helper.MAX_PAGES)
+
+        async def go():
+            reader = asyncio.StreamReader(limit=helper.MAX_REQUEST_HEAD)
+            reader.feed_data(("GET /v1/capabilities HTTP/1.1\r\nAuthorization: Bearer %s\r\nContent-Length: 0\r\n\r\n" % ("ab" * 32)).encode())
+            reader.feed_eof()
+            return await server.route(reader)
+        status, body = run(go())
+        self.assertEqual((status, body["data"]["max_pages"]), (200, 16))
 
 
 class AntibotResultTests(unittest.TestCase):

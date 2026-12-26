@@ -46,6 +46,11 @@ PORT_PREFIX = "SCARLETT_WEB_HELPER_PORT="
 ENGINE = "scrapling/" + SCRAPLING_VERSION
 MAX_REQUEST_BODY = 65536
 MAX_REQUEST_HEAD = 16384
+# Pages rendered at once (WEB_MAX_PAGES): 1 to the node's
+# config.MaxWebBrowserConcurrency. The node never sets more than its web
+# capacity, and the Fetcher's semaphore makes a fetch beyond WEB_MAX_PAGES
+# wait until a page ends.
+MAX_PAGES = 16
 # The page ceiling: the DOM in UTF-8 bytes. Never cut: a larger DOM is reported
 # as too_large with its size and never written.
 HTML_CAP = 67108864
@@ -914,7 +919,7 @@ async def serve():
     bearer = env.pop("WEB_HELPER_BEARER", "")  # never inherited by the driver or the browser
     solver_config = env.pop("WEB_SOLVER_CONFIG", "")  # likewise
     capacity = int(env["WEB_MAX_PAGES"])
-    if len(bearer) != 64 or not 1 <= capacity <= 4:
+    if len(bearer) != 64 or not 1 <= capacity <= MAX_PAGES:
         raise SystemExit(2)
     try:
         solver = solver_router(solver_config)
