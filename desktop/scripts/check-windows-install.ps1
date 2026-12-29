@@ -392,16 +392,12 @@ function Invoke-ButtonElement([System.Windows.Automation.AutomationElement]$Butt
     }
     $expand = $null
     if ($Button.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$expand)) {
-        if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) {
-            return
+        if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) {
+            $expand.Expand()
         }
-        $expand.Expand()
-        Start-Sleep -Milliseconds 200
-        if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) {
-            return
-        }
+        return
     }
-    Click-Control $Button
+    throw "UI invocation unavailable: $Label"
 }
 function Find-AccountButton([string]$AccountId) {
     $byId = Find-ButtonById "account-x_read-$AccountId"
