@@ -94,6 +94,8 @@ if ($env:CAMP_WIN_LANE -eq '1') {
     if (-not $env:PATHEXT) { $env:PATHEXT = '.COM;.EXE;.BAT;.CMD' }
     # check-windows-signatures.ps1 runs only where OS says Windows_NT.
     if (-not $env:OS -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $env:OS = 'Windows_NT' }
+    # Tauri CLI 2.x parses CI as a boolean (true|false), not "1" (which win-runner.mjs sets).
+    if ($env:CI -eq '1') { $env:CI = 'true' }
 
     # rustup's toolchain selector (build-complete-runtime.sh's `cargo +1.95`,
     # prepare-complete-bundle.mjs's `rustc +1.95`) for the one pinned channel the
