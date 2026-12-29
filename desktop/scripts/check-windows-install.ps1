@@ -370,15 +370,29 @@ function Click-LastButton([string]$Name) {
     }
     $invoke.Invoke()
 }
+function Find-ButtonById([string]$AutomationId) {
+    $condition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $AutomationId),
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button)
+    )
+    return $script:window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+}
 function Close-ConnectDialog {
-    $close = Find-Button 'Close'
-    if ($null -ne $close -and $close.Current.IsEnabled -and -not $close.Current.IsOffscreen) {
-        Click-Button 'Close'
-        Wait-Check {
-            $c = Find-Button 'Close'
-            return $null -eq $c -or $c.Current.IsOffscreen
-        } 10 'Add account dialog did not close'
+    if ($null -eq (Find-Disclosure 'Add account')) { return }
+    $close = Find-ButtonById 'close-connect'
+    if ($null -ne $close -and $close.Current.IsEnabled) {
+        $invoke = $null
+        if (-not $close.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+            throw 'UI invocation unavailable: close-connect'
+        }
+        $invoke.Invoke()
+    } else {
+        Click-LastButton 'Close'
     }
+    Wait-Check { $null -eq (Find-Disclosure 'Add account') } 10 'Add account dialog did not close'
 }
 function Open-AccountsPage {
     Close-ConnectDialog
@@ -1192,9 +1206,27 @@ function Check-SyntheticRemoval {
     Open-AccountsPage
     Click-Button 'removal-fixture'
     Open-Disclosure 'More actions'
-    Click-Button 'Remove account'
+    $detailRemove = Find-ButtonById 'detail-remove'
+    if ($null -ne $detailRemove -and $detailRemove.Current.IsEnabled) {
+        $invoke = $null
+        if (-not $detailRemove.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+            throw 'UI invocation unavailable: detail-remove'
+        }
+        $invoke.Invoke()
+    } else {
+        Click-Button 'Remove account'
+    }
     Wait-Check { UI-Contains 'Remove X account removal-fixture?' } 10 'Removal confirmation selected another account'
-    Click-LastButton 'Remove account'
+    $confirmRemove = Find-ButtonById 'remove-account-confirm'
+    if ($null -ne $confirmRemove -and $confirmRemove.Current.IsEnabled) {
+        $invoke = $null
+        if (-not $confirmRemove.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+            throw 'UI invocation unavailable: remove-account-confirm'
+        }
+        $invoke.Invoke()
+    } else {
+        Click-LastButton 'Remove account'
+    }
     Wait-Check { @(Imported-Accounts).Count -eq 2 -and $null -eq (Find-Button 'removal-fixture') -and -not (UI-Contains ('X ' + [char]0x00B7 + ' removal-fixture')) } 15 'Confirmed removal did not update the registry and installed UI'
     Check-SyntheticAccounts @('browser-firefox', 'browser-paste')
     if ((Get-FileHash -LiteralPath $credentialPath -Algorithm SHA256).Hash -cne $credentialHash) { throw 'Removal changed retained credential bytes' }
