@@ -386,10 +386,22 @@ function Invoke-ButtonElement([System.Windows.Automation.AutomationElement]$Butt
         $scroll.ScrollIntoView()
     }
     $invoke = $null
-    if (-not $Button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
-        throw "UI invocation unavailable: $Label"
+    if ($Button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+        $invoke.Invoke()
+        return
     }
-    $invoke.Invoke()
+    $expand = $null
+    if ($Button.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$expand)) {
+        if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) {
+            return
+        }
+        $expand.Expand()
+        Start-Sleep -Milliseconds 200
+        if ($expand.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) {
+            return
+        }
+    }
+    Click-Control $Button
 }
 function Find-AccountButton([string]$AccountId) {
     $byId = Find-ButtonById "account-x_read-$AccountId"
