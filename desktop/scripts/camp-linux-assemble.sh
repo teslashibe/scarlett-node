@@ -150,4 +150,5 @@ python3 desktop/scripts/release-manifest.py assemble \
   ${SIGNATURES_ARG[@]+"${SIGNATURES_ARG[@]}"} \
   --output "$OUTPUT_DIR"
 
+if [[ -e "$OUTPUT_DIR" ]]; then chmod -R a+rX "$OUTPUT_DIR"; fi
 echo "Camp release assembled in $OUTPUT_DIR"

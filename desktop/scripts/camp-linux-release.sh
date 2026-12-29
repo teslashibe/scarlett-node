@@ -52,6 +52,7 @@ scripts/package.sh "$RELEASE_VERSION" "$OUTPUT_DIR"
 scripts/test-install.sh "$OUTPUT_DIR"
 
 BUNDLE="scarlett-node-$RELEASE_VERSION-linux-amd64.tar.gz"
+chmod 0644 "$OUTPUT_DIR/$BUNDLE" "$OUTPUT_DIR/$BUNDLE.sha256"
 if [[ "$(ls -A "$OUTPUT_DIR" | LC_ALL=C sort | tr '\n' ' ')" != "$BUNDLE $BUNDLE.sha256 " ]]; then
   echo "OUTPUT_DIR does not hold exactly $BUNDLE and $BUNDLE.sha256" >&2
   exit 1
