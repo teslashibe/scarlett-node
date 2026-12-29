@@ -531,9 +531,14 @@ function Wait-AppWindow {
     } 45 'Installed desktop window did not appear'
     $script:window.SetFocus()
     Wait-Check {
-        $control = Find-Button 'Add account'
-        return $null -ne $control -and $control.Current.IsEnabled
+        $add = Find-Button 'Add account'
+        if ($null -ne $add -and $add.Current.IsEnabled) { return $true }
+        $nav = Find-ButtonPrefix 'All accounts'
+        if ($null -ne $nav -and $nav.Current.IsEnabled) { return $true }
+        $settings = Find-Disclosure 'Device settings'
+        return $null -ne $settings -and $settings.Current.IsEnabled
     } 30 'Installed desktop account controls did not become available'
+    Open-AccountsPage
     Check-XOnlyUI
 }
 function Start-App {
