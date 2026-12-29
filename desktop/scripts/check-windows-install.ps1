@@ -380,30 +380,84 @@ function Find-ButtonById([string]$AutomationId) {
     )
     return $script:window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
 }
-function Close-ConnectDialog {
-    if ($null -eq (Find-Disclosure 'Add account')) { return }
-    $close = Find-ButtonById 'close-connect'
-    if ($null -ne $close -and $close.Current.IsEnabled) {
-        $invoke = $null
-        if (-not $close.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
-            throw 'UI invocation unavailable: close-connect'
+function Invoke-ButtonElement([System.Windows.Automation.AutomationElement]$Button, [string]$Label) {
+    $scroll = $null
+    if ($Button.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$scroll)) {
+        $scroll.ScrollIntoView()
+    }
+    $invoke = $null
+    if (-not $Button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+        throw "UI invocation unavailable: $Label"
+    }
+    $invoke.Invoke()
+}
+function Find-AccountButton([string]$AccountId) {
+    $byId = Find-ButtonById "account-x_read-$AccountId"
+    if ($null -ne $byId) { return $byId }
+    return Find-Button $AccountId
+}
+function Click-AccountButton([string]$AccountId) {
+    Wait-Check {
+        $control = Find-AccountButton $AccountId
+        return $null -ne $control -and $control.Current.IsEnabled
+    } 30 "UI account control did not become available: $AccountId"
+    $button = Find-AccountButton $AccountId
+    if (-not $button -or -not $button.Current.IsEnabled) { throw "UI account control unavailable: $AccountId" }
+    Invoke-ButtonElement $button $AccountId
+}
+function Open-DetailMore {
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::IsExpandCollapsePatternAvailableProperty, $true)
+    $findMore = {
+        foreach ($item in $script:window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)) {
+            $name = [string]$item.Current.Name
+            if (($name -ceq 'More actions' -or $name.EndsWith('More actions', [StringComparison]::Ordinal)) -and $item.Current.IsEnabled) {
+                return $item
+            }
         }
-        $invoke.Invoke()
+        return $null
+    }
+    Wait-Check { $null -ne (& $findMore) } 30 'UI disclosure did not become available: More actions'
+    $control = & $findMore
+    $scroll = $null
+    if ($control.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$scroll)) {
+        $scroll.ScrollIntoView()
+    }
+    $pattern = $null
+    if (-not $control.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+        throw 'UI disclosure expansion unavailable: More actions'
+    }
+    if ($pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) {
+        $pattern.Expand()
+    }
+    Wait-Check {
+        return $pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded
+    } 10 'UI disclosure did not open: More actions'
+}
+function Close-ConnectDialog {
+    $close = Find-ButtonById 'close-connect'
+    if ($null -eq $close -and $null -eq (Find-Disclosure 'Sign in to X')) { return }
+    if ($null -ne $close -and $close.Current.IsEnabled) {
+        Invoke-ButtonElement $close 'close-connect'
     } else {
         Click-LastButton 'Close'
     }
-    Wait-Check { $null -eq (Find-Disclosure 'Add account') } 10 'Add account dialog did not close'
+    Wait-Check { $null -eq (Find-ButtonById 'close-connect') -and $null -eq (Find-Disclosure 'Sign in to X') } 10 'Add account dialog did not close'
+}
+function Ensure-NavigationVisible([scriptblock]$Probe) {
+    if ($null -ne (& $Probe)) { return }
+    $menu = Find-ButtonById 'menuToggle'
+    if ($null -ne $menu -and $menu.Current.IsEnabled -and -not $menu.Current.IsOffscreen) {
+        Invoke-ButtonElement $menu 'menuToggle'
+    }
 }
 function Open-AccountsPage {
     Close-ConnectDialog
     if ($null -eq (Find-Button 'Add account')) {
+        Ensure-NavigationVisible { Find-ButtonPrefix 'All accounts' }
         Wait-Check { $null -ne (Find-ButtonPrefix 'All accounts') } 20 'Accounts navigation control did not become available'
         $nav = Find-ButtonPrefix 'All accounts'
-        $invoke = $null
-        if (-not $nav.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
-            throw 'UI invocation unavailable: All accounts'
-        }
-        $invoke.Invoke()
+        Invoke-ButtonElement $nav 'All accounts'
         Wait-Check {
             $btn = Find-Button 'Add account'
             return $null -ne $btn -and $btn.Current.IsEnabled
@@ -413,16 +467,22 @@ function Open-AccountsPage {
 function Open-SettingsPage {
     Close-ConnectDialog
     if ($null -eq (Find-Disclosure 'Device settings')) {
+        Ensure-NavigationVisible { Find-Button 'Settings' }
         Click-Button 'Settings'
     }
     Open-Disclosure 'Device settings'
 }
 function Open-AddAccountDialog {
-    if ($null -eq (Find-Disclosure 'Add account')) {
+    if ($null -eq (Find-ButtonById 'close-connect')) {
         Open-AccountsPage
         Click-Button 'Add account'
+        Wait-Check {
+            $close = Find-ButtonById 'close-connect'
+            $disclosure = Find-Disclosure 'Sign in to X'
+            return $null -ne $close -and $close.Current.IsEnabled -and
+                $null -ne $disclosure -and $disclosure.Current.IsEnabled
+        } 20 'Add account dialog did not open'
     }
-    Open-Disclosure 'Add account'
 }
 function Check-XOnlyUI {
     # Expand the supported sections before checking the accessibility tree.
@@ -619,7 +679,9 @@ function Verify-KeyboardDelivery {
     if ($null -eq $target -or -not $target.Current.IsEnabled -or -not $target.Current.IsKeyboardFocusable -or
         $target.Current.IsPassword -or
         -not $target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value) -or
-        $value.Current.Value -ne '') { throw 'Keyboard probe requires an empty disposable account field' }
+        ($value.Current.Value -cne '' -and $value.Current.Value -cnotmatch '^x\d{2}$')) {
+        throw 'Keyboard probe requires an empty or default suggested disposable account field'
+    }
     Wait-Check {
         $next = Find-Input $nextName
         return $null -ne $next -and $next.Current.IsEnabled -and
@@ -636,6 +698,13 @@ function Verify-KeyboardDelivery {
     [ScarlettAcceptanceWindow]::SetForegroundWindow($handle) | Out-Null
     $target.SetFocus()
     Wait-KeyboardTarget $target $handle 'Keyboard probe did not acquire foreground and field focus'
+    if ($value.Current.Value -cne '') {
+        [ScarlettAcceptanceWindow]::SelectAllClearAndTab()
+        Wait-InputAdvanced $name $nextName $handle $true 'Keyboard probe initial clear was not acknowledged by successor focus'
+        Wait-Check { $value.Current.Value -ceq '' } 10 'Native control-key input did not clear the suggested disposable field'
+        $target.SetFocus()
+        Wait-KeyboardTarget $target $handle 'Keyboard probe did not reacquire field focus after initial clear'
+    }
     [ScarlettAcceptanceWindow]::UnicodeTextAndTab('keyboard-probe')
     Wait-InputAdvanced $name $nextName $handle $false 'Keyboard probe text was not acknowledged by successor focus'
     Wait-Check { $value.Current.Value -ceq 'keyboard-probe' } 10 'CI keyboard injection did not reach the editable control'
@@ -645,6 +714,14 @@ function Verify-KeyboardDelivery {
     Wait-InputAdvanced $name $nextName $handle $true 'Keyboard probe clear was not acknowledged by successor focus'
     Wait-Check { $value.Current.Value -ceq '' } 10 'Native control-key input did not clear the disposable field'
     if ($toggle.Current.ToggleState -ne $toggleBefore) { throw 'Keyboard probe changed the reconnect choice' }
+    $signInDisclosure = Find-Disclosure 'Sign in to X'
+    if ($null -ne $signInDisclosure) {
+        $collapsePattern = $null
+        if ($signInDisclosure.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$collapsePattern) -and
+            $collapsePattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) {
+            $collapsePattern.Collapse()
+        }
+    }
     Write-Output 'Installed acceptance: text and native control-key delivery verified'
 }
 
@@ -1185,9 +1262,14 @@ function Check-SyntheticRemoval {
     $before = (Get-FileHash -LiteralPath $registryPath -Algorithm SHA256).Hash
     foreach ($cancel in @('Keep', 'Escape')) {
         Open-AccountsPage
-        Click-Button 'removal-fixture'
-        Open-Disclosure 'More actions'
-        Click-Button 'Remove account'
+        Click-AccountButton 'removal-fixture'
+        Open-DetailMore
+        $detailRemove = Find-ButtonById 'detail-remove'
+        if ($null -ne $detailRemove -and $detailRemove.Current.IsEnabled) {
+            Invoke-ButtonElement $detailRemove 'detail-remove'
+        } else {
+            Click-Button 'Remove account'
+        }
         Wait-Check { UI-Contains 'Remove X account removal-fixture?' } 10 'Removal dialog selected another account'
         Wait-Check { (Find-Button 'Keep account').Current.HasKeyboardFocus } 10 'Removal dialog did not default to Keep account'
         if ($cancel -eq 'Keep') { Click-Button 'Keep account' }
@@ -1204,30 +1286,22 @@ function Check-SyntheticRemoval {
         Check-SyntheticAccounts @('removal-fixture', 'browser-firefox', 'browser-paste')
     }
     Open-AccountsPage
-    Click-Button 'removal-fixture'
-    Open-Disclosure 'More actions'
+    Click-AccountButton 'removal-fixture'
+    Open-DetailMore
     $detailRemove = Find-ButtonById 'detail-remove'
     if ($null -ne $detailRemove -and $detailRemove.Current.IsEnabled) {
-        $invoke = $null
-        if (-not $detailRemove.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
-            throw 'UI invocation unavailable: detail-remove'
-        }
-        $invoke.Invoke()
+        Invoke-ButtonElement $detailRemove 'detail-remove'
     } else {
         Click-Button 'Remove account'
     }
     Wait-Check { UI-Contains 'Remove X account removal-fixture?' } 10 'Removal confirmation selected another account'
     $confirmRemove = Find-ButtonById 'remove-account-confirm'
     if ($null -ne $confirmRemove -and $confirmRemove.Current.IsEnabled) {
-        $invoke = $null
-        if (-not $confirmRemove.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
-            throw 'UI invocation unavailable: remove-account-confirm'
-        }
-        $invoke.Invoke()
+        Invoke-ButtonElement $confirmRemove 'remove-account-confirm'
     } else {
         Click-LastButton 'Remove account'
     }
-    Wait-Check { @(Imported-Accounts).Count -eq 2 -and $null -eq (Find-Button 'removal-fixture') -and -not (UI-Contains ('X ' + [char]0x00B7 + ' removal-fixture')) } 15 'Confirmed removal did not update the registry and installed UI'
+    Wait-Check { @(Imported-Accounts).Count -eq 2 -and $null -eq (Find-AccountButton 'removal-fixture') -and -not (UI-Contains ('X ' + [char]0x00B7 + ' removal-fixture')) } 15 'Confirmed removal did not update the registry and installed UI'
     Check-SyntheticAccounts @('browser-firefox', 'browser-paste')
     if ((Get-FileHash -LiteralPath $credentialPath -Algorithm SHA256).Hash -cne $credentialHash) { throw 'Removal changed retained credential bytes' }
     $after = (Get-FileHash -LiteralPath $registryPath -Algorithm SHA256).Hash
@@ -1241,8 +1315,8 @@ function Check-SyntheticRemoval {
     Click-Button 'Quit Scarlett'
     if (-not $application.WaitForExit(135000)) { throw 'Removal acceptance app did not quit' }
     Start-App
-    Wait-Check { ($null -ne (Find-Button 'browser-firefox')) -and ($null -ne (Find-Button 'browser-paste')) } 15 'Restart lost the retained synthetic accounts'
-    if ($null -ne (Find-Button 'removal-fixture')) { throw 'Removed synthetic account returned after restart' }
+    Wait-Check { ($null -ne (Find-AccountButton 'browser-firefox')) -and ($null -ne (Find-AccountButton 'browser-paste')) } 15 'Restart lost the retained synthetic accounts'
+    if ($null -ne (Find-AccountButton 'removal-fixture')) { throw 'Removed synthetic account returned after restart' }
     Check-SyntheticAccounts @('browser-firefox', 'browser-paste')
     @{
         keepCancellation = 'passed'; escapeCancellation = 'passed'; defaultKeepFocus = 'passed'
@@ -1324,7 +1398,7 @@ with sqlite3.connect(sys.argv[1]) as db:
         Write-SyntheticPrivateJSON (Join-Path $script:importState 'accounts.json') @{ version = 1; accounts = $records }
         Start-App
         Open-AccountsPage
-        Click-Button 'removal-fixture'
+        Click-AccountButton 'removal-fixture'
         Wait-Check { UI-Contains ('X ' + [char]0x00B7 + ' removal-fixture') } 15 'Installed app did not render its private synthetic inventory'
         Wait-Check { UI-Contains 'access not verified' } 15 'Private synthetic inventory claimed verified access'
         Open-AddAccountDialog
