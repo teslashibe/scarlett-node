@@ -21,7 +21,7 @@ const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const excludedPrefixes=['node_modules','.git','patches','test','src/signup','src/email','src/phone'];
 function includeRuntimeEntry(source,path){
  const rel=relative(source,path).replaceAll('\\','/');
- if(!rel)return true;
+ if(!rel||rel==='test'||rel==='test/interactive-x.test.js')return true;
  return !excludedPrefixes.some(prefix=>rel===prefix||rel.startsWith(prefix+'/'));
 }
 const work=mkdtempSync(join(tmpdir(),'scarlett-x-runtime-'));
