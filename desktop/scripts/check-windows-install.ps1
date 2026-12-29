@@ -338,12 +338,83 @@ function Open-Disclosure([string]$Name) {
         return $pattern.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded
     } 10 "UI disclosure did not open: $Name"
 }
+function Find-ButtonPrefix([string]$Prefix) {
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button)
+    foreach ($button in $script:window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)) {
+        if ($button.Current.Name.StartsWith($Prefix, [StringComparison]::Ordinal) -and $button.Current.IsEnabled) {
+            return $button
+        }
+    }
+    return $null
+}
+function Click-LastButton([string]$Name) {
+    $condition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty, $Name),
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button)
+    )
+    $target = $null
+    Wait-Check {
+        $matches = @($script:window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) |
+            Where-Object { $_.Current.IsEnabled -and -not $_.Current.IsOffscreen })
+        if ($matches.Count -gt 0) { $target = $matches[$matches.Count - 1]; return $true }
+        return $false
+    } 30 "UI control did not become available: $Name"
+    $invoke = $null
+    if (-not $target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+        throw "UI invocation unavailable: $Name"
+    }
+    $invoke.Invoke()
+}
+function Close-ConnectDialog {
+    $close = Find-Button 'Close'
+    if ($null -ne $close -and $close.Current.IsEnabled -and -not $close.Current.IsOffscreen) {
+        Click-Button 'Close'
+        Wait-Check {
+            $c = Find-Button 'Close'
+            return $null -eq $c -or $c.Current.IsOffscreen
+        } 10 'Add account dialog did not close'
+    }
+}
+function Open-AccountsPage {
+    Close-ConnectDialog
+    if ($null -eq (Find-Button 'Add account')) {
+        Wait-Check { $null -ne (Find-ButtonPrefix 'All accounts') } 20 'Accounts navigation control did not become available'
+        $nav = Find-ButtonPrefix 'All accounts'
+        $invoke = $null
+        if (-not $nav.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+            throw 'UI invocation unavailable: All accounts'
+        }
+        $invoke.Invoke()
+        Wait-Check {
+            $btn = Find-Button 'Add account'
+            return $null -ne $btn -and $btn.Current.IsEnabled
+        } 20 'Installed desktop account controls did not become available'
+    }
+}
+function Open-SettingsPage {
+    Close-ConnectDialog
+    if ($null -eq (Find-Disclosure 'Device settings')) {
+        Click-Button 'Settings'
+    }
+    Open-Disclosure 'Device settings'
+}
+function Open-AddAccountDialog {
+    if ($null -eq (Find-Disclosure 'Add account')) {
+        Open-AccountsPage
+        Click-Button 'Add account'
+    }
+    Open-Disclosure 'Add account'
+}
 function Check-XOnlyUI {
     # Expand the supported sections before checking the accessibility tree.
     # The shipped model controls must remain absent even beside open X forms.
-    Open-Disclosure 'Add account'
+    Open-AddAccountDialog
     Open-Disclosure 'Sign in to X'
-    Open-Disclosure 'Device settings'
     foreach ($name in @('Connect Codex', 'Connect Claude', 'Connect Claude subscription',
         'Cancel Claude login', 'Disconnect Claude', 'Start local API', 'Stop local API')) {
         if ($null -ne (Find-Button $name)) { throw 'Installed X-only UI exposed a model control' }
@@ -354,10 +425,22 @@ function Check-XOnlyUI {
     if ($null -ne (Find-Input 'Saved local API port')) { throw 'Installed X-only UI exposed the model API port' }
     Wait-Check {
         $login = Find-Button 'Sign in to X'
-        $save = Find-Button 'Save device preferences'
-        return $null -ne $login -and $login.Current.IsEnabled -and
-            $null -ne $save -and $save.Current.IsEnabled
+        return $null -ne $login -and $login.Current.IsEnabled
     } 30 'Installed desktop X and preference controls did not become available'
+    Open-SettingsPage
+    foreach ($name in @('Connect Codex', 'Connect Claude', 'Connect Claude subscription',
+        'Cancel Claude login', 'Disconnect Claude', 'Start local API', 'Stop local API')) {
+        if ($null -ne (Find-Button $name)) { throw 'Installed X-only UI exposed a model control' }
+    }
+    foreach ($name in @('Connect Codex', 'Local model API')) {
+        if ($null -ne (Find-Disclosure $name)) { throw 'Installed X-only UI exposed a model disclosure' }
+    }
+    if ($null -ne (Find-Input 'Saved local API port')) { throw 'Installed X-only UI exposed the model API port' }
+    Wait-Check {
+        $save = Find-Button 'Save device preferences'
+        return $null -ne $save -and $save.Current.IsEnabled
+    } 30 'Installed desktop X and preference controls did not become available'
+    Open-AccountsPage
 }
 function Wait-AppWindow {
     Wait-Check {
@@ -374,7 +457,7 @@ function Wait-AppWindow {
     } 45 'Installed desktop window did not appear'
     $script:window.SetFocus()
     Wait-Check {
-        $control = Find-Disclosure 'Add account'
+        $control = Find-Button 'Add account'
         return $null -ne $control -and $control.Current.IsEnabled
     } 30 'Installed desktop account controls did not become available'
     Check-XOnlyUI
@@ -418,6 +501,7 @@ function Wait-KeyboardTarget([System.Windows.Automation.AutomationElement]$Eleme
 }
 function Focus-QuitShortcut {
     Verify-KeyboardDelivery
+    Open-SettingsPage
     # UIA Invoke can operate a background window. SendKeys instead targets the
     # foreground input stream, so prove both the native host and WebView focus.
     $application.Refresh()
@@ -501,7 +585,7 @@ function Verify-KeyboardDelivery {
     # UIA Invoke/SetFocus can succeed without an interactive input desktop.
     # Prove native text delivery reaches a harmless empty field before blaming a shortcut.
     Write-Output "Installed keyboard probe: interactive=$([Environment]::UserInteractive), session=$([System.Diagnostics.Process]::GetCurrentProcess().SessionId)"
-    Open-Disclosure 'Add account'
+    Open-AddAccountDialog
     Open-Disclosure 'Sign in to X'
     # This fixed form pair is independent of browser profile discovery. Tab
     # skips hidden per-account capacity and reaches the reconnect checkbox.
@@ -685,7 +769,7 @@ function Check-Preferences {
     }
     $script:apiPort = 18088
     Start-App
-    Open-Disclosure 'Device settings'
+    Open-SettingsPage
     Check-DefaultCheckbox 'Keep running when the window closes' 'Background mode was not opt-in'
     Check-DefaultCheckbox 'Open Scarlett when I log in' 'Start at login was not opt-in'
     Set-Number 'Maximum simultaneous X and Reddit jobs' 3
@@ -699,7 +783,7 @@ function Check-Preferences {
     Write-Output 'Installed preferences: default close, saved X limit and retained legacy port passed'
 
     Start-App
-    Open-Disclosure 'Device settings'
+    Open-SettingsPage
     if ((Api-Status '/health') -ne 0) { throw 'Opening the app automatically started the API' }
     if (-not (Saved-Preferences 18088 $false) -or -not (Saved-XConcurrency 3)) { throw 'Reopening lost saved device preferences' }
     # Enabling the actual OS registration must quote the installed path with
@@ -712,7 +796,7 @@ function Check-Preferences {
     Check-QuitShortcut 'Preferences app Quit did not exit'
     if ((Api-Status '/health') -ne 0) { throw 'Preferences Quit started the hidden API' }
     Start-App
-    Open-Disclosure 'Device settings'
+    Open-SettingsPage
     if (-not (Checkbox-Is 'Open Scarlett when I log in' $true)) { throw 'Native login registration did not survive app reopening' }
     if ((Api-Status '/health') -ne 0) { throw 'Registered app opening automatically started API' }
     Set-Checkbox 'Open Scarlett when I log in' $false
@@ -732,7 +816,7 @@ function Check-Preferences {
     $reopen = Start-Process -FilePath $executable -WorkingDirectory $install -PassThru
     if (-not $reopen.WaitForExit(15000)) { $reopen.Kill(); throw 'Single-instance reopening launched a second desktop' }
     Wait-AppWindow
-    Open-Disclosure 'Device settings'
+    Open-SettingsPage
     if ($application.Id -ne $originalProcess -or (Api-Status '/health') -ne 0) { throw 'Reopening did not retain the same idle background app' }
     Set-Checkbox 'Keep running when the window closes' $false
     Click-Button 'Save device preferences'
@@ -1086,7 +1170,10 @@ function Check-SyntheticRemoval {
     $credentialHash = (Get-FileHash -LiteralPath $credentialPath -Algorithm SHA256).Hash
     $before = (Get-FileHash -LiteralPath $registryPath -Algorithm SHA256).Hash
     foreach ($cancel in @('Keep', 'Escape')) {
-        Click-Button 'Remove'
+        Open-AccountsPage
+        Click-Button 'removal-fixture'
+        Open-Disclosure 'More actions'
+        Click-Button 'Remove account'
         Wait-Check { UI-Contains 'Remove X account removal-fixture?' } 10 'Removal dialog selected another account'
         Wait-Check { (Find-Button 'Keep account').Current.HasKeyboardFocus } 10 'Removal dialog did not default to Keep account'
         if ($cancel -eq 'Keep') { Click-Button 'Keep account' }
@@ -1102,10 +1189,13 @@ function Check-SyntheticRemoval {
         }
         Check-SyntheticAccounts @('removal-fixture', 'browser-firefox', 'browser-paste')
     }
-    Click-Button 'Remove'
-    Wait-Check { UI-Contains 'Remove X account removal-fixture?' } 10 'Removal confirmation selected another account'
+    Open-AccountsPage
+    Click-Button 'removal-fixture'
+    Open-Disclosure 'More actions'
     Click-Button 'Remove account'
-    Wait-Check { @(Imported-Accounts).Count -eq 2 -and -not (UI-Contains ('X ' + [char]0x00B7 + ' removal-fixture')) } 15 'Confirmed removal did not update the registry and installed UI'
+    Wait-Check { UI-Contains 'Remove X account removal-fixture?' } 10 'Removal confirmation selected another account'
+    Click-LastButton 'Remove account'
+    Wait-Check { @(Imported-Accounts).Count -eq 2 -and $null -eq (Find-Button 'removal-fixture') -and -not (UI-Contains ('X ' + [char]0x00B7 + ' removal-fixture')) } 15 'Confirmed removal did not update the registry and installed UI'
     Check-SyntheticAccounts @('browser-firefox', 'browser-paste')
     if ((Get-FileHash -LiteralPath $credentialPath -Algorithm SHA256).Hash -cne $credentialHash) { throw 'Removal changed retained credential bytes' }
     $after = (Get-FileHash -LiteralPath $registryPath -Algorithm SHA256).Hash
@@ -1115,11 +1205,12 @@ function Check-SyntheticRemoval {
         (Get-FileHash -LiteralPath $credentialPath -Algorithm SHA256).Hash -cne $credentialHash) {
         throw 'Repeated removal changed private synthetic state'
     }
+    Open-SettingsPage
     Click-Button 'Quit Scarlett'
     if (-not $application.WaitForExit(135000)) { throw 'Removal acceptance app did not quit' }
     Start-App
-    Wait-Check { (UI-Contains ('X ' + [char]0x00B7 + ' browser-firefox')) -and (UI-Contains ('X ' + [char]0x00B7 + ' browser-paste')) } 15 'Restart lost the retained synthetic accounts'
-    if (UI-Contains ('X ' + [char]0x00B7 + ' removal-fixture')) { throw 'Removed synthetic account returned after restart' }
+    Wait-Check { ($null -ne (Find-Button 'browser-firefox')) -and ($null -ne (Find-Button 'browser-paste')) } 15 'Restart lost the retained synthetic accounts'
+    if ($null -ne (Find-Button 'removal-fixture')) { throw 'Removed synthetic account returned after restart' }
     Check-SyntheticAccounts @('browser-firefox', 'browser-paste')
     @{
         keepCancellation = 'passed'; escapeCancellation = 'passed'; defaultKeepFocus = 'passed'
@@ -1157,7 +1248,7 @@ with sqlite3.connect(sys.argv[1]) as db:
     try {
         $env:APPDATA, $env:LOCALAPPDATA = $script:fixture.roaming, $script:fixture.local
         Start-App
-        Open-Disclosure 'Add account'
+        Open-AddAccountDialog
         Open-Disclosure 'Import an X session'
         Wait-Check { (Find-Input 'Browser profile').Current.IsEnabled } 15 'Isolated browser profiles were not discovered'
         if (@(Imported-Accounts).Count -ne 0) { throw 'Browser test encountered existing accounts' }
@@ -1180,6 +1271,7 @@ with sqlite3.connect(sys.argv[1]) as db:
         Click-Button 'Import X account'
         Wait-Check { UI-Contains 'The browser or OS protected this profile' } 20 'Protected Chrome did not show the paste fallback'
         if (@(Imported-Accounts).Count -ne 0) { throw 'Protected Chrome import saved an account' }
+        Open-SettingsPage
         Click-Button 'Quit Scarlett'
         if (-not $application.WaitForExit(135000)) { throw 'Browser acceptance app did not quit before fixture seeding' }
         # Resolve the app-owned home actually used by the two failed imports.
@@ -1199,10 +1291,12 @@ with sqlite3.connect(sys.argv[1]) as db:
         }
         Write-SyntheticPrivateJSON (Join-Path $script:importState 'accounts.json') @{ version = 1; accounts = $records }
         Start-App
-        Open-Disclosure 'Add account'
-        Open-Disclosure 'Import an X session'
+        Open-AccountsPage
+        Click-Button 'removal-fixture'
         Wait-Check { UI-Contains ('X ' + [char]0x00B7 + ' removal-fixture') } 15 'Installed app did not render its private synthetic inventory'
         Wait-Check { UI-Contains 'access not verified' } 15 'Private synthetic inventory claimed verified access'
+        Open-AddAccountDialog
+        Open-Disclosure 'Import an X session'
         Check-SyntheticAccounts @('removal-fixture', 'browser-firefox', 'browser-paste')
         foreach ($name in @('auth_token', 'ct0')) {
             if (-not (Find-Input $name).Current.IsPassword) { throw 'Cookie paste field was not masked' }
@@ -1226,6 +1320,7 @@ with sqlite3.connect(sys.argv[1]) as db:
             if ((Get-FileHash -LiteralPath $store.path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $store.sha256) { throw 'Import modified its prepared browser store' }
         }
         Check-SyntheticRemoval
+        Open-SettingsPage
         Click-Button 'Quit Scarlett'
         if (-not $application.WaitForExit(135000)) { throw 'Browser acceptance app did not quit' }
         @{
@@ -1606,7 +1701,7 @@ function Check-InstallationRoundTrip {
             try { Identity-Diagnostics 'baseline' } catch { Write-Output 'Identity failure diagnostics were unavailable' }
             throw $failure
         }
-        Open-Disclosure 'Device settings'
+        Open-SettingsPage
         Set-Number 'Maximum simultaneous X and Reddit jobs' 4
         Click-Button 'Save device preferences'
         Wait-PreferenceSave 18088 $false
@@ -1639,6 +1734,7 @@ function Check-InstallationRoundTrip {
             Wait-Check { UI-Contains 'browser-firefox' } 15 'Installed app lost the connected X account'
             if ((Api-Status '/health') -ne 0 -or -not (Saved-Preferences 18088 $false) -or
                 -not (Saved-XConcurrency 4)) { throw 'Opening replaced app started API or lost saved preferences' }
+            Open-SettingsPage
             Click-Button 'Quit Scarlett'
             if (-not $application.WaitForExit(135000)) { throw 'Replaced app did not drain and quit' }
             if ((Api-Status '/health') -ne 0) { throw 'Replaced app started the hidden API' }
