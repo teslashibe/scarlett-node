@@ -49,8 +49,8 @@ const vendor = join(codexPackage, 'vendor', triple);
 const codexExe = join(vendor, 'bin', 'codex' + suffix);
 const claudeExe = join(claudePackage, 'claude' + suffix);
 for (const path of [codexExe, claudeExe, join(claudePackage, 'LICENSE.md')]) regular(path);
-if (execFileSync(codexExe, ['--version'], {encoding:'utf8', timeout:10000}).trim() !== 'codex-cli 0.159.2' ||
-    execFileSync(claudeExe, ['--version'], {encoding:'utf8', timeout:10000}).trim() !== '2.1.286 (Claude Code)') throw new Error('Native provider executable version mismatch');
+if (execFileSync(codexExe, ['--version'], {encoding:'utf8', timeout:60000}).trim() !== 'codex-cli 0.159.2' ||
+    execFileSync(claudeExe, ['--version'], {encoding:'utf8', timeout:60000}).trim() !== '2.1.286 (Claude Code)') throw new Error('Native provider executable version mismatch');
 
 const module = execFileSync('go', ['list', '-m', '-f', '{{.Version}} {{.Dir}}', 'github.com/teslashibe/open-agent-api'], {cwd:resolve(desktop,'..'),encoding:'utf8'}).trim();
 if (!module.startsWith('v0.1.32 ')) throw new Error('The shared Codex package must be pinned to v0.1.32');

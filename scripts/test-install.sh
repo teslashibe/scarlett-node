@@ -3,6 +3,7 @@ set -eu
 umask 077
 out=${1:?usage: test-install.sh BUNDLE_DIRECTORY}
 testdir=$(mktemp -d)
+chmod g-s,0700 "$testdir"
 trap 'rm -rf "$testdir"' EXIT HUP INT TERM
 for archive in "$out"/*.tar.gz; do
   [ -f "$archive" ] || exit 1
