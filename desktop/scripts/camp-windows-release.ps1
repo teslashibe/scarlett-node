@@ -448,8 +448,8 @@ if __name__ == '__main__':
         } finally {
             Pop-Location
         }
-        $status = [string](Invoke-LaneNative 'Reading the checkout status' { git status --porcelain --untracked-files=no })
-        if ($status.Trim()) { throw 'Sign only a clean checkout of the release commit' }
+        $status = (Invoke-LaneNative 'Reading the checkout status' { git status --porcelain --untracked-files=no }) -join "`n"
+        if ($status -and $status.Trim()) { throw 'Sign only a clean checkout of the release commit' }
 
         $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Path
         $driver = Join-Path $work 'camp-lane-driver.py'
