@@ -6,7 +6,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/update"
 )
 
-// installedTarget is the app bundle that contains this helper.
 func installedTarget(exe string) (string, error) {
 	app, err := update.InstalledApp(exe)
 	if err != nil {

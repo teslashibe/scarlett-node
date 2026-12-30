@@ -22,18 +22,12 @@ type guardFixture struct {
 	launches  atomic.Int32
 	terminate atomic.Int32
 	alive     atomic.Bool
-	// appErr is the relaunched app's failure to report; Launch runs on the
-	// goroutine that called Run.
+
 	appErr error
 }
 
-// guardTestApp is the bundle name on every platform; AppName exists only on
-// macOS.
 const guardTestApp = "Scarlett Node.app"
 
-// newGuardFixture builds a hand-off whose paths are all native absolute paths
-// inside the test's own directory: the state file refuses anything else, and
-// the guard's cleanup removes leftovers beside the staged bundle.
 func newGuardFixture(t *testing.T, phaseAfterLaunch string) *guardFixture {
 	t.Helper()
 	base := t.TempDir()
@@ -50,8 +44,7 @@ func newGuardFixture(t *testing.T, phaseAfterLaunch string) *guardFixture {
 	}
 	g := NewGuard(f.state, updates)
 	g.Poll, g.ExitWait, g.QuitWait = 10*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond
-	// An app that reports, or a node that finishes its work, is never timed
-	// out however slow the machine; only the silent app waits out its limit.
+
 	g.HealthWait, g.NodeWait = time.Minute, time.Minute
 	if phaseAfterLaunch == "" {
 		g.HealthWait = 200 * time.Millisecond
@@ -71,14 +64,11 @@ func newGuardFixture(t *testing.T, phaseAfterLaunch string) *guardFixture {
 			f.appErr = err
 			return nil
 		}
-		// Only the new version, launched after the install, reports; the
-		// previous version relaunched after a failure or rollback does not.
+
 		if s.Pending == nil || s.Pending.Phase != PhaseInstalled {
 			return nil
 		}
-		// The relaunched app reports, as on_launch and verify do: verifying
-		// with its own pid, then its health. The guard reads the state only
-		// after Launch.
+
 		f.alive.Store(true)
 		for _, report := range []func(*State){
 			func(s *State) { s.Pending.Phase, s.Pending.AppPID = PhaseVerifying, 5151 },
@@ -95,8 +85,6 @@ func newGuardFixture(t *testing.T, phaseAfterLaunch string) *guardFixture {
 	return f
 }
 
-// reportHealth records the relaunched app's verdict as verify() does: healthy
-// also makes the new version the installed one.
 func reportHealth(s *State, phase string) {
 	s.Pending.Phase = phase
 	switch phase {
@@ -107,8 +95,6 @@ func reportHealth(s *State, phase string) {
 	}
 }
 
-// result is the state after Run, failing the test when it cannot be read or
-// holds no install.
 func (f *guardFixture) result(t *testing.T) State {
 	t.Helper()
 	if f.appErr != nil {
@@ -126,8 +112,7 @@ func (f *guardFixture) result(t *testing.T) State {
 
 func TestGuardInstallsRelaunchesAndKeepsAHealthyUpdate(t *testing.T) {
 	f := newGuardFixture(t, PhaseHealthy)
-	// Cleanup keeps the guard's copy and log and the previous bundle's
-	// staging directory, and removes finished downloads.
+
 	for _, dir := range []string{"guard", "downloads", "stage-0.1.14-test", filepath.Join("stage-0.1.14-test", guardTestApp)} {
 		if err := localfs.EnsureDir(filepath.Join(f.g.Updates, dir)); err != nil {
 			t.Fatal(err)
@@ -150,8 +135,6 @@ func TestGuardInstallsRelaunchesAndKeepsAHealthyUpdate(t *testing.T) {
 	}
 }
 
-// afterFirstLaunch runs change on the state right after the new version has
-// reported, before the guard's first look at it.
 func (f *guardFixture) afterFirstLaunch(t *testing.T, change func(*State)) {
 	launch := f.g.Launch
 	f.g.Launch = func(app string) error {
@@ -166,10 +149,6 @@ func (f *guardFixture) afterFirstLaunch(t *testing.T, change func(*State)) {
 	}
 }
 
-// A healthy update the app has already moved past is kept: the next automatic
-// stage may replace the healthy record with a newer release, and the app
-// clears it when it next launches. Neither is a lost state to roll back, and
-// the guard never writes its verdict onto someone else's install.
 func TestGuardKeepsAHealthyUpdateTheAppMovedPast(t *testing.T) {
 	for name, change := range map[string]func(*State){
 		"newer release staged": func(s *State) {
@@ -196,8 +175,6 @@ func TestGuardKeepsAHealthyUpdateTheAppMovedPast(t *testing.T) {
 	}
 }
 
-// The app may finish recording its health while the guard is stopping it
-// after the deadline: that update is kept and the app started again.
 func TestGuardKeepsAnUpdateThatReportsHealthyWhileStopping(t *testing.T) {
 	f := newGuardFixture(t, PhaseVerifying)
 	f.g.HealthWait = 50 * time.Millisecond
@@ -217,7 +194,6 @@ func TestGuardKeepsAnUpdateThatReportsHealthyWhileStopping(t *testing.T) {
 	}
 }
 
-// guardLog calls onReadError for each state read the guard reports failing.
 type guardLog struct{ onReadError func() }
 
 func (l guardLog) Write(b []byte) (int, error) {
@@ -227,8 +203,6 @@ func (l guardLog) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// A state that briefly cannot be read is read again, not taken for a lost
-// install.
 func TestGuardRereadsAStateItCouldNotRead(t *testing.T) {
 	f := newGuardFixture(t, PhaseVerifying)
 	var good []byte
@@ -301,8 +275,7 @@ func TestGuardRelaunchesTheOldAppWhenTheInstallFails(t *testing.T) {
 		t.Fatal("install failure not reported")
 	}
 	s := f.result(t)
-	// Automatic mode must not retry it at once: that would quit and relaunch
-	// the app on every attempt.
+
 	if f.launches.Load() != 1 || s.Pending.Phase != PhaseFailed || s.Pending.Reason != CodeAppManagement || !s.HasFailed("0.1.14") {
 		t.Fatalf("state %+v", s.Pending)
 	}
@@ -312,8 +285,7 @@ func TestGuardRestoresOnlyAfterTheNewNodeFinishesItsWork(t *testing.T) {
 	f := newGuardFixture(t, PhaseUnhealthy)
 	var polls atomic.Int32
 	var restoredWhileBusy atomic.Bool
-	// The new version's node drains accepted work for a few polls after its
-	// app has gone.
+
 	f.g.NodeStopped = func() bool { return polls.Add(1) > 5 }
 	f.g.Restore = func(context.Context, *Pending) error {
 		if polls.Load() <= 5 {
@@ -340,15 +312,12 @@ func TestGuardReportsARestoreThatFailed(t *testing.T) {
 		t.Fatal("failed restore not reported")
 	}
 	s := f.result(t)
-	// The new version stays installed and is relaunched; it must not claim
-	// that the previous version was restored.
+
 	if f.launches.Load() != 2 || s.Pending.Phase != PhaseFailed || s.Pending.Reason != "restore_failed" || !s.HasFailed("0.1.14") {
 		t.Fatalf("launches %d state %+v", f.launches.Load(), s.Pending)
 	}
 }
 
-// The previous bundle's staging root is swept only when it is the private
-// root beside the app; a bundle anywhere else leaves its neighbours alone.
 func TestGuardCleanupSweepsOnlyTheStagingRootBesideTheApp(t *testing.T) {
 	base := t.TempDir()
 	updates := filepath.Join(base, "state", "updates")

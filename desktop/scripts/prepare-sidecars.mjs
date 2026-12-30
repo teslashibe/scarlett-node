@@ -1,4 +1,3 @@
-// Build tooling only. No credential access, downloads or provider calls.
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, chmodSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";

@@ -15,9 +15,32 @@ import (
 	"time"
 )
 
-// fakeXProver answers `prove-x` with a gzipped, chunked X response echoing the
-// request line, after checking the request the transport serialized.
+func TestMain(m *testing.M) {
+	mode := os.Getenv("SCARLETT_FAKE_PROVER")
+	if mode == "" {
+		webDaemonEnabled.Store(false)
+		os.Exit(m.Run())
+	}
+	if marker := os.Getenv("SCARLETT_FAKE_PROVER_MARKER"); marker != "" {
+		_ = os.WriteFile(marker, []byte("started"), 0600)
+	}
+	if strings.HasPrefix(mode, "web") {
+		fakeWebProver(mode)
+	}
+	if strings.HasPrefix(mode, "reddit") {
+		fakeRedditProver(mode)
+	}
+	if strings.HasPrefix(mode, "x") {
+		fakeXProver(mode)
+	}
+	os.Exit(1)
+}
+
 func fakeXProver(mode string) {
+	if mode == "xgarbage" {
+		fmt.Println("not json")
+		os.Exit(0)
+	}
 	var in struct {
 		Verifier, Token, Request string
 		Proxy                    *xProxyInput
@@ -26,16 +49,11 @@ func fakeXProver(mode string) {
 	_ = json.Unmarshal(data, &in)
 	raw, err := base64.StdEncoding.DecodeString(in.Request)
 	req := string(raw)
-	// "xrelay..." stands in for the helper's keyed relay command; every other mode for MPC-TLS.
-	command := "prove-x"
-	if strings.HasPrefix(mode, "xrelay") {
-		command = "relay-x"
-	}
-	if mode == "xfail" || err != nil || len(os.Args) != 2 || os.Args[1] != command || in.Verifier != "verifier:7047" || len(in.Token) != 64 ||
+	if mode == "xfail" || mode == "xwrongcmd" || err != nil || len(os.Args) != 2 || os.Args[1] != "relay-x" || in.Verifier != "verifier:7047" || len(in.Token) != 64 ||
 		mode == "xproxy" && (in.Proxy == nil || in.Proxy.Scheme != "socks5" || in.Proxy.Host != "proxy.example" || in.Proxy.Port != 8080 || in.Proxy.Authorization != "Basic secret") ||
 		!strings.HasPrefix(req, "GET /i/api/graphql/") || !strings.Contains(req, "\r\nConnection: close\r\n") ||
 		!strings.Contains(req, "\r\nAccept-Encoding: gzip\r\n") || !strings.HasSuffix(req, "\r\n\r\n") {
-		fmt.Fprintln(os.Stderr, "bad prove-x input")
+		fmt.Fprintln(os.Stderr, "bad relay-x input")
 		os.Exit(1)
 	}
 	if mode == "xdiagfail" || mode == "xdiagcancel" {
@@ -73,7 +91,6 @@ func fakeXProver(mode string) {
 			summary["duration_ms"] = nil
 		}
 	}
-	// "...traffic" adds the verifier counters both X helpers flatten into their summary.
 	if strings.HasSuffix(mode, "traffic") {
 		summary["verifier_sent_bytes"] = 41
 		summary["verifier_received_bytes"] = 71
@@ -120,7 +137,7 @@ func TestXTransport(t *testing.T) {
 	}
 
 	t.Setenv("SCARLETT_FAKE_PROVER", "xfail")
-	if _, err := client.Get(read); err == nil || !strings.Contains(err.Error(), "bad prove-x input") {
+	if _, err := client.Get(read); err == nil || !strings.Contains(err.Error(), "bad relay-x input") {
 		t.Fatalf("prover failure: err %v", err)
 	}
 
@@ -130,37 +147,6 @@ func TestXTransport(t *testing.T) {
 		t.Fatalf("proxy input was not sent to the prover: %v", err)
 	} else {
 		resp.Body.Close()
-	}
-}
-
-// The relay flag changes only which helper command proves the read: the
-// request, the refusals and the response handling stay the MPC-TLS ones.
-func TestXTransportRelayUsesTheRelayCommandOnly(t *testing.T) {
-	read := "https://x.com/i/api/graphql/q/TweetResultByRestId?variables=%7B%7D"
-	transport := XTransport{Prover: os.Args[0], Verifier: "verifier:7047", Token: strings.Repeat("ab", 32), Relay: true}
-	client := &http.Client{Transport: transport}
-
-	t.Setenv("SCARLETT_FAKE_PROVER", "xrelay")
-	resp, err := client.Get(read)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	if want := `{"echo":"GET /i/api/graphql/q/TweetResultByRestId?variables=%7B%7D HTTP/1.1"}`; string(body) != want {
-		t.Fatalf("relayed read = %q", body)
-	}
-	if _, err := client.Do(mustRequest(t, http.MethodPost, "https://x.com/i/api/graphql/q/FavoriteTweet")); !errors.Is(err, errUnprovenXCall) {
-		t.Fatalf("relay transport sent a write: %v", err)
-	}
-	// A helper that only speaks MPC-TLS must not be given a relay job, and the reverse.
-	t.Setenv("SCARLETT_FAKE_PROVER", "x")
-	if _, err := client.Get(read); err == nil {
-		t.Fatal("relay transport ran the MPC-TLS command")
-	}
-	transport.Relay = false
-	t.Setenv("SCARLETT_FAKE_PROVER", "xrelay")
-	if _, err := (&http.Client{Transport: transport}).Get(read); err == nil {
-		t.Fatal("MPC-TLS transport ran the relay command")
 	}
 }
 

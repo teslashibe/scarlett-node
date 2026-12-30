@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// Previous releases strictly decode status.json. Keep optional evidence in
-// a separate private file and join only the exact same heartbeat.
 type readSnapshot struct {
 	At       time.Time
 	Accounts map[string]*worker.ProviderReads

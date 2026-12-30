@@ -19,9 +19,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 )
 
-// fakeWebProver stands in for `scarlett-prover relay-web`. It checks the hop
-// input the worker built, logs it for the test and answers as the verifier
-// would through OUTCOME: final, or a redirect to the next hop URL.
 func fakeWebProver(mode string) {
 	if len(os.Args) == 2 && os.Args[1] == "serve" {
 		fakeWebDaemon(mode)
@@ -60,7 +57,7 @@ func fakeWebProver(mode string) {
 	switch mode {
 	case "web-final":
 	case "web-chain":
-		// example.com -> www.example.com/a -> cdn.example.net/b (final)
+
 		switch in.Hop {
 		case 0:
 			redirect("https://www.example.com/a")
@@ -68,12 +65,12 @@ func fakeWebProver(mode string) {
 			redirect("https://cdn.example.net/b")
 		}
 	case "web-loop":
-		// The verifier makes the last allowed hop final.
+
 		if in.Hop < payload.MaxRedirects {
 			redirect(fmt.Sprintf("https://www.example.com/%d", in.Hop+1))
 		}
 	case "web-liar":
-		// Claims another hop past the payload's redirect limit.
+
 		redirect(fmt.Sprintf("https://www.example.com/%d", in.Hop+1))
 	case "web-later-fails":
 		if in.Hop > 0 {
@@ -87,7 +84,7 @@ func fakeWebProver(mode string) {
 		}
 		redirect("https://www.example.com/")
 	case "web-busy":
-		// The verifier is at its web session limit for the first two tries.
+
 		if raw, _ := os.ReadFile(os.Getenv("SCARLETT_FAKE_WEB_LOG")); bytes.Count(raw, []byte("\n")) < 3 {
 			fail("verifier_busy")
 		}
@@ -153,11 +150,9 @@ func webFixtureLease(t *testing.T) coordinator.Lease {
 }
 
 func webConfig() config.Config {
-	return config.Config{Executor: config.ExecutorServices, Services: []string{"web"}, Verifier: "verifier:7047", Prover: os.Args[0], Profile: "standard", MaxInputBytes: 32768, MaxOutputTokens: 2048, WebConcurrency: 4, InferenceTimeout: 5 * time.Second}
+	return config.Config{Executor: config.ExecutorServices, Services: []string{"web"}, Verifier: "verifier:7047", Prover: os.Args[0], Profile: "standard", MaxInputBytes: 32768, WebConcurrency: 4, InferenceTimeout: 5 * time.Second}
 }
 
-// webLease rebuilds lease terms around a different payload and request URL,
-// keeping the digests consistent so only the intended rule is under test.
 func webLease(t *testing.T, mutate func(*webPlan)) coordinator.Lease {
 	t.Helper()
 	l := webFixtureLease(t)
@@ -237,16 +232,13 @@ func TestValidateWebLease(t *testing.T) {
 			*l = webLease(t, func(p *webPlan) { p.MaxResponseBytes = coordinator.PageMax + 1 })
 		},
 		"response bytes small": func(l *coordinator.Lease) { *l = webLease(t, func(p *webPlan) { p.MaxResponseBytes = 10 << 20 }) },
-		"proof mode":           func(l *coordinator.Lease) { *l = webLease(t, func(p *webPlan) { p.ProofMode = "mpc" }) },
+		"proof mode":           func(l *coordinator.Lease) { *l = webLease(t, func(p *webPlan) { p.ProofMode = "none" }) },
 		"proof policy":         func(l *coordinator.Lease) { *l = webLease(t, func(p *webPlan) { p.ProofPolicy = "x-relay-v1" }) },
 		"payload type":         func(l *coordinator.Lease) { *l = webLease(t, func(p *webPlan) { p.Type = "x.read" }) },
 		"missing token":        func(l *coordinator.Lease) { l.VerifierToken = "" },
 		"short token":          func(l *coordinator.Lease) { l.VerifierToken = "ab" },
-		"codex payload":        func(l *coordinator.Lease) { l.CodexPayload = json.RawMessage(`{}`) },
 		"x request":            func(l *coordinator.Lease) { l.XRequest = &coordinator.XRequest{Operation: "post", PostID: "1"} },
 		"x payload":            func(l *coordinator.Lease) { l.XPayload = json.RawMessage(`{}`) },
-		"model":                func(l *coordinator.Lease) { l.ModelID = "gpt-5.5" },
-		"tokens":               func(l *coordinator.Lease) { l.MaxOutputTokens = 1 },
 		"operation": func(l *coordinator.Lease) {
 			l.WebRequest = &coordinator.WebRequest{Operation: "crawl", URL: "https://example.com/"}
 		},
@@ -267,7 +259,7 @@ func TestValidateWebLease(t *testing.T) {
 			t.Errorf("%s: code %q, want invalid_lease", name, code)
 		}
 	}
-	// Well-formed terms naming a page the node refuses to fetch.
+
 	for _, url := range []string{"https://Example.com/", "https://x.com/", "https://www.twitter.com/a", "https://printer.local/", "https://10.0.0.1/", "https://example.com:8443/", "https://user@example.com/"} {
 		m := webLease(t, func(p *webPlan) { p.URL = url })
 		if _, _, code := validateWebLease(c, m); code != "web_egress_denied" {
@@ -296,7 +288,7 @@ func TestWebOfferServable(t *testing.T) {
 	if !WebOfferServable(c, l, nil) {
 		t.Fatal("fixture offer refused")
 	}
-	for _, payload := range []string{"", "{", `{"proof_mode":"mpc","proof_policy":"web-relay-v1"}`, `{"proof_mode":"relay","proof_policy":"x-relay-v1"}`, `{"proof_mode":"relay"}`, `{"proof_mode":"relay","proof_policy":"web-browser-v1"}`} {
+	for _, payload := range []string{"", "{", `{"proof_mode":"none","proof_policy":"web-relay-v1"}`, `{"proof_mode":"relay","proof_policy":"x-relay-v1"}`, `{"proof_mode":"relay"}`, `{"proof_mode":"relay","proof_policy":"web-browser-v1"}`} {
 		m := l
 		m.WebPayload = json.RawMessage(payload)
 		if WebOfferServable(c, m, nil) {
@@ -305,7 +297,6 @@ func TestWebOfferServable(t *testing.T) {
 	}
 }
 
-// fakeResolver answers from a fixed table and records every host asked.
 type fakeResolver struct {
 	mu      sync.Mutex
 	answers map[string][]netip.Addr
@@ -330,7 +321,6 @@ func addrs(values ...string) []netip.Addr {
 	return out
 }
 
-// staticEgress is a guard with no NAT64 prefix and no local address.
 func staticEgress() *WebEgress { return NewWebEgressWith(nil, nil) }
 
 type webRun struct {
@@ -381,7 +371,7 @@ func TestWebRunHops(t *testing.T) {
 			t.Fatal(run.code, len(run.inputs))
 		}
 		in := run.inputs[0]
-		// The checked IPv4 address, never a hostname-only dial.
+
 		if in.IP != "93.184.215.14" || in.Port != 443 || in.URL != "https://example.com/" || in.Hop != 0 || in.Proxy != nil || !bytes.Equal(in.Payload, webFixtureLease(t).WebPayload) || in.Token != strings.Repeat("ab", 32) || in.TimeoutMS != 280000 {
 			t.Fatalf("unexpected hop input %+v", in)
 		}
@@ -495,13 +485,10 @@ func TestWebRunMisuseHaltsRelay(t *testing.T) {
 	}
 }
 
-// A hop the verifier ended before opening the node's request is the node's
-// uncertain attempt: never relay misuse, never a halt. Three within ten
-// minutes rest relay, which declines web offers until it ends on its own.
 func TestWebRunUnopenedIsUncertainAndRestsRelay(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
-	// After a verified first hop the job stands, as for any later failure.
+
 	if run := runWeb(t, "web-later-unopened", webFixtureLease(t), webConfig(), publicAnswers); run.code != "" || len(run.inputs) != 2 {
 		t.Fatalf("later unopened hop: code %q, %d hops", run.code, len(run.inputs))
 	}
@@ -517,8 +504,7 @@ func TestWebRunUnopenedIsUncertainAndRestsRelay(t *testing.T) {
 	if RelayHalted() || !RelayPaused() || WebOfferServable(webConfig(), webFixtureLease(t), nil) {
 		t.Fatalf("third unopened session: halted %v paused %v", RelayHalted(), RelayPaused())
 	}
-	// A page that starts during the rest was accepted during it or just
-	// before it began: it sends nothing and fails as the node's service.
+
 	if run := runWeb(t, "web-final", webFixtureLease(t), webConfig(), publicAnswers); run.code != "service_unavailable" || len(run.inputs) != 0 {
 		t.Fatalf("page during a rest: code %q, %d hops", run.code, len(run.inputs))
 	}
@@ -545,8 +531,6 @@ func TestWebRunDeadline(t *testing.T) {
 	}
 }
 
-// The proxy reaches the helper, which needs it, and nothing else: no status,
-// heartbeat, formatted configuration or log line repeats it.
 func TestWebProxyStaysLocal(t *testing.T) {
 	ResetRelayHaltForTests()
 	proxy, err := config.ParseWebProxy("http://synthetic-user:synthetic-secret@proxy.synthetic.invalid:8080")
@@ -619,9 +603,6 @@ func TestParseWebSummaryStatusRange(t *testing.T) {
 	}
 }
 
-// A verifier at its web session limit answers verifier_busy: the hop is
-// repeated after 1, 2, 4 and then every 5 seconds while a second of its
-// budget would remain, and never reported as a job code.
 func TestWebRunRetriesABusyVerifier(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -634,9 +615,7 @@ func TestWebRunRetriesABusyVerifier(t *testing.T) {
 			t.Fatalf("retry %d input %+v", i, in)
 		}
 	}
-	// Busy for the whole budget: the hop fails as a fetch failure once less
-	// than a second would remain after the next wait. The budget leaves room
-	// for a slow fake prover start (CI macOS Intel takes over 0.7 s).
+
 	l := webFixtureLease(t)
 	l.LeaseDeadline = time.Now().Add(webReportMargin + 6*time.Second)
 	l.SettlementDeadline = l.LeaseDeadline
@@ -661,9 +640,6 @@ func TestWebRunRetriesABusyVerifier(t *testing.T) {
 	}
 }
 
-// A first hop over the page ceiling fails as page_too_large at the wire
-// stage, at least one byte over (the coordinator reads the verifier's own
-// count); a later hop over it leaves the job proven, as any later failure.
 func TestWebRunPageTooLarge(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)

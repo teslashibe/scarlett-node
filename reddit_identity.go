@@ -25,8 +25,6 @@ var errDuplicateRedditIdentity = errors.New("duplicate Reddit account")
 var errRedditIdentityUnverified = errors.New("Reddit identity verification required")
 var errRedditIdentityMismatch = errors.New("Reddit account identity changed")
 
-// Only Reddit's authenticated MeContext response supplies this private local
-// identity. Stamp binds it to the exact token, cookies and proxy bytes checked.
 type redditIdentityFile struct {
 	Version    int                                      `json:"version"`
 	Identities map[string]worker.VerifiedRedditIdentity `json:"identities"`
@@ -110,8 +108,6 @@ func writeRedditIdentities(dir string, f redditIdentityFile) error {
 	return writeLocalFile(dir, filepath.Base(redditIdentitiesPath(dir)), raw)
 }
 
-// Runtime observers take only this lock. CLI commits always take the registry
-// lock first, then this lock. No provider request holds either.
 func lockRedditIdentities(dir string) (*os.File, error) {
 	if localfs.CheckOwnedDir(dir) != nil {
 		return nil, errors.New("Reddit identities directory must be private and owned")
@@ -183,8 +179,7 @@ func verifyRedditCredential(ctx context.Context, dir, accountID, path string, ve
 	}
 	stamp := redditCredentialStamp(path)
 	if session.Proxy == "" {
-		// A session without saved affinity uses the operator's Reddit proxy,
-		// numbered from r01-r100 or stable-hashed for a custom local ID.
+
 		session.Proxy, err = config.AccountProxyURL(dir, "reddit_read", accountID)
 		if err != nil {
 			return worker.VerifiedRedditIdentity{}, errRedditIdentityUnverified
@@ -203,8 +198,6 @@ func verifyRedditCredential(ctx context.Context, dir, accountID, path string, ve
 	return identity, nil
 }
 
-// Legacy registrations have no sidecar yet. Authenticate usable unknown
-// sessions before duplicate admission, including their saved sticky proxies.
 func verifyRegisteredRedditIdentities(ctx context.Context, dir string, registry accountFile, exclude string, verify redditSessionVerifier) error {
 	identities, err := loadRedditIdentities(dir)
 	if err != nil {
@@ -236,8 +229,6 @@ func verifyRegisteredRedditIdentities(ctx context.Context, dir string, registry 
 	return ctx.Err()
 }
 
-// Caller holds the account-registry and identity locks. Rechecking the live
-// registry and stamps closes concurrent add/reconnect and credential-edit races.
 func rejectDuplicateRedditIdentity(registry accountFile, identities redditIdentityFile, candidate providerAccount, identity worker.VerifiedRedditIdentity) error {
 	for _, account := range registry.Accounts {
 		if account.Service != "reddit_read" || account.ID == candidate.ID {
@@ -296,8 +287,6 @@ func ownedRedditSessionPath(dir, id, path string) bool {
 	return err == nil
 }
 
-// replaceRedditSession verifies outside registry locks. The final commit
-// compares registration and prior bytes so removal or another reconnect wins.
 func replaceRedditSession(dir string, registry accountFile, id string, input io.Reader, output io.Writer, verify redditSessionVerifier) error {
 	var account *providerAccount
 	for i := range registry.Accounts {

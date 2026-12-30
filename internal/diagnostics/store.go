@@ -14,8 +14,6 @@ import (
 
 const historyName = "diagnostics-v1.json"
 
-// Store coalesces optional diagnostics separately from the recovery journal.
-// Recording a phase never performs filesystem I/O.
 type Store struct {
 	mu            sync.Mutex
 	flushMu       sync.Mutex
@@ -42,8 +40,6 @@ type Attempt struct {
 	retained        bool
 }
 
-// New loads only bounded, private, validated history. An unavailable or corrupt
-// file affects diagnostics status; it cannot prevent provider work.
 func New(dir string) *Store {
 	s := &Store{dir: dir, attempts: make([]*Attempt, 0), wallNow: time.Now, monoNow: time.Now, closeDone: make(chan struct{})}
 	snapshot, expired := read(dir)
@@ -119,13 +115,10 @@ func fromContext(ctx context.Context) *Attempt {
 	return a
 }
 
-// Enabled allows integrations to skip optional observer/context allocations.
 func Enabled(ctx context.Context) bool { return fromContext(ctx) != nil }
 
 var noop = func(string) {}
 
-// Start records a measured prefix immediately, including when the phase later
-// fails. Invalid phase names and absent context are cheap no-ops.
 func Start(ctx context.Context, phase string, exchange int) func(string) {
 	a := fromContext(ctx)
 	if a == nil || !nodePhases[phase] || exchange < 0 || exchange > MaxExchanges {
@@ -197,8 +190,7 @@ func (a *Attempt) Finish(code string) {
 }
 
 func (a *Attempt) spanSlotLocked(phase, source string) int {
-	// Conservative wire accounting bounds memory while recording without JSON
-	// encoding in the provider hot path. Export applies the exact byte bound too.
+
 	if len(a.record.Spans) >= MaxSpans || estimatedBytes(a.record)+144 > MaxAttemptBytes || a.store.retainedBytes+144 > MaxHistoryBytes {
 		a.record.Truncated = true
 		a.store.changedLocked()
@@ -269,7 +261,7 @@ func (s *Store) pruneLocked() {
 	retained := s.attempts[:0]
 	pruned := false
 	for _, a := range s.attempts {
-		// Active records use monotonic age; persisted records use wall-clock age.
+
 		old := now.Sub(a.record.StartedAt) > Retention
 		if !a.started.IsZero() {
 			old = s.monoNow().Sub(a.started) > Retention
@@ -289,8 +281,6 @@ func (s *Store) pruneLocked() {
 	}
 }
 
-// Run flushes at most once per second. Cancellation does not affect jobs; Close
-// performs a bounded final flush after callers have stopped recording.
 func (s *Store) Run(ctx context.Context) {
 	if s == nil || ctx == nil {
 		return
@@ -314,8 +304,7 @@ func (s *Store) Close() {
 		return
 	}
 	s.closeOnce.Do(func() { go func() { defer close(s.closeDone); s.flush(true) }() })
-	// A stuck filesystem must not hold node shutdown open. Coalescing can use
-	// up to one second of this budget; any unfinished snapshot remains optional.
+
 	timer := time.NewTimer(1500 * time.Millisecond)
 	defer timer.Stop()
 	select {
@@ -368,7 +357,6 @@ func writePrivate(dir string, raw []byte) error {
 	if err := localfs.CheckOwnedDir(dir); err != nil {
 		return err
 	}
-	// Reuse platform-specific private ACL/ownership and publication guarantees.
-	// Durable writes are coalesced here, never added to a phase or provider call.
+
 	return localfs.WriteAtomic(filepath.Join(dir, historyName), raw, true)
 }

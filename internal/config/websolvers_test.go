@@ -40,7 +40,6 @@ func TestWebSolversConfiguration(t *testing.T) {
 		return c, err
 	}
 
-	// Off by default, and no solver variable without the list.
 	if c, err := load(); err != nil || c.WebSolvers != nil {
 		t.Fatal("default", err, c.WebSolvers)
 	}
@@ -58,7 +57,7 @@ func TestWebSolversConfiguration(t *testing.T) {
 		c.WebSolvers.MaxSolvesPerFetch != 2 || c.WebSolvers.MaxMicroUSDPerDay != 1_000_000 || c.WebSolvers.Experimental {
 		t.Fatalf("three providers: %v %+v", err, c.WebSolvers)
 	}
-	// Never printed, whatever the verb.
+
 	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
 		if out := fmt.Sprintf(verb, c.WebSolvers); strings.Contains(out, capmonster) || strings.Contains(out, capsolver) {
 			t.Fatalf("%s prints a key: %s", verb, out)
@@ -68,7 +67,6 @@ func TestWebSolversConfiguration(t *testing.T) {
 		}
 	}
 
-	// Caps and the experimental switch.
 	t.Setenv("SCARLETT_WEB_SOLVER_MAX_SOLVES_PER_FETCH", "4")
 	t.Setenv("SCARLETT_WEB_SOLVER_MAX_USD_PER_DAY", "2.5")
 	t.Setenv("SCARLETT_WEB_SOLVER_EXPERIMENTAL", "on")
@@ -89,7 +87,6 @@ func TestWebSolversConfiguration(t *testing.T) {
 		os.Unsetenv(name)
 	}
 
-	// The list must name known providers once, each with its own file.
 	for _, list := range []string{"capmonster,capmonster", "anticaptcha", "capmonster,"} {
 		t.Setenv("SCARLETT_WEB_SOLVERS", list)
 		if _, err := load(); err == nil {
@@ -106,8 +103,6 @@ func TestWebSolversConfiguration(t *testing.T) {
 		t.Fatal("one provider", err)
 	}
 
-	// Key files: absolute, private, regular, one printable key; errors never
-	// carry the key or the path's contents.
 	secret := "leaked0123456789secret"
 	for name, setup := range map[string]func() string{
 		"relative":  func() string { return "capmonster.key" },
@@ -138,13 +133,11 @@ func TestWebSolversConfiguration(t *testing.T) {
 	}
 	t.Setenv("SCARLETT_WEB_SOLVER_CAPMONSTER_KEY_FILE", cmFile)
 
-	// Solvers need the browser tier.
 	c = Config{Services: []string{"web"}, WebBrowser: false}
 	if err := c.loadWebSolvers(); err == nil || !strings.Contains(err.Error(), "browser tier") {
 		t.Fatal("solvers without the browser", err)
 	}
 
-	// Through Load: only with the services executor.
 	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
 	t.Setenv("SCARLETT_PROFILE", "synthetic")
 	t.Setenv("SCARLETT_EXECUTOR", ExecutorServices)
@@ -159,12 +152,11 @@ func TestWebSolversConfiguration(t *testing.T) {
 	if _, err := Load(); err == nil {
 		t.Fatal("solvers accepted with the browser off")
 	}
-	t.Setenv("SCARLETT_EXECUTOR", ExecutorGateway)
-	t.Setenv("SCARLETT_SERVICES", "")
+	t.Setenv("SCARLETT_SERVICES", "x_read")
+	t.Setenv("SCARLETT_X_SESSION", filepath.Join(t.TempDir(), "synthetic-x.json"))
 	t.Setenv("SCARLETT_WEB_BROWSER", "")
-	t.Setenv("SCARLETT_GATEWAY", "http://127.0.0.1:8088")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SCARLETT_WEB_SOLVERS") {
-		t.Fatal("solver settings accepted without the services executor", err)
+		t.Fatal("solver settings accepted without web browser enabled", err)
 	}
 }
 

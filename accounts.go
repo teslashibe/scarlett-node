@@ -23,7 +23,7 @@ import (
 
 const maxProviderAccounts = 32
 const maxRedditProviderAccounts = 100
-const maxTotalProviderAccounts = maxProviderAccounts*2 + maxRedditProviderAccounts
+const maxTotalProviderAccounts = maxProviderAccounts + maxRedditProviderAccounts
 const maxAccountsBytes = 65536
 
 func maxAccountsForService(service string) int {
@@ -36,7 +36,7 @@ func maxAccountsForService(service string) int {
 type providerAccount struct {
 	ID          string `json:"id"`
 	Service     string `json:"service"`
-	Path        string `json:"path"` // Codex home or X/Reddit session file; private local metadata
+	Path        string `json:"path"`
 	Concurrency int    `json:"concurrency"`
 }
 type accountFile struct {
@@ -45,7 +45,7 @@ type accountFile struct {
 }
 
 func validProviderService(service string) bool {
-	return service == "codex" || service == "x_read" || service == "reddit_read"
+	return service == "x_read" || service == "reddit_read"
 }
 
 func sessionAccountService(service string) bool {
@@ -75,22 +75,12 @@ func validAccounts(f accountFile) bool {
 		if !validAccountID(a.ID) || !validProviderService(a.Service) || !filepath.IsAbs(a.Path) || len(a.Path) > 4096 || strings.ContainsAny(a.Path, "\x00\r\n") || a.Concurrency < 1 || a.Concurrency > 32 || counts[a.Service] > maxAccountsForService(a.Service) || ids[key] || paths[path] {
 			return false
 		}
-		// Two local names must not reference the same credential inode, even
-		// through different home-directory aliases or hard links.
-		credential := a.Path
-		if a.Service == "codex" {
-			credential = filepath.Join(credential, "auth.json")
-		}
-		if info, e := os.Stat(credential); e == nil {
+		if info, e := os.Stat(a.Path); e == nil {
 			for _, other := range f.Accounts[:index] {
 				if other.Service != a.Service {
 					continue
 				}
-				otherPath := other.Path
-				if other.Service == "codex" {
-					otherPath = filepath.Join(otherPath, "auth.json")
-				}
-				if previous, e := os.Stat(otherPath); e == nil && os.SameFile(info, previous) {
+				if previous, e := os.Stat(other.Path); e == nil && os.SameFile(info, previous) {
 					return false
 				}
 			}
@@ -120,14 +110,10 @@ func accountFilePath(dir string) string {
 	return filepath.Join(dir, "accounts.json")
 }
 
-// Account mutations are serialized independently of the running node's attempt
-// lock. No CLI operation cancels or reassigns a provider attempt.
 func accountsCommand(args []string, input io.Reader, output io.Writer) error {
 	return accountsCommandWithVerifiers(args, input, output, nil, verifyRedditAccountSession)
 }
 
-// verifyXAccountSession routes X account verification through the node's
-// configured X egress proxy for accountID, never dialling session.Proxy from disk.
 func verifyXAccountSession(dir, accountID string) xSessionVerifier {
 	return func(ctx context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
 		proxyURL, err := config.AccountProxyURL(dir, "x_read", accountID)
@@ -162,8 +148,6 @@ func normalizeOwnedXSession(raw []byte) ([]byte, error) {
 	return json.Marshal(session)
 }
 
-// verifyRedditAccountSession adapts a saved sticky SOCKS5 proxy to the HTTP
-// CONNECT transport currently exposed by reddit-go. HTTP proxies pass through.
 func verifyRedditAccountSession(ctx context.Context, session worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
 	proxy, closer, err := startXLoginForwardProxy(session.Proxy)
 	if err != nil {
@@ -328,9 +312,8 @@ func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writ
 	candidate := registry
 	candidate.Accounts = append(append([]providerAccount(nil), registry.Accounts...), account)
 	if !validAccounts(candidate) {
-		return errors.New("invalid or duplicate account; use codex, x_read or reddit_read, a unique lowercase ID, an absolute path and concurrency 1..32")
+		return errors.New("invalid or duplicate account; use x_read or reddit_read, a unique lowercase ID, an absolute path and concurrency 1..32")
 	}
-	// Never keep the registry locked across browser reads, stdin or provider I/O.
 	lock.Close()
 	lock = nil
 	owned := args[0] != "add"
@@ -341,21 +324,13 @@ func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writ
 			if err != nil {
 				return errors.New("cannot create private account storage")
 			}
-		} else if account.Service == "reddit_read" {
-			account.Path, err = newOwnedRedditSessionPath(dir, account.ID)
-			if err != nil {
-				return errors.New("cannot create private account storage")
-			}
 		} else {
-			account.Path, err = newOwnedAccountDirectory(dir, account.Service, account.ID)
+			account.Path, err = newOwnedRedditSessionPath(dir, account.ID)
 			if err != nil {
 				return errors.New("cannot create private account storage")
 			}
 		}
 		credentialPath := account.Path
-		if account.Service == "codex" {
-			credentialPath = filepath.Join(account.Path, "auth.json")
-		}
 		if _, err := os.Lstat(credentialPath); !os.IsNotExist(err) {
 			return errors.New("refusing to overwrite account credentials")
 		}
@@ -495,9 +470,6 @@ func accountsCommandWithVerifiers(args []string, input io.Reader, output io.Writ
 	return json.NewEncoder(output).Encode(map[string]string{"status": "updated"})
 }
 
-// readCredential returns one credential JSON object, from the named browser
-// profile or, without one, from protected stdin. A browser failure writes only
-// its fixed code to output; credential content is never echoed.
 func readCredential(profile string, input io.Reader, output io.Writer) ([]byte, error) {
 	var raw []byte
 	var e error
@@ -523,8 +495,6 @@ func readCredential(profile string, input io.Reader, output io.Writer) ([]byte, 
 		clear(raw)
 		return nil, errors.New("invalid credential JSON from protected stdin")
 	}
-	// Codex owns its authentication schema. Reject non-object JSON, leaving
-	// provider validation to the helper without logging its content.
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) != nil || len(obj) == 0 {
 		clear(raw)
@@ -533,8 +503,6 @@ func readCredential(profile string, input io.Reader, output io.Writer) ([]byte, 
 	return raw, nil
 }
 
-// replaceXSession validates outside registry locks. The final commit compares
-// both registration and prior bytes; removal or another reconnect wins safely.
 func replaceXSession(dir string, registry accountFile, id, profile string, aged bool, input io.Reader, output io.Writer, verify xSessionVerifier) error {
 	var account *providerAccount
 	for i := range registry.Accounts {
@@ -626,8 +594,7 @@ func replaceXSession(dir string, registry accountFile, id, profile string, aged 
 	}
 	identities, err := loadXIdentities(dir)
 	if err == nil {
-		// A warm client may authenticate this registration while the staged
-		// replacement is being checked. Preserve that newly verified user too.
+
 		latest := identities.Identities[filepath.Clean(account.Path)]
 		if validXIdentity(latest) && latest.ID != identity.ID {
 			err = errXIdentityMismatch
@@ -641,8 +608,7 @@ func replaceXSession(dir string, registry accountFile, id, profile string, aged 
 	}
 	pruneXIdentities(&identities, current, account.Path)
 	identities.Identities[filepath.Clean(account.Path)] = identity
-	// Publish the checked binding first. Until the synced credential replacement,
-	// its stamp mismatch makes the old registration temporarily unverified.
+
 	if err := writeXIdentities(dir, identities); err != nil {
 		return xAccountError(output, err)
 	}

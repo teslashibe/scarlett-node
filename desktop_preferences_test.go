@@ -146,8 +146,6 @@ func TestSavedThroughputPreferencesRetainDesktop013RollbackRepresentation(t *tes
 	}
 }
 
-// Update and resume-on-launch settings live in their own extension, so a
-// rollback to 0.1.12 or earlier still reads preferences.json unchanged.
 func TestLifecyclePreferencesDefaultToNotifyAndRoundTrip(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
 	if err := localfs.EnsureDir(dir); err != nil {
@@ -187,8 +185,6 @@ func TestLifecyclePreferencesDefaultToNotifyAndRoundTrip(t *testing.T) {
 	}
 }
 
-// Web serving defaults on, survives reopen when turned off, and lives in its
-// own extension so desktop 0.1.13 still reads every file it knows on rollback.
 func TestWebPreferenceDefaultsOnPersistsOffAndKeepsDesktop013FilesReadable(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
 	if err := localfs.EnsureDir(dir); err != nil {
@@ -196,7 +192,7 @@ func TestWebPreferenceDefaultsOnPersistsOffAndKeepsDesktop013FilesReadable(t *te
 	}
 	path := filepath.Join(dir, "preferences.json")
 	webPath := filepath.Join(dir, "web-preferences-v1.json")
-	// A device updating from 0.1.13 has its files but no web extension: on.
+
 	for name, raw := range map[string]string{
 		"preferences.json":               `{"schema":1,"local_api_port":18088,"background":true}`,
 		"throughput-preferences-v1.json": `{"schema":1,"x_concurrency":3}`,
@@ -233,9 +229,6 @@ func TestWebPreferenceDefaultsOnPersistsOffAndKeepsDesktop013FilesReadable(t *te
 	}
 	f.Close()
 
-	// Desktop 0.1.13's readers, as released: its preferences.json struct
-	// decoded strictly (decodeDesktopPreferences at v0.1.13) and the two
-	// extension readers, which this release leaves unchanged.
 	type desktop013Preferences struct {
 		Schema        int    `json:"schema"`
 		LocalAPIPort  int    `json:"local_api_port"`
@@ -297,7 +290,7 @@ func TestDesktopPreferencesKeepWebPagesAtOnceInItsOwnExtension(t *testing.T) {
 	capacityPath := filepath.Join(dir, "web-capacity-preferences-v1.json")
 	webPath := filepath.Join(dir, "web-preferences-v1.json")
 	var out bytes.Buffer
-	// A device that never chose reads Auto, and reading writes nothing.
+
 	if err := desktopCommand([]string{"preferences-get", path}, nil, &out); err != nil || !strings.Contains(out.String(), `"web_concurrency":0,`) {
 		t.Fatalf("Web pages at once did not default to Auto: %v %q", err, out.String())
 	}
@@ -321,8 +314,7 @@ func TestDesktopPreferencesKeepWebPagesAtOnceInItsOwnExtension(t *testing.T) {
 		t.Fatal("web capacity extension not private", err)
 	}
 	f.Close()
-	// The serve-web extension keeps the representation 0.1.14-0.1.16 decode
-	// strictly, so a rollback still starts.
+
 	if raw, err := os.ReadFile(webPath); err != nil || string(raw) != `{"schema":1,"serve_web":true}` {
 		t.Fatalf("serve-web extension changed representation: %q", raw)
 	}
@@ -343,7 +335,7 @@ func TestDesktopPreferencesKeepWebPagesAtOnceInItsOwnExtension(t *testing.T) {
 	if err := desktopCommand([]string{"preferences-get", path}, nil, &out); err != nil || strings.TrimSpace(out.String()) != value {
 		t.Fatal("an invalid write changed Web pages at once")
 	}
-	// Auto is saved explicitly, and a corrupt extension is reported, not reset.
+
 	auto := strings.Replace(value, `"web_concurrency":12`, `"web_concurrency":0`, 1)
 	if err := desktopCommand([]string{"preferences-set", path}, strings.NewReader(auto), &out); err != nil {
 		t.Fatal(err)
@@ -361,9 +353,6 @@ func TestDesktopPreferencesKeepWebPagesAtOnceInItsOwnExtension(t *testing.T) {
 	}
 }
 
-// Browser pages at once lives in its own extension: a device that never chose
-// reads Auto, and every file 0.1.17 decodes strictly keeps its representation,
-// so a rollback still starts.
 func TestDesktopPreferencesKeepBrowserPagesAtOnceInItsOwnExtension(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
 	if err := localfs.EnsureDir(dir); err != nil {
@@ -372,7 +361,7 @@ func TestDesktopPreferencesKeepBrowserPagesAtOnceInItsOwnExtension(t *testing.T)
 	path := filepath.Join(dir, "preferences.json")
 	browserPath := filepath.Join(dir, "browser-capacity-preferences-v1.json")
 	webCapacityPath := filepath.Join(dir, "web-capacity-preferences-v1.json")
-	// A device updating from 0.1.17 has every earlier file but this one.
+
 	for name, raw := range map[string]string{
 		"preferences.json":                 `{"schema":1,"local_api_port":18088,"background":true}`,
 		"throughput-preferences-v1.json":   `{"schema":1,"x_concurrency":6}`,
@@ -409,8 +398,7 @@ func TestDesktopPreferencesKeepBrowserPagesAtOnceInItsOwnExtension(t *testing.T)
 		t.Fatal("browser capacity extension not private", err)
 	}
 	f.Close()
-	// What 0.1.17 reads is unchanged: preferences.json and the web capacity
-	// extension keep their representations, and its reader still takes them.
+
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != `{"schema":1,"local_api_port":18088,"background":true}` {
 		t.Fatalf("preferences.json changed representation: %q", raw)
 	}
@@ -420,8 +408,7 @@ func TestDesktopPreferencesKeepBrowserPagesAtOnceInItsOwnExtension(t *testing.T)
 	if n, err := readDesktopWebConcurrency(webCapacityPath); err != nil || n != 16 {
 		t.Fatal("0.1.17 cannot read the web capacity extension")
 	}
-	// The helper keeps the operator's choice even above a fixed web limit;
-	// the app passes at most Web pages at once to the node it starts.
+
 	above := strings.Replace(value, `"web_concurrency":16`, `"web_concurrency":2`, 1)
 	out.Reset()
 	if err := desktopCommand([]string{"preferences-set", path}, strings.NewReader(above), &out); err != nil || strings.TrimSpace(out.String()) != above {
@@ -441,7 +428,7 @@ func TestDesktopPreferencesKeepBrowserPagesAtOnceInItsOwnExtension(t *testing.T)
 	if err := desktopCommand([]string{"preferences-get", path}, nil, &out); err != nil || strings.TrimSpace(out.String()) != above {
 		t.Fatal("an invalid write changed Browser pages at once")
 	}
-	// Auto is saved explicitly, and a corrupt extension is reported, not reset.
+
 	auto := strings.Replace(value, `"web_browser_concurrency":4`, `"web_browser_concurrency":0`, 1)
 	if err := desktopCommand([]string{"preferences-set", path}, strings.NewReader(auto), &out); err != nil {
 		t.Fatal(err)

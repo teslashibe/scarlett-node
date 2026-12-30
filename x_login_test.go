@@ -434,7 +434,7 @@ func TestInteractiveXLocalRPCDoesNotUseEnvironmentProxy(t *testing.T) {
 	if transport.Proxy != nil {
 		t.Fatal("local RPC inherited a proxy resolver")
 	}
-	// Route a compose-style hostname to a local fixture without DNS or provider traffic.
+
 	address := strings.TrimPrefix(service.URL, "http://")
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, address)
@@ -449,8 +449,6 @@ func TestInteractiveXLocalRPCDoesNotUseEnvironmentProxy(t *testing.T) {
 	}
 }
 
-// Execute this same native test binary through the installer's launch/current
-// symlink shape, including Darwin's os.Executable launch-path behavior.
 func TestInteractiveXInstalledResourceLookup(t *testing.T) {
 	if os.Getenv("SCARLETT_X_RESOURCE_LOOKUP_FIXTURE") == "1" {
 		exe, err := os.Executable()
@@ -535,7 +533,7 @@ func TestInteractiveXInstalledResourceLookup(t *testing.T) {
 			if string(output) != expected {
 				t.Fatal("runtime resolved outside fixed installed layout")
 			}
-			// Once a desktop layout is recognized, a missing manifest must not use an alternate sibling.
+
 			if layout != "standalone" {
 				if err := os.Remove(filepath.Join(resources, "x-login-runtime", "manifest.json")); err != nil {
 					t.Fatal(err)

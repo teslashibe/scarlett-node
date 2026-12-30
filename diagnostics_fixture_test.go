@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,9 +26,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// This opt-in fixture includes the real worker's encoding, subprocess launch,
-// helper summary decoding, proof observer, and coalesced private history writes.
-// It measures local instrumentation cost, not provider or network performance.
 func TestDiagnosticsWorkerFixtureOverhead(t *testing.T) {
 	if os.Getenv("SCARLETT_DIAGNOSTICS_BENCHMARK") != "1" {
 		t.Skip("set SCARLETT_DIAGNOSTICS_BENCHMARK=1 for the 1,000-pair worker fixture")
@@ -48,13 +47,12 @@ func TestDiagnosticsWorkerFixtureOverhead(t *testing.T) {
 	monitor := watchDiagnosticsFixtureWrites(filepath.Join(state, "diagnostics-v1.json"))
 	defer monitor.stop()
 
-	c := config.Config{Executor: config.ExecutorCodexTLSN, Prover: helper, Verifier: "synthetic.invalid:7047", Profile: "standard", MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second}
+	c := config.Config{Executor: config.ExecutorServices, Services: []string{"x_read"}, Prover: helper, Verifier: "synthetic.invalid:7047", Profile: "standard", MaxInputBytes: 1024, InferenceTimeout: 3 * time.Second}
 	const samples = 1000
 	cohorts := [2]diagnosticsFixtureCohort{{Outcomes: map[string]int{}}, {Outcomes: map[string]int{}}}
 	started := time.Now()
 	for i := range samples {
-		// Swap order every pair so warm-up, filesystem growth and scheduling
-		// variation cannot consistently favor the enabled or disabled cohort.
+
 		for j := range 2 {
 			enabled := (i+j)%2 == 1
 			index := 0
@@ -80,8 +78,6 @@ func TestDiagnosticsWorkerFixtureOverhead(t *testing.T) {
 	medianChange := 100 * (cohorts[1].P50MS/cohorts[0].P50MS - 1)
 	p95Change := 100 * (cohorts[1].P95MS/cohorts[0].P95MS - 1)
 
-	// Error and cancellation retain their measured prefixes. They deliberately
-	// do not enter the successful-attempt latency percentiles.
 	validateDiagnosticsFixtureFailure(t, c, store, "synthetic-error", "prover_error")
 	validateDiagnosticsFixtureFailure(t, c, store, "synthetic-cancel", "expired")
 	validateDenseDiagnosticsFixture(t, store)
@@ -134,11 +130,11 @@ func TestDiagnosticsWorkerFixtureOverhead(t *testing.T) {
 		PrefixOutcomes []string                 `json:"separate_prefix_outcomes"`
 	}{
 		CreatedAt: time.Now().UTC(),
-		Fixture:   "real worker.Prover with a synthetic Go helper",
+		Fixture:   "real worker.XTransport with a synthetic Go helper",
 		Scope:     "Go collector, contexts, helper-field validation and coalesced private flushing with matching helper output; excludes Rust tracing cost, X, cryptography, coordinator, verifier and provider timing",
 		GOOS:      runtime.GOOS, GOARCH: runtime.GOARCH, GoVersion: runtime.Version(),
 		CPUs: runtime.NumCPU(), GOMAXPROCS: runtime.GOMAXPROCS(0),
-		Operation: "codex", Pages: 0, ProofMode: "none", HelperDelayMS: 30, Concurrency: 1,
+		Operation: "post", Pages: 1, ProofMode: "relay", HelperDelayMS: 30, Concurrency: 1,
 		ElapsedMS: elapsed.Milliseconds(), Off: cohorts[0], On: cohorts[1],
 		P50ChangePct: medianChange, P95ChangePct: p95Change,
 		Retained: len(snapshot.Attempts), HistoryBytes: info.Size(), ObservedWrites: writes,
@@ -183,23 +179,33 @@ func runDiagnosticsFixture(c config.Config, store *diagnostics.Store, ctx contex
 		return func(s attempts.ProofSample) error { sample = s; return nil }, nil
 	})
 	endWorker := diagnostics.Start(ctx, "worker", 0)
-	code, _ := (worker.Prover{Config: c}).Run(ctx, lease)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://x.com/i/api/graphql/q/TweetResultByRestId?variables=%7B%22id%22%3A%22"+lease.XRequest.PostID+"%22%7D", nil)
+	resp, err := (worker.XTransport{Prover: c.Prover, Verifier: c.Verifier, Token: lease.VerifierToken}).RoundTrip(req)
+	code := ""
+	if err != nil {
+		if ctx.Err() != nil {
+			code = "expired"
+		} else {
+			code = "prover_error"
+		}
+	} else {
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
 	endWorker(diagnosticOutcome(ctx, code, nil))
 	observation.Finish(diagnosticOutcome(ctx, code, nil))
 	return time.Since(started), code, sample
 }
 
-func diagnosticsFixtureLease(t *testing.T, id, prompt string) coordinator.Lease {
+func diagnosticsFixtureLease(t *testing.T, id, mode string) coordinator.Lease {
 	t.Helper()
-	models := config.AvailableModelsAt(time.Now())
-	if len(models) == 0 {
-		t.Fatal("no reviewed executable model for synthetic lease")
-	}
-	payload, err := json.Marshal(map[string]any{"type": "response.create", "model": models[0], "instructions": "You are a helpful assistant.", "input": []any{map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": prompt}}}}, "stream": true, "store": false, "reasoning": map[string]any{"effort": "low"}, "text": map[string]any{"verbosity": "low"}})
+	req := coordinator.XRequest{Operation: "post", PostID: mode}
+	raw, err := json.Marshal(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return coordinator.Lease{Version: coordinator.Version, ServiceType: "codex", JobID: id, SignedJobID: id, Attempt: "1", Fence: "synthetic-fence", Profile: "standard", ModelID: models[0], Prompt: prompt, MaxInputTokens: 100, MaxOutputTokens: 20, InputSHA256: worker.SHA(prompt), CodexPayload: payload, VerifierToken: strings.Repeat("ab", 32), LeaseDeadline: time.Now().Add(time.Minute), SettlementDeadline: time.Now().Add(time.Minute)}
+	payload := json.RawMessage(`{"type":"x.read","proof_mode":"relay","proof_policy":"x-relay-v1","exchanges":[],"max_attempts":1}`)
+	return coordinator.Lease{Version: coordinator.Version, ServiceType: "x_read", JobID: id, SignedJobID: id, Attempt: "1", Fence: "synthetic-fence", Profile: "standard", InputSHA256: worker.SHA(string(raw)), XRequest: &req, XPayload: payload, VerifierToken: strings.Repeat("ab", 32), LeaseDeadline: time.Now().Add(time.Minute), SettlementDeadline: time.Now().Add(time.Minute)}
 }
 
 func diagnosticsFixturePercentile(values []float64, quantile float64) float64 {
@@ -292,7 +298,7 @@ func validateDenseDiagnosticsFixture(t *testing.T, store *diagnostics.Store) {
 
 func seedExpiredDiagnosticsFixture(t *testing.T, dir string) {
 	t.Helper()
-	old := diagnostics.Record{ID: strings.Repeat("a", 64), Operation: "codex", ProofMode: "none", StartedAt: time.Now().Add(-25 * time.Hour), Outcome: "success", Spans: []diagnostics.Span{}, MissingPhases: []string{}}
+	old := diagnostics.Record{ID: strings.Repeat("a", 64), Operation: "other", ProofMode: "none", StartedAt: time.Now().Add(-25 * time.Hour), Outcome: "success", Spans: []diagnostics.Span{}, MissingPhases: []string{}}
 	raw, err := json.Marshal(map[string]any{"version": diagnostics.Version, "updated_at": time.Now().UTC(), "attempts": []diagnostics.Record{old}})
 	if err == nil {
 		err = os.WriteFile(filepath.Join(dir, "diagnostics-v1.json"), raw, 0600)
@@ -362,26 +368,31 @@ func buildDiagnosticsFixtureHelper(t *testing.T) string {
 	source := filepath.Join(dir, "synthetic_helper.go")
 	const program = `package main
 import (
+ "encoding/base64"
  "encoding/json"
  "fmt"
  "io"
  "os"
+ "strings"
  "time"
 )
 func main() {
  started := time.Now()
- var in struct { Payload struct { Input []struct { Content []struct { Text string } } } }
+ var in struct { Request string }
  raw, err := io.ReadAll(os.Stdin)
- if err != nil || len(os.Args) != 2 || os.Args[1] != "prove" || json.Unmarshal(raw, &in) != nil || len(in.Payload.Input) != 1 || len(in.Payload.Input[0].Content) != 1 { os.Exit(2) }
- prompt := in.Payload.Input[0].Content[0].Text
- if prompt == "synthetic-cancel" { time.Sleep(2*time.Second); os.Exit(3) }
+ if err != nil || len(os.Args) != 2 || os.Args[1] != "relay-x" || json.Unmarshal(raw, &in) != nil { os.Exit(2) }
+ reqBytes, err := base64.StdEncoding.DecodeString(in.Request)
+ if err != nil { os.Exit(2) }
+ req := string(reqBytes)
+ if strings.Contains(req, "synthetic-cancel") { time.Sleep(2*time.Second); os.Exit(3) }
  time.Sleep(30*time.Millisecond)
  duration := float64(time.Since(started).Microseconds())/1000
  outcome := "success"
- if prompt == "synthetic-error" { outcome = "error" }
- measurements := map[string]any{"version":1,"duration_ms":duration,"outcome":outcome,"spans":[]any{map[string]any{"phase":"proof_finalize","start_ms":0,"duration_ms":duration,"outcome":outcome}}}
+ if strings.Contains(req, "synthetic-error") { outcome = "error" }
+ measurements := map[string]any{"version":1,"duration_ms":duration,"outcome":outcome,"spans":[]any{map[string]any{"phase":"x_tcp_connect","start_ms":0,"duration_ms":duration,"outcome":outcome}}}
  if outcome == "error" { encoded,_ := json.Marshal(measurements); fmt.Fprintln(os.Stderr,"SCARLETT_DIAGNOSTICS="+string(encoded)); fmt.Fprintln(os.Stderr,"synthetic helper failure"); os.Exit(1) }
- json.NewEncoder(os.Stdout).Encode(map[string]any{"status":"proof_sent","verifier_sent_bytes":19,"verifier_received_bytes":31,"verifier_transport_layer":"tcp_payload","diagnostics":measurements})
+ resp := base64.StdEncoding.EncodeToString([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"))
+ json.NewEncoder(os.Stdout).Encode(map[string]any{"status":"proof_sent","response":resp,"verifier_sent_bytes":19,"verifier_received_bytes":31,"verifier_transport_layer":"tcp_payload","diagnostics":measurements})
 }
 `
 	if err := os.WriteFile(source, []byte(program), 0600); err != nil {

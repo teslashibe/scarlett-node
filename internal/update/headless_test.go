@@ -16,8 +16,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// A stand-in for the bundle's install.sh: copy the bundle into versions/ and
-// flip current, as the real one does after its checks.
 const fakeInstall = `#!/bin/sh
 set -eu
 bundle=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -98,8 +96,7 @@ func newHeadlessFixture(t *testing.T, newReports string) *headlessFixture {
 		State: StateFile{Path: filepath.Join(root, "update-state.json")},
 		Status: func() (NodeStatus, error) {
 			s := f.status.Load().(NodeStatus)
-			// Accepted work finishes on its own while new work is paused,
-			// and the node's next status reports the pause.
+
 			if f.drained.Load() {
 				if f.inFlight.Load() > 0 {
 					f.inFlight.Add(-1)
@@ -151,7 +148,7 @@ func TestHeadlessApplyDrainsSwapsRestartsAndResumes(t *testing.T) {
 	if f.drains.Load() != 1 || f.resumes.Load() != 1 || f.restarts.Load() != 1 || f.inFlight.Load() != 0 {
 		t.Fatalf("drains %d resumes %d restarts %d", f.drains.Load(), f.resumes.Load(), f.restarts.Load())
 	}
-	// Nothing newer: a second run changes nothing.
+
 	f.h.Running = "0.1.13"
 	if err := f.h.Apply(context.Background(), ApplyOptions{}); err != nil || f.restarts.Load() != 1 {
 		t.Fatal("up-to-date node was restarted", err)
@@ -159,7 +156,7 @@ func TestHeadlessApplyDrainsSwapsRestartsAndResumes(t *testing.T) {
 }
 
 func TestHeadlessApplyRollsBackABundleThatFailsItsChecks(t *testing.T) {
-	f := newHeadlessFixture(t, "0.1.12") // the new binary reports the wrong release
+	f := newHeadlessFixture(t, "0.1.12")
 	if err := f.h.Apply(context.Background(), ApplyOptions{}); err == nil {
 		t.Fatal("failed update reported success")
 	}
@@ -167,7 +164,7 @@ func TestHeadlessApplyRollsBackABundleThatFailsItsChecks(t *testing.T) {
 	if f.current(t) != "versions/0.1.12-"+Platform() || !s.HasFailed("0.1.13") || s.Pending.Phase != PhaseRolledBack || f.resumes.Load() != 1 {
 		t.Fatalf("current %s state %+v resumes %d", f.current(t), s.Pending, f.resumes.Load())
 	}
-	// Automatic mode skips the failed version; an explicit apply may retry.
+
 	f.drained.Store(false)
 	before := f.restarts.Load()
 	if err := f.h.Apply(context.Background(), ApplyOptions{Auto: true}); err != nil || f.restarts.Load() != before {
@@ -177,7 +174,7 @@ func TestHeadlessApplyRollsBackABundleThatFailsItsChecks(t *testing.T) {
 
 func TestHeadlessAutoWaitsForItsRolloutSlotUnlessRequired(t *testing.T) {
 	f := newHeadlessFixture(t, "0.1.13")
-	// Seen just now: an optional update waits for this node's slot.
+
 	offset := RolloutOffset("node-a", "0.1.13")
 	if offset < time.Second {
 		t.Skip("this node's slot is immediate")
@@ -185,7 +182,7 @@ func TestHeadlessAutoWaitsForItsRolloutSlotUnlessRequired(t *testing.T) {
 	if err := f.h.Apply(context.Background(), ApplyOptions{Auto: true}); err != nil || f.current(t) != "versions/0.1.12-"+Platform() {
 		t.Fatal("optional update installed before its slot", err)
 	}
-	// Required: the coordinator offers 0.1.12 no new jobs, so it installs now.
+
 	s := f.status.Load().(NodeStatus)
 	s.UpdateRequired = true
 	f.status.Store(s)
@@ -296,9 +293,7 @@ func TestDetectLayoutAcceptsOnlyAnInstallShLayout(t *testing.T) {
 
 func TestHeadlessDrainTrustsOnlyAStatusWrittenAfterThePause(t *testing.T) {
 	f := newHeadlessFixture(t, "0.1.13")
-	// The node has not written a status since the pause: its last one says
-	// running with nothing in flight, but a job accepted in that instant may
-	// not be counted yet. The updater waits for the node's own report.
+
 	f.inFlight.Store(0)
 	stale := NodeStatus{State: "running", UpdatedAt: time.Now(), Release: "0.1.12", NodeID: "node-a"}
 	f.h.Status = func() (NodeStatus, error) { return stale, nil }

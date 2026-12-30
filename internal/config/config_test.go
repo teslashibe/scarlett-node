@@ -15,7 +15,7 @@ import (
 )
 
 func TestOrigins(t *testing.T) {
-	c := Config{Coordinator: "https://example.org", Executor: ExecutorGateway, Gateway: "http://127.0.0.1:8080", Profile: "p", StateDir: filepath.Join(t.TempDir(), "state"), InferenceTimeout: time.Second, MaxInputBytes: 1, MaxOutputTokens: 1}
+	c := Config{Coordinator: "https://example.org", Executor: ExecutorServices, Services: []string{"web"}, WebConcurrency: 4, Verifier: "127.0.0.1:7047", Prover: "scarlett-prover", Profile: "p", StateDir: filepath.Join(t.TempDir(), "state"), InferenceTimeout: time.Second, MaxInputBytes: 1}
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -34,27 +34,15 @@ func TestOrigins(t *testing.T) {
 			t.Fatal("coordinator CA path validation wrong")
 		}
 	}
-	local := Config{Coordinator: "http://host.docker.internal:8091", Executor: ExecutorGateway, Gateway: "http://agent1-gateway:8088", Profile: "local-fixture", StateDir: filepath.Join(t.TempDir(), "state"), NodeID: "terra", Credential: "local-sim-terra-credential-not-a-wallet", LocalFixture: true, InferenceTimeout: time.Second, MaxInputBytes: 32, MaxOutputTokens: 128}
+	local := Config{Coordinator: "http://host.docker.internal:8091", Executor: ExecutorServices, Services: []string{"web"}, WebConcurrency: 4, Verifier: "verifier:7047", Prover: "scarlett-prover", Profile: "local-fixture", StateDir: filepath.Join(t.TempDir(), "state"), NodeID: "terra", Credential: "local-sim-terra-credential-not-a-wallet", LocalFixture: true, InferenceTimeout: time.Second, MaxInputBytes: 32}
 	if err := local.Validate(); err != nil {
 		t.Fatalf("local Docker fixture rejected: %v", err)
 	}
-	local.Gateway = "http://agent2-gateway:8088"
-	if err := local.Validate(); err != nil {
-		t.Fatalf("luna on agent2 rejected: %v", err)
-	}
-	local.Gateway = "http://agent3-gateway:8088"
-	if err := local.Validate(); err != nil {
-		t.Fatalf("terra on agent3 rejected: %v", err)
-	}
-	local.Gateway = "http://agent4-gateway:8088"
-	if err := local.Validate(); err != nil {
-		t.Fatalf("sol on agent4 rejected: %v", err)
-	}
-	local.Gateway = "http://agent9-gateway:8088"
+	local.Verifier = "127.0.0.1:7047"
 	if local.Validate() == nil {
-		t.Fatal("accepted unknown Docker gateway")
+		t.Fatal("accepted unpinned fixture verifier")
 	}
-	local.Gateway = "http://agent2-gateway:8088"
+	local.Verifier = "verifier:7047"
 	local.Credential = ""
 	if local.Validate() == nil {
 		t.Fatal("accepted local fixture without a node credential")
@@ -69,54 +57,29 @@ func TestOrigins(t *testing.T) {
 	if local.Validate() == nil {
 		t.Fatal("accepted remote plaintext fixture coordinator")
 	}
-	c.Gateway = "http://example.org:8080"
-	if c.Validate() == nil {
-		t.Fatal("accepted remote plaintext gateway")
-	}
-}
-
-func TestCodexTLSN(t *testing.T) {
-	c := Config{Coordinator: "https://example.org", Executor: ExecutorCodexTLSN, Verifier: "127.0.0.1:7047", Prover: "scarlett-prover", Profile: "p", StateDir: filepath.Join(t.TempDir(), "state"), InferenceTimeout: time.Second, MaxInputBytes: 1, MaxOutputTokens: 1}
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	c.Verifier = "chatgpt.com"
-	if c.Validate() == nil {
-		t.Fatal("accepted verifier without a port")
-	}
-	c.Verifier = "127.0.0.1:7047"
 	c.Executor = "other"
 	if c.Validate() == nil {
 		t.Fatal("accepted unknown executor")
 	}
-	local := Config{Coordinator: "http://host.docker.internal:8091", Executor: ExecutorCodexTLSN, Verifier: "verifier:7047", Prover: "scarlett-prover", Profile: "local-fixture", StateDir: filepath.Join(t.TempDir(), "state"), NodeID: "terra", Credential: "local-sim-terra-credential-not-a-wallet", LocalFixture: true, InferenceTimeout: time.Second, MaxInputBytes: 32, MaxOutputTokens: 128}
-	if err := local.Validate(); err != nil {
-		t.Fatalf("local TLSN fixture rejected: %v", err)
-	}
-	local.Verifier = "127.0.0.1:7047"
-	if local.Validate() == nil {
-		t.Fatal("accepted unpinned fixture verifier")
-	}
 }
 
 func TestIndependentProvenServices(t *testing.T) {
-	c := Config{Coordinator: "https://example.org", Executor: ExecutorServices, Services: []string{"x_read"}, XSession: filepath.Join(t.TempDir(), "synthetic-x.json"), Verifier: "127.0.0.1:7047", Prover: "scarlett-prover", Profile: "p", StateDir: filepath.Join(t.TempDir(), "state"), InferenceTimeout: time.Second, MaxInputBytes: 1024, MaxOutputTokens: 128, CodexConcurrency: 1, XConcurrency: 1}
-	if e := c.Validate(); e != nil {
-		t.Fatal("X-only requires unused gateway or Codex", e)
-	}
-	c.Services = []string{"codex", "x_read"}
-	c.CodexHome = filepath.Join(t.TempDir(), "synthetic-codex")
+	c := Config{Coordinator: "https://example.org", Executor: ExecutorServices, Services: []string{"x_read"}, XSession: filepath.Join(t.TempDir(), "synthetic-x.json"), Verifier: "127.0.0.1:7047", Prover: "scarlett-prover", Profile: "p", StateDir: filepath.Join(t.TempDir(), "state"), InferenceTimeout: time.Second, MaxInputBytes: 1024, XConcurrency: 1, WebConcurrency: 4}
 	if e := c.Validate(); e != nil {
 		t.Fatal(e)
 	}
-	for _, services := range [][]string{nil, {"codex", "codex"}, {"x"}, {"unrestricted"}, {"codex", "x_read", "other"}} {
+	c.Services = []string{"x_read", "web"}
+	if e := c.Validate(); e != nil {
+		t.Fatal(e)
+	}
+	for _, services := range [][]string{nil, {"x_read", "x_read"}, {"x"}, {"unrestricted"}, {"x_read", "web", "other"}, {"x_read", "reddit_read", "web", "extra"}} {
 		bad := c
 		bad.Services = services
 		if bad.Validate() == nil {
 			t.Fatal("accepted invalid services")
 		}
 	}
-	for _, change := range []func(*Config){func(c *Config) { c.XSession = "relative" }, func(c *Config) { c.CodexHome = "" }, func(c *Config) { c.XConcurrency = 33 }, func(c *Config) { c.XAccountConcurrency = -1 }, func(c *Config) { c.XAccountConcurrency = 33 }, func(c *Config) { c.CodexConcurrency = 0 }, func(c *Config) { c.LocalFixture = true }, func(c *Config) { c.Verifier = "https://arbitrary/path" }} {
+	for _, change := range []func(*Config){func(c *Config) { c.XSession = "relative" }, func(c *Config) { c.XSession = "" }, func(c *Config) { c.XConcurrency = 33 }, func(c *Config) { c.XAccountConcurrency = -1 }, func(c *Config) { c.XAccountConcurrency = 33 }, func(c *Config) { c.XConcurrency = 0 }, func(c *Config) { c.LocalFixture = true }, func(c *Config) { c.Verifier = "https://arbitrary/path" }} {
 		bad := c
 		change(&bad)
 		if bad.Validate() == nil {
@@ -126,7 +89,7 @@ func TestIndependentProvenServices(t *testing.T) {
 }
 
 func TestVerifierTLSConfiguration(t *testing.T) {
-	c := Config{Coordinator: "https://example.org", Executor: ExecutorCodexTLSN, Verifier: "verifier.example.org:7047", Prover: "scarlett-prover", Profile: "standard", StateDir: filepath.Join(t.TempDir(), "state"), InferenceTimeout: time.Second, MaxInputBytes: 1024, MaxOutputTokens: 20}
+	c := Config{Coordinator: "https://example.org", Executor: ExecutorServices, Services: []string{"web"}, WebConcurrency: 4, Verifier: "verifier.example.org:7047", Prover: "scarlett-prover", Profile: "standard", StateDir: filepath.Join(t.TempDir(), "state"), InferenceTimeout: time.Second, MaxInputBytes: 1024}
 	c.VerifierCA = filepath.Join(t.TempDir(), "public-test-ca.pem")
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
@@ -155,9 +118,7 @@ func TestVerifierTLSConfiguration(t *testing.T) {
 	}
 }
 
-// Relay is on unless the operator sets SCARLETT_X_RELAY=0; anything else,
-// including the old opt-in value and an unset variable, leaves it on.
-func TestKeyedRelayDefaultsOnWithExplicitOptOut(t *testing.T) {
+func TestKeyedRelayRejectsRetiredMPCToggle(t *testing.T) {
 	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
 	t.Setenv("SCARLETT_PROFILE", "synthetic")
 	t.Setenv("SCARLETT_EXECUTOR", ExecutorServices)
@@ -166,21 +127,18 @@ func TestKeyedRelayDefaultsOnWithExplicitOptOut(t *testing.T) {
 	t.Setenv("SCARLETT_PROVER", "scarlett-prover")
 	t.Setenv("SCARLETT_X_SESSION", filepath.Join(t.TempDir(), "synthetic-x.json"))
 	for _, tc := range []struct {
-		value string
-		set   bool
-		relay bool
-	}{{"", false, true}, {"1", true, true}, {"0", true, false}, {"false", true, false}, {"OFF", true, false}, {" no ", true, false}, {"yes", true, true}, {"", true, true}} {
+		value   string
+		set     bool
+		wantErr bool
+	}{{"", false, false}, {"1", true, false}, {"true", true, false}, {"on", true, false}, {"yes", true, false}, {"", true, false}, {"0", true, true}, {"false", true, true}, {"OFF", true, true}, {" no ", true, true}} {
 		if tc.set {
 			t.Setenv("SCARLETT_X_RELAY", tc.value)
 		} else {
 			os.Unsetenv("SCARLETT_X_RELAY")
 		}
-		c, err := Load()
-		if err != nil {
-			t.Fatalf("SCARLETT_X_RELAY=%q set=%v: %v", tc.value, tc.set, err)
-		}
-		if c.XRelay != tc.relay {
-			t.Fatalf("SCARLETT_X_RELAY=%q set=%v: relay %v, want %v", tc.value, tc.set, c.XRelay, tc.relay)
+		_, err := Load()
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("SCARLETT_X_RELAY=%q set=%v: err=%v wantErr=%v", tc.value, tc.set, err, tc.wantErr)
 		}
 	}
 }
@@ -208,9 +166,6 @@ func TestXPacingModeRequiresExplicitBoundedOptIn(t *testing.T) {
 	}
 }
 
-// The warm X client's background refresh interval defaults to zero (letting
-// worker.DefaultXRefresh apply) and takes 60 s to a day when set; anything
-// else is a configuration error.
 func TestXRefreshIntervalDefaultsAndBounds(t *testing.T) {
 	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
 	t.Setenv("SCARLETT_PROFILE", "synthetic")
@@ -240,20 +195,19 @@ func TestXRefreshIntervalDefaultsAndBounds(t *testing.T) {
 			t.Fatalf("SCARLETT_X_REFRESH_SECONDS=%q: %v, refresh %v, want %v", tc.value, err, c.XRefresh, tc.want)
 		}
 	}
-	// Outside services mode the field stays zero and the worker default applies.
 	os.Unsetenv("SCARLETT_X_REFRESH_SECONDS")
-	t.Setenv("SCARLETT_EXECUTOR", ExecutorGateway)
-	t.Setenv("SCARLETT_GATEWAY", "http://127.0.0.1:8080")
-	os.Unsetenv("SCARLETT_SERVICES")
-	if c, err := Load(); err != nil || c.XRefresh != 0 {
-		t.Fatal("refresh interval set outside services mode", err, c.XRefresh)
+	t.Setenv("SCARLETT_EXECUTOR", "other")
+	if _, err := Load(); err == nil {
+		t.Fatal("accepted unsupported executor")
 	}
 }
 
 func TestJournalCapacityEnvironment(t *testing.T) {
 	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
 	t.Setenv("SCARLETT_PROFILE", "synthetic")
-	t.Setenv("SCARLETT_GATEWAY", "http://127.0.0.1:8080")
+	t.Setenv("SCARLETT_SERVICES", "web")
+	t.Setenv("SCARLETT_VERIFIER", "127.0.0.1:7047")
+	t.Setenv("SCARLETT_PROVER", "scarlett-prover")
 	t.Setenv("SCARLETT_JOURNAL_MAX_RECORDS", "4096")
 	t.Setenv("SCARLETT_JOURNAL_MAX_RECORD_BYTES", "192000")
 	t.Setenv("SCARLETT_JOURNAL_MAX_TOTAL_BYTES", "268435456")
@@ -279,28 +233,6 @@ func TestJournalCapacityEnvironment(t *testing.T) {
 			}
 		}
 		t.Setenv(name, good)
-	}
-}
-
-func TestManagedCodexRootIsExplicitServicesOptIn(t *testing.T) {
-	c := Config{Prover: "scarlett-prover", Profile: "synthetic", Coordinator: "https://example.org", Executor: ExecutorServices, Services: []string{"codex"}, AccountsFile: filepath.Join(t.TempDir(), "accounts.json"), StateDir: filepath.Join(t.TempDir(), "state"), CodexConcurrency: 1, XConcurrency: 1, InferenceTimeout: time.Second, MaxInputBytes: 1, MaxOutputTokens: 1, Verifier: "example.org:7047"}
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	c.CodexManagedRoot = filepath.Join(t.TempDir(), "managed")
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	for _, root := range []string{"relative", c.CodexManagedRoot + string(filepath.Separator) + "..", c.CodexManagedRoot + "\n"} {
-		copy := c
-		copy.CodexManagedRoot = root
-		if copy.Validate() == nil {
-			t.Fatal("invalid managedroot accepted")
-		}
-	}
-	c.Executor = ExecutorCodex
-	if c.Validate() == nil {
-		t.Fatal("managed renewal allowed outside services pool")
 	}
 }
 
@@ -387,7 +319,7 @@ func TestRedditProxySOCKS5AssignsStickyAccounts(t *testing.T) {
 }
 
 func TestWebshareGlobalNumberedAndRotatingStickyPinning(t *testing.T) {
-	// Global numbered SOCKS5.
+
 	globalSOCKS, err := parseXProxy("socks5://user-1:pass@p.webshare.io:1080")
 	if err != nil {
 		t.Fatal(err)
@@ -403,7 +335,6 @@ func TestWebshareGlobalNumberedAndRotatingStickyPinning(t *testing.T) {
 		t.Fatal("global numbered SOCKS5 custom account assignment not stable and distinct")
 	}
 
-	// Global -rotate on HTTP.
 	httpRotate, err := parseXProxy("http://user-rotate:pass@p.webshare.io:80")
 	if err != nil {
 		t.Fatal(err)
@@ -419,7 +350,6 @@ func TestWebshareGlobalNumberedAndRotatingStickyPinning(t *testing.T) {
 		t.Fatalf("HTTP global -rotate custom account not pinned deterministically: %s", customHTTPRotate)
 	}
 
-	// Country -rotate on SOCKS5 (and case-insensitive suffix).
 	socksCountryRotate, err := parseXProxy("socks5://user-us-rotate:pass@p.webshare.io:1080")
 	if err != nil {
 		t.Fatal(err)
@@ -437,7 +367,7 @@ func TestWebshareGlobalNumberedAndRotatingStickyPinning(t *testing.T) {
 	if u, _ := url.Parse(upperRotate.ForAccount("x03").URL()); u.User.Username() != "user-us-3" {
 		t.Fatalf("case-insensitive -ROTATE not pinned: %v", u)
 	}
-	// Reddit -rotate uses distinct prefix hashing for custom IDs and r01..r100 for numbered IDs.
+
 	if u, _ := url.Parse(socksCountryRotate.ForRedditAccount("r05").URL()); u.User.Username() != "user-us-5" {
 		t.Fatalf("Reddit country -rotate r05: got %v", u)
 	}
@@ -445,7 +375,6 @@ func TestWebshareGlobalNumberedAndRotatingStickyPinning(t *testing.T) {
 		t.Fatal("X and Reddit -rotate custom hash collided for identical account ID")
 	}
 
-	// Non-Webshare proxies with -rotate or numbered suffixes stay unchanged.
 	nonWebshare, err := parseXProxy("http://user-rotate:pass@proxy.example:8080")
 	if err != nil {
 		t.Fatal(err)
@@ -469,13 +398,13 @@ func TestWebServiceConfiguration(t *testing.T) {
 	t.Setenv("SCARLETT_VERIFIER", "127.0.0.1:7047")
 	t.Setenv("SCARLETT_PROVER", "scarlett-prover")
 	t.Setenv("SCARLETT_X_SESSION", filepath.Join(t.TempDir(), "synthetic-x.json"))
-	// Web alone needs no credential path at all.
+
 	t.Setenv("SCARLETT_SERVICES", "web")
 	c, err := Load()
 	if err != nil || !c.Enabled("web") || c.Enabled("x_read") || c.WebConcurrency != 4 || c.WebEgressProxy != nil || c.WebEgress() != "direct" {
 		t.Fatal("web-only node", err, c.WebConcurrency)
 	}
-	for services, ok := range map[string]bool{"codex,x_read,web": true, "codex,x_read,reddit_read": true, "codex,x_read,reddit_read,web": true, "reddit_read": true, "x_read,web": true, "web,web": false, "web,browser": false, "codex,x_read,web,web": false, "": false} {
+	for services, ok := range map[string]bool{"x_read,reddit_read,web": true, "x_read,reddit_read": true, "reddit_read": true, "x_read,web": true, "web,web": false, "web,browser": false, "x_read,web,web": false, "": false} {
 		t.Setenv("SCARLETT_SERVICES", services)
 		if _, err := Load(); (err == nil) != ok {
 			t.Errorf("SCARLETT_SERVICES=%q: %v", services, err)
@@ -524,18 +453,13 @@ func TestWebServiceConfiguration(t *testing.T) {
 			t.Errorf("error repeats the value: %v", err)
 		}
 	}
-	// The proxy belongs to the services executor only.
 	t.Setenv("SCARLETT_WEB_EGRESS_PROXY", "http://proxy.example:8080")
-	t.Setenv("SCARLETT_EXECUTOR", ExecutorGateway)
-	t.Setenv("SCARLETT_GATEWAY", "http://127.0.0.1:8080")
-	os.Unsetenv("SCARLETT_SERVICES")
+	t.Setenv("SCARLETT_EXECUTOR", "other")
 	if _, err := Load(); err == nil {
-		t.Fatal("egress proxy accepted outside services mode")
+		t.Fatal("egress proxy accepted with invalid executor")
 	}
 }
 
-// SCARLETT_WEB_CONCURRENCY is 1-32 or auto. Unset it stays the fixed 4;
-// auto is the adaptive limit, whose ceiling becomes the web slot count.
 func TestWebConcurrencyAuto(t *testing.T) {
 	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
 	t.Setenv("SCARLETT_PROFILE", "synthetic")
@@ -570,8 +494,7 @@ func TestWebConcurrencyAuto(t *testing.T) {
 			t.Errorf("SCARLETT_WEB_CONCURRENCY=%q accepted", value)
 		}
 	}
-	// The browser stays within web capacity: at most the ceiling at load,
-	// and the live limit at runtime (the service pool caps it).
+
 	t.Setenv("SCARLETT_WEB_CONCURRENCY", "auto")
 	t.Setenv("SCARLETT_WEB_BROWSER", "on")
 	t.Setenv("SCARLETT_WEB_BROWSER_CONCURRENCY", "4")
@@ -580,7 +503,7 @@ func TestWebConcurrencyAuto(t *testing.T) {
 	}
 	os.Unsetenv("SCARLETT_WEB_BROWSER")
 	os.Unsetenv("SCARLETT_WEB_BROWSER_CONCURRENCY")
-	// auto with any other ceiling is not a configuration Load makes.
+
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -592,14 +515,6 @@ func TestWebConcurrencyAuto(t *testing.T) {
 	c.WebConcurrency, c.WebConcurrencyAuto = 8, false
 	if c.Validate() != nil {
 		t.Fatal("fixed 8 refused")
-	}
-	// Like every service setting, auto belongs to the services executor:
-	// elsewhere the variable is not read.
-	t.Setenv("SCARLETT_EXECUTOR", ExecutorGateway)
-	t.Setenv("SCARLETT_SERVICES", "")
-	t.Setenv("SCARLETT_GATEWAY", "http://127.0.0.1:8088")
-	if c, err := Load(); err != nil || c.WebConcurrencyAuto || c.WebConcurrency != 0 {
-		t.Fatal("gateway node", err, c.WebConcurrencyAuto, c.WebConcurrency)
 	}
 }
 
@@ -634,7 +549,7 @@ func TestWebBrowserConfiguration(t *testing.T) {
 	if _, err := load("darwin"); err == nil {
 		t.Fatal("SCARLETT_WEB_BROWSER=maybe accepted")
 	}
-	// The browser needs web: without it the tier is off.
+
 	t.Setenv("SCARLETT_WEB_BROWSER", "on")
 	if c := (Config{Services: []string{"x_read"}}); c.loadWebBrowser("darwin") != nil || c.WebBrowser {
 		t.Fatal("browser on without web")
@@ -663,8 +578,6 @@ func TestWebBrowserConfiguration(t *testing.T) {
 	}
 	os.Unsetenv("SCARLETT_WEB_BROWSER_IDLE_SECONDS")
 
-	// Through Load: on this host's default, never above web concurrency, and
-	// only with the services executor.
 	t.Setenv("SCARLETT_COORDINATOR", "https://example.org")
 	t.Setenv("SCARLETT_PROFILE", "synthetic")
 	t.Setenv("SCARLETT_EXECUTOR", ExecutorServices)
@@ -685,9 +598,7 @@ func TestWebBrowserConfiguration(t *testing.T) {
 	if c, err := Load(); err != nil || !c.WebBrowser || c.WebBrowserConcurrency != 2 {
 		t.Fatal("browser concurrency at web concurrency", err)
 	}
-	// Up to 16 browser pages, each inside web capacity: the cloud supplier
-	// stages 4, 8 (web 16) and 16 (web 24 or 32). 17 is refused even with web
-	// room for it, and so is a browser larger than web.
+
 	for _, tc := range []struct {
 		web, browser string
 		ok           bool
@@ -706,7 +617,7 @@ func TestWebBrowserConfiguration(t *testing.T) {
 			t.Errorf("web %s, browser %s: loaded %d of %d", tc.web, tc.browser, c.WebBrowserConcurrency, c.WebConcurrency)
 		}
 	}
-	// Validate holds the same bounds for a Config built in code.
+
 	t.Setenv("SCARLETT_WEB_CONCURRENCY", "32")
 	t.Setenv("SCARLETT_WEB_BROWSER_CONCURRENCY", "16")
 	c, err = Load()
@@ -730,15 +641,8 @@ func TestWebBrowserConfiguration(t *testing.T) {
 	if c, err := Load(); err != nil || c.WebBrowser {
 		t.Fatal("browser off ignores its concurrency", err)
 	}
-	t.Setenv("SCARLETT_EXECUTOR", ExecutorGateway)
-	t.Setenv("SCARLETT_SERVICES", "")
-	t.Setenv("SCARLETT_GATEWAY", "http://127.0.0.1:8088")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SCARLETT_WEB_BROWSER") {
-		t.Fatal("browser settings accepted without the services executor", err)
-	}
-	os.Unsetenv("SCARLETT_WEB_BROWSER")
-	os.Unsetenv("SCARLETT_WEB_BROWSER_CONCURRENCY")
-	if _, err := Load(); err != nil {
-		t.Fatal("gateway node", err)
+	t.Setenv("SCARLETT_EXECUTOR", "other")
+	if _, err := Load(); err == nil {
+		t.Fatal("browser settings accepted without the services executor")
 	}
 }

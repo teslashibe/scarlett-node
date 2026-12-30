@@ -14,9 +14,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// receipt is a terminal record shaped like a finished X read: account binding,
-// report digest and three proof traffic samples. Its lease deadline is 75
-// seconds after acknowledged.
 func receipt(i int, acknowledged time.Time) Record {
 	sent, received := uint64(106689), uint64(100322)
 	r := Record{ProviderAccountID: "browser-firefox", ProviderService: "x_read", JobID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Attempt: fmt.Sprintf("00000000-0000-4000-9000-%012d", i), Fence: fmt.Sprintf("00000000-0000-4000-a000-%012d", i), State: "terminal", Kind: "proven", Deadline: acknowledged.Add(75 * time.Second).UTC(), UpdatedAt: acknowledged.UTC()}
@@ -29,8 +26,6 @@ func receipt(i int, acknowledged time.Time) Record {
 	return r
 }
 
-// seed writes records as an earlier process left them. Unix fixtures skip the
-// journal's fsyncs; Windows privacy needs the journal's own protected writes.
 func seed(t *testing.T, dir string, records ...Record) {
 	t.Helper()
 	if err := localfs.EnsureDir(dir); err != nil {
@@ -65,7 +60,6 @@ func exists(t *testing.T, dir string, r Record) bool {
 	return err == nil
 }
 
-// diskBytes is what the journal's record files occupy.
 func diskBytes(t *testing.T, dir string) (int, int64) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -112,7 +106,7 @@ func TestFinishedReceiptsNeverBlockAdmission(t *testing.T) {
 	limits := Limits{MaxRecords: 2, MaxRecordBytes: maxRecordBytes, MaxTotalBytes: 2 * maxRecordBytes}
 	j := openLimits(t, dir, limits)
 	var finished []Record
-	// Five times the live ceiling, each attempt finishing before the next.
+
 	for i := range 5 * limits.MaxRecords {
 		r := fixture()
 		r.JobID = fmt.Sprintf("finished-%d", i)
@@ -131,7 +125,7 @@ func TestFinishedReceiptsNeverBlockAdmission(t *testing.T) {
 	if c := capacityOf(t, j); c.Records != 0 || c.Bytes != 0 || c.ReservedBytes != 0 || c.TerminalRecords != len(finished) || c.AvailableRecords != limits.MaxRecords {
 		t.Fatalf("finished receipts consumed admission: %+v", c)
 	}
-	// Every receipt still refuses its own replay, including after a restart.
+
 	j.Close()
 	j = openLimits(t, dir, limits)
 	for _, r := range finished {
@@ -144,7 +138,7 @@ func TestFinishedReceiptsNeverBlockAdmission(t *testing.T) {
 			t.Fatal("receipt identity conflict not detected", r.JobID, err)
 		}
 	}
-	// Live work alone fills admission.
+
 	for _, id := range []string{"live-a", "live-b"} {
 		r := fixture()
 		r.JobID = id
@@ -215,7 +209,7 @@ func TestCapacityCountsLiveStatesOnly(t *testing.T) {
 			t.Fatal("terminal record pending", r.JobID)
 		}
 	}
-	// The accounting kept while writing matches a fresh read of the files.
+
 	j.Close()
 	j = openLimits(t, dir, limits)
 	if c := capacityOf(t, j); c != want {
@@ -223,9 +217,6 @@ func TestCapacityCountsLiveStatesOnly(t *testing.T) {
 	}
 }
 
-// An upgrade finds the journal a day of work left: 1,024 finished receipts,
-// as many as the old accounting allowed, all inside Retention. The new
-// accounting admits the full live ceiling at once and keeps every receipt.
 func TestDayOfReceiptsLeavesAdmissionOpenAfterUpgrade(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "attempts")
 	now := time.Now()
@@ -234,7 +225,7 @@ func TestDayOfReceiptsLeavesAdmissionOpenAfterUpgrade(t *testing.T) {
 		r := receipt(i, now.Add(-10*time.Hour).Add(time.Duration(i)*35*time.Second))
 		switch {
 		case i == 0:
-			// A local refusal before acceptance: no report or traffic.
+
 			r.Kind, r.SubmissionSHA256, r.ProofTraffic = "", "", nil
 		case i%16 == 0:
 			r.Kind = "fail"
@@ -277,10 +268,10 @@ func TestTerminalPruningTakesOnlyOldReceiptsOldestFirst(t *testing.T) {
 	for i := range 3 {
 		recent = append(recent, receipt(10+i, now.Add(-time.Duration(15-5*i)*time.Minute)))
 	}
-	// Acknowledged hours ago, but its lease could still run for 20 minutes.
+
 	longLease := receipt(20, now.Add(-5*time.Hour))
 	longLease.Deadline = now.Add(20 * time.Minute).UTC()
-	// Unfinished attempts are never pruned, however old.
+
 	stale := receipt(30, now.Add(-30*time.Hour))
 	stale.State, stale.Kind, stale.SubmissionSHA256, stale.ProofTraffic = "started", "", "", nil
 	unsent := receipt(31, now.Add(-2*time.Hour))
@@ -290,7 +281,6 @@ func TestTerminalPruningTakesOnlyOldReceiptsOldestFirst(t *testing.T) {
 	all := append(append(append([]Record{}, old...), recent...), longLease, stale, unsent)
 	seed(t, dir, all...)
 
-	// Ten receipts against a limit of eight: opening prunes to seven.
 	limits := Limits{MaxRecords: 4, MaxRecordBytes: maxRecordBytes, MaxTotalBytes: 256 << 20, MaxTerminalRecords: 8}
 	j := openLimits(t, dir, limits)
 	for i, r := range old {
@@ -341,7 +331,7 @@ func TestRecentReceiptsFillingTerminalStorageWaitToAge(t *testing.T) {
 			t.Fatal("removed a receipt within MinRetention", r.JobID)
 		}
 	}
-	// An hour later the oldest is pruned and admission opens again.
+
 	if err := j.Purge(now.Add(MinRetention + time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +353,7 @@ func TestTerminalByteLimitPrunesOldestReceipts(t *testing.T) {
 	seed(t, dir, receipts...)
 	limits := Limits{MaxRecords: 4, MaxRecordBytes: maxRecordBytes, MaxTotalBytes: 256 << 20, MaxTerminalBytes: maxRecordBytes}
 	j := openLimits(t, dir, limits)
-	// Opening makes room below the limit; a purge trims to seven eighths.
+
 	for _, keep := range []int64{limits.MaxTerminalBytes - 1, limits.MaxTerminalBytes - limits.MaxTerminalBytes/8} {
 		c := capacityOf(t, j)
 		if c.TerminalBytes > keep || c.TerminalBytes+encodedSize(t, receipt(0, now)) <= keep || c.AvailableRecords != limits.MaxRecords {
@@ -384,7 +374,6 @@ func TestTerminalByteLimitPrunesOldestReceipts(t *testing.T) {
 	}
 }
 
-// encodedSize bounds a fixture receipt's file size from above.
 func encodedSize(t *testing.T, r Record) int64 {
 	t.Helper()
 	raw, err := json.Marshal(r)
@@ -425,18 +414,11 @@ func TestFailedWriteRereadsJournalBeforeAccounting(t *testing.T) {
 	}
 }
 
-// A node finishing 50,000 attempts a day holds about that many receipts at
-// once. Opening them admits the full live ceiling, a smaller terminal limit
-// prunes only the oldest, and a further day of purges removes each receipt
-// once it reaches Retention, while admission stays open and the files stay
-// within the journal's bounds throughout.
 func TestHighThroughputReceiptsStayBoundedAndAdmitting(t *testing.T) {
 	if testing.Short() {
 		t.Skip("writes a day of receipts")
 	}
-	// CI runs the full day on Linux. Creating and removing a file costs a
-	// millisecond or more on desktop filesystems, and private Windows fixtures
-	// need the journal's synced writes, so those run a smaller day.
+
 	perDay := 50000
 	switch runtime.GOOS {
 	case "linux":
@@ -495,7 +477,6 @@ func TestHighThroughputReceiptsStayBoundedAndAdmitting(t *testing.T) {
 	}
 	j.Close()
 
-	// Terminal storage smaller than a day of receipts.
 	limited := DefaultLimits()
 	limited.MaxTerminalRecords = perDay * 4 / 5
 	j = openLimits(t, dir, limited)
@@ -522,7 +503,6 @@ func TestHighThroughputReceiptsStayBoundedAndAdmitting(t *testing.T) {
 	}
 	j.Close()
 
-	// The next day, purged hourly.
 	j = openLimits(t, dir, DefaultLimits())
 	for hour := 1; hour <= 25; hour++ {
 		at := now.Add(time.Duration(hour) * time.Hour)

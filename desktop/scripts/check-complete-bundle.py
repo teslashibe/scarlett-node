@@ -37,16 +37,11 @@ for item in metadata['sidecars']:
     assert file.stat().st_size == item['bytes']
     assert hashlib.sha256(file.read_bytes()).hexdigest() == item['sha256']
 
-# The web browser runtime: extraction with every hash checked, the helper's
-# self-check (imports and the exact browser option set) and the Playwright
-# driver on the bundled x-login Node, in a disposable state directory. The
-# browser itself is never downloaded here.
 web_platform = {'aarch64-apple-darwin': 'darwin-arm64', 'x86_64-apple-darwin': 'darwin-amd64', 'x86_64-pc-windows-msvc': 'windows-amd64'}[metadata['target']]
 assert (runtime / ('web-runtime-' + web_platform + '.tar.gz')).is_file() and (runtime / 'web-runtime.json').is_file(), 'Web runtime must accompany the node'
 assert json.loads((runtime / 'web-runtime.json').read_text())['platform'] == web_platform
 with tempfile.TemporaryDirectory(prefix='scarlett-web-runtime-check-') as temporary:
     env = {k: os.environ[k] for k in ('SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'PATH') if k in os.environ}
-    # A missing state directory is created private by the node itself.
     env.update(HOME=temporary, USERPROFILE=temporary, SCARLETT_STATE_DIR=str(Path(temporary) / 'state'))
     out = subprocess.check_output([str(binaries / ('scarlett-node' + suffix)), 'web-runtime', 'check', '--resources', str(runtime)],
         cwd=temporary, env=env, timeout=120, text=True, stdin=subprocess.DEVNULL)
@@ -60,22 +55,17 @@ if os.name == 'nt':
 
 with tempfile.TemporaryDirectory(prefix='scarlett-bundle-smoke-') as temporary:
     home = Path(temporary)
-    (home / 'codex').mkdir(mode=0o700)
     (home / 'claude').mkdir(mode=0o700)
     env = {k: os.environ[k] for k in ('SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'PATH') if k in os.environ}
-    env.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / 'codex'), CLAUDE_CONFIG_DIR=str(home / 'claude'))
-    versions = [('codex', runtime / 'codex' / 'bin' / ('codex' + suffix), 'codex-cli 0.159.2'), ('claude', runtime / 'claude' / ('claude' + suffix), '2.1.286 (Claude Code)')]
-    for name, file, expected in versions:
-        assert subprocess.check_output([str(file), '--version'], cwd=home, env=env, timeout=15, text=True).strip() == expected
+    env.update(HOME=str(home), USERPROFILE=str(home), CLAUDE_CONFIG_DIR=str(home / 'claude'))
+    claude_exe = runtime / 'claude' / ('claude' + suffix)
+    assert subprocess.check_output([str(claude_exe), '--version'], cwd=home, env=env, timeout=15, text=True).strip() == '2.1.286 (Claude Code)'
     token = os.urandom(32).hex()
     with socket.socket() as reservation:
         reservation.bind(('127.0.0.1', 0))
         port = reservation.getsockname()[1]
-    env.update(GATEWAY_BEARER_SECRET=token, GATEWAY_PROVIDERS='codex,claude',
-        CODEX_AUTH_PATH=str(home / 'codex' / 'auth.json'), CODEX_CLIENTS='',
-        CODEX_PROFILE_PATH=str(runtime / 'codex_profile.json'), CODEX_SCAFFOLD_PATH=str(runtime / 'codex_scaffold.json'),
-        CODEX_USAGE_HISTORY_PATH=str(home / 'usage.json'),
-        CLAUDE_EXECUTABLE=str(runtime / 'claude' / ('claude' + suffix)), CLAUDE_RUN_DIR=str(home / 'claude-runs'))
+    env.update(GATEWAY_BEARER_SECRET=token, GATEWAY_PROVIDERS='claude',
+        CLAUDE_EXECUTABLE=str(claude_exe), CLAUDE_RUN_DIR=str(home / 'claude-runs'))
     process = subprocess.Popen([str(binaries / ('open-agent-api' + suffix)), '--host', '127.0.0.1', '--port', str(port)], cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def request(path, authorized=False):
         client = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
@@ -103,7 +93,6 @@ with tempfile.TemporaryDirectory(prefix='scarlett-bundle-smoke-') as temporary:
         models = json.loads(body)['data']
         assert all(x['owned_by'] == 'open-agent-api' for x in models)
         ids = {x['id'] for x in models}
-        assert 'gpt-6.1-sol' in ids
         assert any(x.startswith('claude-') for x in ids)
         model_count = len(models)
     finally:

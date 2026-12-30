@@ -1,37 +1,18 @@
 {
-  "version": "node-v2",
-  "service_type": "x_read",
-  "job_id": "synthetic-x",
-  "signed_job_id": "synthetic-commitment",
-  "profile": "standard",
-  "model_id": "",
-  "prompt": "",
-  "max_input_tokens": 0,
-  "max_output_tokens": 0,
-  "input_sha256": "a5d3311f0f2fcaf11f537a13dab059a13f126864c62a148c4c245004a7705f3c",
   "attempt": "1",
   "fence": "f1",
+  "input_sha256": "a5d3311f0f2fcaf11f537a13dab059a13f126864c62a148c4c245004a7705f3c",
+  "job_id": "synthetic-x",
   "lease_deadline": "2100-01-01T00:00:00Z",
+  "profile": "standard",
+  "service_type": "x_read",
   "settlement_deadline": "2100-01-01T00:01:00Z",
+  "signed_job_id": "synthetic-commitment",
   "verifier_token": "abababababababababababababababababababababababababababababababab",
-  "x_request": {
-    "operation": "search",
-    "query": "bitcoin",
-    "count": 20,
-    "pages": 1
-  },
+  "version": "node-v2",
   "x_payload": {
-    "type": "x.read",
     "exchanges": [
       {
-        "operation": "SearchTimeline",
-        "query_id": "R0u1RWRf748KzyGBXvOYRA",
-        "variables": {
-          "count": 20,
-          "product": "Latest",
-          "querySource": "typed_query",
-          "rawQuery": "bitcoin"
-        },
         "features": {
           "articles_preview_enabled": true,
           "c9s_tweet_anatomy_moderator_badge_enabled": true,
@@ -74,9 +55,26 @@
           "tweet_with_visibility_results_prefer_gql_media_interstitial_enabled": true,
           "verified_phone_label_enabled": false,
           "view_counts_everywhere_api_enabled": true
+        },
+        "operation": "SearchTimeline",
+        "query_id": "R0u1RWRf748KzyGBXvOYRA",
+        "variables": {
+          "count": 20,
+          "product": "Latest",
+          "querySource": "typed_query",
+          "rawQuery": "bitcoin"
         }
       }
     ],
-    "max_attempts": 1
+    "max_attempts": 1,
+    "proof_mode": "relay",
+    "proof_policy": "x-relay-v1",
+    "type": "x.read"
+  },
+  "x_request": {
+    "count": 20,
+    "operation": "search",
+    "pages": 1,
+    "query": "bitcoin"
   }
 }

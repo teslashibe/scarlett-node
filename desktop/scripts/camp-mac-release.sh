@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# Camp native macOS release builder and signer.
-#
-# Builds the reviewed complete native runtime, builds the unsigned Tauri .app,
-# imports the pinned self-signed-stable PKCS#12 identity into a temporary
-# keychain (deleted in an EXIT trap and verified absent from the user keychain
-# search list), signs the .app and .dmg, runs the DMG smoke check, and builds
-# and tests the headless macOS bundle.
-#
-# Required environment:
-#   RELEASE_VERSION          Desktop version matching tauri.conf.json
-#   RELEASE_PLATFORM         darwin-arm64 or darwin-amd64
-#   SCARLETT_MAC_P12_PATH    Path to PKCS#12 file (or SCARLETT_MAC_P12_BASE64)
-#   SCARLETT_MAC_P12_PASSWORD Password for the PKCS#12 identity (never printed)
-#   OUTPUT_DIR               Absolute directory to receive signed-<platform>/ and headless-<platform>/
 set -euo pipefail
 
 : "${RELEASE_VERSION:?RELEASE_VERSION is required}"
@@ -51,7 +37,6 @@ remove_keychain() {
     security delete-keychain "$KEYCHAIN"
   fi
   rm -rf "$SIGNING_DIR"
-  # Read the list first: grep -q in a pipeline under pipefail can mask a match.
   local search_list
   search_list="$(security list-keychains -d user)"
   if grep -qF -- "$KEYCHAIN" <<< "$search_list"; then
@@ -102,7 +87,6 @@ SCARLETT_MAC_KEYCHAIN="$KEYCHAIN" \
   python3 desktop/scripts/sign-macos-bundle.py "$WORK/release/Scarlett Node.app" "$DMG_PATH"
 cp "$WORK/release/Scarlett Node.app/Contents/Resources/runtime/COMPONENTS.json" "$SIGNED_DIR/COMPONENTS.json"
 
-# Remove the temporary keychain before running smoke checks or headless builds.
 remove_keychain
 
 if [[ "${SCARLETT_SKIP_DMG_SMOKE:-0}" != "1" ]]; then

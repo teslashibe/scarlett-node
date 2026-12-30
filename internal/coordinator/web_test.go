@@ -16,7 +16,6 @@ import (
 	yaml "go.yaml.in/yaml/v2"
 )
 
-// webPayloadA2 is the exact verifier payload of contract §A.2.
 const webPayloadA2 = `{"type":"web.fetch","proof_mode":"relay","proof_policy":"web-relay-v1","url":"https://example.com/","max_redirects":5,"max_response_bytes":67108864,"headers":[{"name":"user-agent","value":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"},{"name":"accept","value":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},{"name":"accept-language","value":"en-US,en;q=0.9"}]}`
 
 func readLeaseFixture(t *testing.T, name string) Lease {
@@ -32,9 +31,6 @@ func readLeaseFixture(t *testing.T, name string) Lease {
 	return l
 }
 
-// The web fixtures carry the A.2 payload byte for byte, and their digests are
-// what the app computes: input over Go's encoding of web_request, request over
-// the sorted-key canonical payload.
 func TestWebLeaseFixturesBindTheExactPayload(t *testing.T) {
 	for _, name := range []string{"lease-web-offer.json", "lease-web.json"} {
 		l := readLeaseFixture(t, name)
@@ -45,7 +41,7 @@ func TestWebLeaseFixturesBindTheExactPayload(t *testing.T) {
 		if sum := sha256.Sum256(request); hex.EncodeToString(sum[:]) != l.InputSHA256 || l.InputSHA256 != "7afc6139ad4118976d0b226e279ab1a668e2d73009b84043efefe4e98c89d0ab" {
 			t.Fatalf("%s: input digest", name)
 		}
-		if l.RequestSHA256 != "d4362de8c9e08295b9a777f758e8f9833a4257b30b689c391d609c0e4a7c610c" || l.ModelID != "" || l.Prompt != "" || l.XRequest != nil || len(l.XPayload) != 0 || len(l.CodexPayload) != 0 {
+		if l.RequestSHA256 != "d4362de8c9e08295b9a777f758e8f9833a4257b30b689c391d609c0e4a7c610c" || l.XRequest != nil || len(l.XPayload) != 0 {
 			t.Fatalf("%s: unexpected shape", name)
 		}
 		if (name == "lease-web.json") != (l.VerifierToken != "") {
@@ -73,8 +69,6 @@ func TestValidOfferAcceptsWeb(t *testing.T) {
 	}
 }
 
-// No schema validator ships with the node, so the spec's web additions are
-// checked structurally: a typo in an enum would otherwise only surface in the app.
 func TestOpenAPIDescribesWeb(t *testing.T) {
 	raw, err := os.ReadFile("../../api/node-v1.openapi.yaml")
 	if err != nil {
@@ -111,20 +105,20 @@ func TestOpenAPIDescribesWeb(t *testing.T) {
 		return out
 	}
 	schemas := get(spec["components"], "schemas")
-	if get(schemas, "Heartbeat", "properties", "capacity", "maximum") != 128 || get(schemas, "Heartbeat", "properties", "services", "maxItems") != 4 {
+	if get(schemas, "Heartbeat", "properties", "capacity", "maximum") != 128 || get(schemas, "Heartbeat", "properties", "services", "maxItems") != 3 {
 		t.Fatal("heartbeat limits")
 	}
-	if !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "kind", "enum")), []string{"codex", "x_read", "reddit_read", "web"}) || !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "egress", "enum")), []string{"direct", "proxy"}) {
+	if !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "kind", "enum")), []string{"x_read", "reddit_read", "web"}) || !slices.Equal(strs(get(schemas, "ServiceHealth", "properties", "egress", "enum")), []string{"direct", "proxy"}) {
 		t.Fatal("service kinds or egress")
 	}
 	if !slices.Contains(strs(get(schemas, "Lease", "properties", "service_type", "enum")), "web") || get(schemas, "Lease", "properties", "web_request", "$ref") != "#/components/schemas/WebRequest" || get(schemas, "Lease", "properties", "web_payload", "$ref") != "#/components/schemas/WebPayload" {
 		t.Fatal("lease web fields")
 	}
-	branch := get(schemas, "Lease", "oneOf", 3)
-	if !slices.Equal(strs(get(branch, "required")), []string{"service_type", "web_request", "web_payload"}) || !slices.Equal(strs(get(branch, "properties", "service_type", "enum")), []string{"web"}) || get(branch, "properties", "max_output_tokens", "maximum") != 0 {
+	branch := get(schemas, "Lease", "oneOf", 2)
+	if !slices.Equal(strs(get(branch, "required")), []string{"service_type", "web_request", "web_payload"}) || !slices.Equal(strs(get(branch, "properties", "service_type", "enum")), []string{"web"}) {
 		t.Fatal("lease web branch")
 	}
-	redditBranch := get(schemas, "Lease", "oneOf", 2)
+	redditBranch := get(schemas, "Lease", "oneOf", 1)
 	if !slices.Equal(strs(get(redditBranch, "required")), []string{"service_type", "reddit_request", "reddit_payload"}) || !slices.Equal(strs(get(redditBranch, "properties", "service_type", "enum")), []string{"reddit_read"}) {
 		t.Fatal("lease Reddit branch")
 	}
@@ -150,7 +144,7 @@ func TestOpenAPIDescribesWeb(t *testing.T) {
 			t.Fatal("missing failure code", code)
 		}
 	}
-	// Every fixture field is a field the spec names.
+
 	var heartbeat map[string]any
 	fixture, _ := os.ReadFile("../../api/fixtures/heartbeat-web.json")
 	if err := json.Unmarshal(fixture, &heartbeat); err != nil {
@@ -166,8 +160,6 @@ func TestOpenAPIDescribesWeb(t *testing.T) {
 	}
 }
 
-// webBrowserPayloadB2 is the exact web-browser-v1 verifier payload of
-// contract §B.2.
 const webBrowserPayloadB2 = `{"type":"web.fetch","proof_mode":"relay","proof_policy":"web-browser-v1","url":"https://example.com/","max_redirects":5,"max_response_bytes":67108864,"headers":[{"name":"accept","value":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},{"name":"accept-language","value":"en-US,en;q=0.9"}],"node_headers":["user-agent","cookie"]}`
 
 func TestWebBrowserFixturesBindTheExactPayload(t *testing.T) {
@@ -185,8 +177,7 @@ func TestWebBrowserFixturesBindTheExactPayload(t *testing.T) {
 			t.Fatalf("%s: request digest or token", name)
 		}
 	}
-	// The pre-warm hint sits outside web_request: the hinted offer has the
-	// plain relay offer's terms and digests.
+
 	plain, hinted := readLeaseFixture(t, "lease-web-offer.json"), readLeaseFixture(t, "lease-web-prewarm-offer.json")
 	if !hinted.WebPrewarmBrowser || hinted.InputSHA256 != plain.InputSHA256 || hinted.RequestSHA256 != plain.RequestSHA256 || !bytes.Equal(hinted.WebPayload, plain.WebPayload) {
 		t.Fatal("pre-warm offer changed the job")
@@ -197,7 +188,7 @@ func TestWebBrowserFixturesBindTheExactPayload(t *testing.T) {
 	if !bytes.Equal(a, b) {
 		t.Fatal("pre-warm offer differs beyond the hint")
 	}
-	// A relay lease marshals exactly as before the browser fields existed.
+
 	relay, _ := json.Marshal(readLeaseFixture(t, "lease-web.json").WebRequest)
 	if string(relay) != `{"operation":"scrape","url":"https://example.com/"}` {
 		t.Fatal("relay web_request bytes changed", string(relay))
@@ -207,7 +198,7 @@ func TestWebBrowserFixturesBindTheExactPayload(t *testing.T) {
 	}
 	var heartbeat Heartbeat
 	raw, _ := os.ReadFile("../../api/fixtures/heartbeat-web-browser.json")
-	if err := json.Unmarshal(raw, &heartbeat); err != nil || heartbeat.Services[2].Browser == nil || !reflect.DeepEqual(*heartbeat.Services[2].Browser, BrowserHealth{State: "ready", Capacity: 2, Version: "155.0.8059.39", KillBytes: 16 << 30, Solvers: []string{"capmonster", "capsolver"}}) || heartbeat.Services[2].Browser.Capacity > heartbeat.Services[2].Capacity {
+	if err := json.Unmarshal(raw, &heartbeat); err != nil || heartbeat.Services[1].Browser == nil || !reflect.DeepEqual(*heartbeat.Services[1].Browser, BrowserHealth{State: "ready", Capacity: 2, Version: "155.0.8059.39", KillBytes: 16 << 30, Solvers: []string{"capmonster", "capsolver"}}) || heartbeat.Services[1].Browser.Capacity > heartbeat.Services[1].Capacity {
 		t.Fatal("browser heartbeat fixture", err)
 	}
 }
@@ -225,16 +216,11 @@ func readFailureCode(t *testing.T, name string) string {
 	return f.Code
 }
 
-// The core web fixtures, which the app and verifier pin, keep their bytes.
-// Large pages (node 0.1.13) changed both leases' max_response_bytes to the
-// 64 MiB page ceiling and so their request_sha256. Protocol node-v2 (node
-// 0.1.17) changed every body's version to node-v2 and gave the heartbeat its
-// required offers_seen; the digests inside the leases did not change.
 func TestCoreWebFixturesUnchanged(t *testing.T) {
 	for name, want := range map[string]string{
-		"lease-web-offer.json": "0d5c6043557d466af73d8ceb665f02a7990bf989439bb3a93223f81df2bd2feb",
-		"lease-web.json":       "615630450fc2660e1b5dbbfb17b5a07ced75ead5be6af7e31d2d1101b9f36519",
-		"heartbeat-web.json":   "6088d8aae3f0e2602d695183aed93a8d3a7286b1798db51b8b589381fdb027d1",
+		"lease-web-offer.json": "b0aedf37c4455f98d4030b0c37632c5b5f187733c843dd6f6ff741aa73fa8f1a",
+		"lease-web.json":       "04bccb8c38b72169db057e31e83b0414f594d00d22cbaf25fc260fac82c390c1",
+		"heartbeat-web.json":   "dc21467b8d28d991bc9ef07fb0b6b53acff95a9016a03e579d9a1197fd4ee670",
 		"failure-web.json":     "04b01092dad25c3d88396f5decdc3443ad6d8bb7853fe69559ef78ee727dcb85",
 	} {
 		raw, err := os.ReadFile("../../api/fixtures/" + name)
@@ -265,15 +251,13 @@ func TestValidOfferBrowserAndPrewarm(t *testing.T) {
 	if ValidOffer(browser, now) == nil {
 		t.Fatal("pre-warm hint accepted on a browser offer")
 	}
-	codex := retryOffer(time.Minute)
-	codex.WebPrewarmBrowser = true
-	if ValidOffer(codex, now) == nil {
+	nonWeb := retryOffer(time.Minute)
+	nonWeb.WebPrewarmBrowser = true
+	if ValidOffer(nonWeb, now) == nil {
 		t.Fatal("pre-warm hint accepted on a non-web offer")
 	}
 }
 
-// The coordinator decides the pre-warm hint per offer; acceptance compares
-// the terms without it and keeps the offer's value.
 func TestAcceptIgnoresThePrewarmHint(t *testing.T) {
 	offer := readLeaseFixture(t, "lease-web-prewarm-offer.json")
 	offer.LeaseDeadline = time.Now().Add(118 * time.Second).UTC().Truncate(time.Second)
@@ -287,7 +271,7 @@ func TestAcceptIgnoresThePrewarmHint(t *testing.T) {
 			t.Fatal("hinted acceptance", echo, err)
 		}
 	}
-	// Any other difference is still refused.
+
 	changed := offer
 	changed.WebRequest = &WebRequest{Operation: "scrape", URL: "https://example.org/"}
 	client, _, _ := acceptRetryServer(t, changed, nil)
@@ -296,7 +280,6 @@ func TestAcceptIgnoresThePrewarmHint(t *testing.T) {
 	}
 }
 
-// The spec's browser additions are checked structurally, as the core ones are.
 func TestOpenAPIDescribesTheBrowserTier(t *testing.T) {
 	raw, err := os.ReadFile("../../api/node-v1.openapi.yaml")
 	if err != nil {
@@ -347,8 +330,7 @@ func TestOpenAPIDescribesTheBrowserTier(t *testing.T) {
 	if get(path, "requestBody", "content", "application/json", "schema", "$ref") != "#/components/schemas/BrowserResult" || get(path, "responses", "409") == nil || get(path, "responses", "415") != nil {
 		t.Fatal("browser-result path")
 	}
-	// The parts routes: PUT part n of at most 33, 2 MiB each, bound by the
-	// lease headers and the upload sha256; GET the stored set.
+
 	put := get(spec, "paths", "/api/node/v1/jobs/{job_id}/browser-result/parts/{n}", "put")
 	headers := []string{}
 	for _, p := range get(put, "parameters").([]any) {
@@ -375,7 +357,7 @@ func TestOpenAPIDescribesTheBrowserTier(t *testing.T) {
 		get(schemas, "BrowserResult", "properties", "html") != nil || get(schemas, "BrowserResult", "properties", "html_truncated") != nil || get(schemas, "BrowserHealth", "properties", "kill_bytes", "type") != "integer" {
 		t.Fatal("manifest schema")
 	}
-	// Every fixture field is one the spec names.
+
 	fields := func(name string) map[string]any {
 		raw, _ := os.ReadFile("../../api/fixtures/" + name)
 		var v map[string]any
@@ -399,7 +381,7 @@ func TestOpenAPIDescribesTheBrowserTier(t *testing.T) {
 	}
 	result := fields("browser-result.json")
 	within(result, "BrowserResult")
-	// The dom ok fixture names every manifest field but the optional solver.
+
 	if len(get(schemas, "BrowserResult", "properties").(map[any]any)) != len(result)+1 {
 		t.Fatal("browser result fixture leaves a field out")
 	}
@@ -407,7 +389,7 @@ func TestOpenAPIDescribesTheBrowserTier(t *testing.T) {
 	within(fields("browser-result-memory.json"), "BrowserResult")
 	within(fields("browser-result-parts.json"), "BrowserResultParts")
 	within(fields("failure-web-too-large.json"), "Failure")
-	web := fields("heartbeat-web-browser.json")["services"].([]any)[2].(map[string]any)
+	web := fields("heartbeat-web-browser.json")["services"].([]any)[1].(map[string]any)
 	within(web, "ServiceHealth")
 	within(web["browser"].(map[string]any), "BrowserHealth")
 	lease := fields("lease-web-browser.json")

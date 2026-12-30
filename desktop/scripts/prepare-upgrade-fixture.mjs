@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-// These version variants exercise installation, not historical schema compatibility.
 export function upgradeConfig(config) {
   const version = config?.version;
   if (config?.identifier !== 'ai.scarlett.node' || typeof version !== 'string' ||
@@ -20,8 +19,6 @@ export function upgradeConfig(config) {
   return next;
 }
 
-// prepare-complete-bundle emits a bundle-only Tauri overlay. Identity/version
-// and the security policy belong to the checked-in base configuration.
 export function completeUpgradeConfig(base, overlay) {
   if (!overlay || Object.keys(overlay).length !== 1 || !overlay.bundle || typeof overlay.bundle !== 'object' ||
       Object.keys(overlay)[0] !== 'bundle' || Array.isArray(overlay.bundle)) {
@@ -50,7 +47,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const source = join(directory, names[0]);
   const info = lstatSync(source);
   if (!info.isFile() || info.isSymbolicLink()) throw new Error('Testing installer must be a regular file');
-  mkdirSync(output, { mode: 0o700 }); // Refuse reuse of another acceptance's files.
+  mkdirSync(output, { mode: 0o700 });
   const baseline = join(output, 'baseline.exe');
   copyFileSync(source, baseline);
   const upgradePath = join(dirname(configPath), 'tauri.upgrade-testing.generated.json');

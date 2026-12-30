@@ -29,14 +29,6 @@ import (
 	"time"
 )
 
-// TestLive runs the packaged Python, the helper and the pinned Chrome for
-// Testing against loopback fixture pages only. The guard and the port policy
-// allow nothing but the fixture listeners; every page-chosen name goes to a
-// counting resolver that answers only fixture names.
-//
-//	SCARLETT_TEST_WEB_RUNTIME      resource dir: web-runtime.json, the archive, x-login-runtime/
-//	SCARLETT_TEST_WEB_BROWSER_ZIP  optional local copy of the pinned zip (else it is downloaded)
-//	SCARLETT_TEST_WEB_LAN_IPV4     optional: this host's LAN IPv4 for a second STUN listener
 func TestLive(t *testing.T) {
 	resources := os.Getenv("SCARLETT_TEST_WEB_RUNTIME")
 	if resources == "" {
@@ -45,11 +37,10 @@ func TestLive(t *testing.T) {
 	if zip := os.Getenv("SCARLETT_TEST_WEB_BROWSER_ZIP"); zip != "" {
 		serveLocalZip(t, zip)
 	}
-	state := filepath.Join(t.TempDir(), "state") // created private by the runtime
+	state := filepath.Join(t.TempDir(), "state")
 	before := outsideState(t)
 	platform := platformState(t)
 
-	// Fixture origin (plain HTTP) and a self-signed TLS origin, both loopback.
 	hang := make(chan struct{})
 	var pageHits atomic.Int64
 	mux := http.NewServeMux()
@@ -118,12 +109,7 @@ func TestLive(t *testing.T) {
 })();
 </script></body>`, servers)
 	})
-	// External protocols without a gesture: mailto: (which Chrome 155 hands
-	// to the OS mail client without asking) and news: by frame, by frame
-	// location and by a frame's 3xx. Handed to the OS, a frame stays on its
-	// same-origin about:blank; kept in the browser (the seeded URL blocklist,
-	// then the seeded handlers, and the redirect guard for the 3xx) it shows
-	// a cross-origin error page, so its contentDocument is null.
+
 	mux.HandleFunc("/to-mailto", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "mailto:scarlett-live-redirect@example.invalid")
 		w.WriteHeader(http.StatusFound)
@@ -140,11 +126,7 @@ setTimeout(() => {
 }, 2500);
 </script></body>`)
 	})
-	// A page that looks like a managed Cloudflare interstitial, so the
-	// solver clicks it; the click handler calls APIs that need a user
-	// gesture. None may reach the operator's clipboard, a device, the
-	// screen or an app: the device choosers and screen capture fail at
-	// once, as a cancelled chooser does, and the browser does not crash.
+
 	mux.HandleFunc("/activate", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<!doctype html><html><head><title>Just a moment...</title></head><body>
 <script id="marker">window._cf_chl_opt={cType: 'managed'};</script>
@@ -178,9 +160,9 @@ document.addEventListener('click', async () => {
 	})
 	plain := httptest.NewServer(mux)
 	defer plain.Close()
-	defer close(hang) // before Close, which waits for the hanging request
+	defer close(hang)
 	secure := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "secret") }))
-	secure.Config.ErrorLog = log.New(io.Discard, "", 0) // the browser refuses its certificate, as it must
+	secure.Config.ErrorLog = log.New(io.Discard, "", 0)
 	secure.StartTLS()
 	defer secure.Close()
 	_, plainPort, _ := net.SplitHostPort(plain.Listener.Addr().String())
@@ -202,8 +184,7 @@ document.addEventListener('click', async () => {
 	if h := m.Health(); h.State != "ready" || h.Capacity != 2 || h.Version != PinnedVersion {
 		t.Fatalf("health %+v", h)
 	}
-	// Named origins exercise the resolver; the loopback literal is a secure
-	// context, which client hints and the permission APIs need.
+
 	origin := "http://fixture.webruntime.example:" + plainPort
 	loopback := "http://127.0.0.1:" + plainPort
 	fetch := func(url, wait, selector string) FetchResult {
@@ -215,7 +196,6 @@ document.addEventListener('click', async () => {
 		return res
 	}
 
-	// 200, final URL, the last document's headers and the cookies.
 	res := fetch(loopback+"/redirect", "load", "#done")
 	if res.Outcome != "ok" || res.StatusCode != 200 || res.FinalURL != loopback+"/page" || len(res.Redirects) != 1 || res.Redirects[0].StatusCode != 302 {
 		t.Fatalf("redirected page: outcome %s status %d redirects %d", res.Outcome, res.StatusCode, len(res.Redirects))
@@ -236,7 +216,6 @@ document.addEventListener('click', async () => {
 		t.Fatalf("UA, client hints or permissions inconsistent: %+v", page)
 	}
 
-	// A second fetch sees no cookies from the first (fresh context per job).
 	if res = fetch(loopback+"/cookies", "load", ""); between(domText(t, res), `<div id="cookies">`, `</div>`) != "0" {
 		t.Fatal("a later fetch saw an earlier fetch's cookies")
 	}
@@ -244,7 +223,6 @@ document.addEventListener('click', async () => {
 		t.Fatalf("named fixture origin: outcome %s status %d", res.Outcome, res.StatusCode)
 	}
 
-	// Two concurrent fetches at capacity 2.
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	for i := 0; i < 2; i++ {
@@ -266,7 +244,6 @@ document.addEventListener('click', async () => {
 		}
 	}
 
-	// WebRTC and LAN names: no datagram, no candidate, no lookup.
 	res = fetch(origin+"/rtc", "load", "#done")
 	var rtc struct {
 		Candidates int    `json:"candidates"`
@@ -287,8 +264,6 @@ document.addEventListener('click', async () => {
 		t.Fatal("LAN names never reached the proxy's name check")
 	}
 
-	// External protocols open nothing: no handler app starts, every frame
-	// navigation stays in the browser, a 3xx to mailto: fails the page.
 	apps := handlerApps(t)
 	if res = fetch(loopback+"/external", "load", "#done"); res.Outcome != "ok" || between(domText(t, res), `<div id="done">`, `</div>`) != "4" {
 		t.Fatalf("external-protocol page: outcome %s, frames kept in the browser %q of 4", res.Outcome, between(domText(t, res), `<div id="done">`, `</div>`))
@@ -297,8 +272,6 @@ document.addEventListener('click', async () => {
 		t.Fatalf("a document redirect to mailto: was followed: outcome %s", res.Outcome)
 	}
 
-	// A clicked page gets activation and still reaches nothing outside the
-	// browser: the operator's clipboard is unchanged (compared by hash only).
 	m.mu.Lock()
 	warm := m.helper
 	m.mu.Unlock()
@@ -322,9 +295,7 @@ document.addEventListener('click', async () => {
 	if !strings.HasPrefix(act.ClipboardWrite, "refused") || !strings.HasPrefix(act.ClipboardRead, "refused") || !strings.HasPrefix(act.Picker, "refused") {
 		t.Fatalf("a gesture-gated API was granted: %+v", act)
 	}
-	// What a cancelled chooser returns: NotFoundError, an empty HID list,
-	// NotAllowedError for screen capture. Linux Chrome ships Web Bluetooth
-	// disabled, so there requestDevice rejects at once with TypeError.
+
 	bluetoothOK := act.Bluetooth == "refused NotFoundError" || (runtime.GOOS == "linux" && act.Bluetooth == "refused TypeError")
 	if !bluetoothOK || act.HID != "resolved 0" || act.USB != "refused NotFoundError" ||
 		act.Serial != "refused NotFoundError" || act.Display != "refused NotAllowedError" {
@@ -341,29 +312,23 @@ document.addEventListener('click', async () => {
 	}
 	checkNoHandlerApp(t, apps)
 
-	// A page that never goes idle returns within load plus the 3 s cap.
 	start := time.Now()
 	if res = fetch(origin+"/never-idle", "networkidle", ""); res.Outcome != "ok" || time.Since(start) > 8*time.Second || res.Timings.TotalMS > 6500 {
 		t.Fatalf("never-idle page: outcome %s in %s", res.Outcome, time.Since(start))
 	}
 
-	// An invalid certificate fails the main document as tls.
 	res, err = m.Fetch(ctx, FetchRequest{URL: "https://tls.webruntime.example:" + securePort + "/", Wait: "load", TimeoutMS: 15000})
 	if err != nil || res.Outcome != "failed" || res.Error != "tls" || domText(t, res) != "" {
 		t.Fatalf("self-signed origin: %v outcome %s error %s", err, res.Outcome, res.Error)
 	}
 
-	// The live browser: argv, sockets, memory.
 	m.mu.Lock()
 	h := m.helper
 	m.mu.Unlock()
 	if h == nil {
 		t.Fatal("no warm helper")
 	}
-	// The sample covers the whole tree, Chrome included, not only the helper:
-	// Chrome's processes add well over 192 MiB to the helper's own figure on
-	// every platform (linux counts Pss, so its absolute figures run lowest),
-	// more than the helper and its driver Node together could.
+
 	bytes, tree, err := m.d.sample(h.p)
 	own := ownBytes(h.p.pid())
 	if err != nil || own == 0 || bytes < own+192<<20 {
@@ -388,8 +353,6 @@ document.addEventListener('click', async () => {
 	t.Logf("background requests denied: %d; names refused unresolved: %d; addresses refused: %d", m.stats.BackgroundDenied.Load(), m.stats.RefusedName.Load(), m.stats.RefusedAddress.Load())
 }
 
-// clipboardHash is a digest of the operator's clipboard text on macOS ("" elsewhere);
-// the text itself is never kept or logged.
 func clipboardHash(t *testing.T) string {
 	if runtime.GOOS != "darwin" {
 		return ""
@@ -460,8 +423,6 @@ func hasCookie(cookies []Cookie, name string) bool {
 	return slices.ContainsFunc(cookies, func(c Cookie) bool { return c.Name == name })
 }
 
-// serveLocalZip serves a local copy of the pinned zip over loopback TLS in
-// place of storage.googleapis.com, with the same pin checks.
 func serveLocalZip(t *testing.T, zip string) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, zip) }))
 	t.Cleanup(server.Close)
@@ -507,8 +468,7 @@ func checkArgv(t *testing.T, m *Manager, h *helper, tree []procInfo) {
 			want = append(want, a)
 		}
 	}
-	// The anti-bot launch hardening drops only display-only headless tells
-	// and adds the host's screen, scale, window and the pinned User-Agent.
+
 	for _, a := range argv {
 		if antibotDropped(a) && !slices.Contains(antibotAdded(argv), a) {
 			t.Fatalf("live argv keeps the headless tell %s", a)
@@ -525,7 +485,7 @@ func checkArgv(t *testing.T, m *Manager, h *helper, tree []procInfo) {
 			t.Fatalf("live argv has %s", a)
 		}
 	}
-	// The browser runs on the profile the helper seeded, under node state.
+
 	var profiles []string
 	for _, a := range argv {
 		if strings.Contains(a, "user-data-dir") {
@@ -575,8 +535,6 @@ func checkArgv(t *testing.T, m *Manager, h *helper, tree []procInfo) {
 	}
 }
 
-// antibotDropped reports a launch switch the Scrapling fork's anti-bot
-// hardening drops (scarlett_web_helper.ANTIBOT_DROPPED).
 func antibotDropped(a string) bool {
 	switch a {
 	case "--window-position=0,0", "--force-color-profile=srgb", "--hide-scrollbars", "--font-render-hinting=none",
@@ -591,8 +549,6 @@ func antibotDropped(a string) bool {
 	return false
 }
 
-// antibotAdded is the run of hardening switches at the end of argv
-// (scarlett_web_helper.ANTIBOT_ADDED_PREFIXES).
 func antibotAdded(argv []string) []string {
 	i := len(argv)
 	for i > 0 && slices.ContainsFunc([]string{"--screen-info=", "--force-device-scale-factor=", "--window-size=", "--force-color-profile=scrgb-linear", "--user-agent="},
@@ -611,7 +567,6 @@ func stealthArgs(t *testing.T, m *Manager) []string {
 	return args
 }
 
-// outsideState fingerprints places a browser could write outside node state.
 func outsideState(t *testing.T) map[string]string {
 	home, _ := os.UserHomeDir()
 	var paths []string
@@ -650,7 +605,6 @@ func sameMap(a, b map[string]string) bool {
 	return true
 }
 
-// domText is the DOM of a fetch, read from its file; "" when it has none.
 func domText(t *testing.T, res FetchResult) string {
 	t.Helper()
 	if res.HTMLPath == "" {

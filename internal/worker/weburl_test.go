@@ -7,8 +7,6 @@ import (
 	"testing"
 )
 
-// The node shares api/web-vectors.json with the app and the verifier; it
-// implements the strict rules only.
 func TestCanonicalWebURLSharedVectors(t *testing.T) {
 	raw, err := os.ReadFile("../../api/web-vectors.json")
 	if err != nil {
@@ -42,12 +40,12 @@ func TestCanonicalWebURLSharedVectors(t *testing.T) {
 		if err != nil || got != v.Output || !strings.HasPrefix(got, "https://"+host+"/") {
 			t.Errorf("%q: got %q host %q %v, want %q", v.Input, got, host, err, v.Output)
 		}
-		// Canonical output is a fixed point.
+
 		if again, _, err := canonicalWebURL(got); err != nil || again != got {
 			t.Errorf("%q not a fixed point", got)
 		}
 	}
-	// Every URL the verifier may authorize as a next hop is canonical here too.
+
 	for _, v := range vectors.Redirects {
 		if v.Next == "" {
 			continue

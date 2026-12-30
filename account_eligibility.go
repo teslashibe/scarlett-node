@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-// xReadyAt combines retained identity quota with the current credential-local
-// rest. Caller holds p.mu; the cache callback never takes the pool mutex.
 func (p *servicePool) xReadyAt(a *pooledAccount, now time.Time, operation ...string) time.Time {
 	at := now
 	if a.entry.restUntil.After(at) {
@@ -60,8 +58,6 @@ func (p *servicePool) accountReady(lease *accountLease) func(string) bool {
 	}
 }
 
-// quotaReset is separate from the duration-only fallback: only authoritative
-// provider headers may shorten the default fifteen-minute unknown-quota rest.
 func (p *servicePool) quotaReset(lease *accountLease) func(time.Time) {
 	return func(reset time.Time) {
 		now := time.Now()
@@ -98,8 +94,6 @@ func (p *servicePool) quotaReset(lease *accountLease) func(time.Time) {
 	}
 }
 
-// xFirstReadAt uses the earliest eligible read for both account status and
-// heartbeat counts. A pause limited to search must leave other reads visible.
 func (p *servicePool) xFirstReadAt(a *pooledAccount, now, at time.Time) time.Time {
 	if !at.After(now) {
 		return at
@@ -119,12 +113,10 @@ type xAvailability struct {
 	next                               time.Time
 }
 
-// xAvailability counts canonical usable registrations. Busy identities count
-// as active; removed registrations only retain their accepted occupancy.
 func (p *servicePool) xAvailability(now time.Time, operation ...string) xAvailability {
 	result := xAvailability{configured: p.entries["x_read"].inFlight}
 	for _, a := range p.accounts {
-		if a.spec.Service != "x_read" || a.removed || a.duplicate || a.identity.ID == "" || p.xIdentityError || p.healthError || p.accountsError || p.renewalHolds(a) {
+		if a.spec.Service != "x_read" || a.removed || a.duplicate || a.identity.ID == "" || p.xIdentityError || p.healthError || p.accountsError {
 			continue
 		}
 		if a.entry.state != "configured" && a.entry.state != "ready" && a.entry.state != "exhausted" {
@@ -141,8 +133,7 @@ func (p *servicePool) xAvailability(now time.Time, operation ...string) xAvailab
 			result.available += available
 		}
 		if len(operation) == 0 {
-			// Account telemetry describes whether any supported operation can
-			// run. Generic capacity remains conservative across all operations.
+
 			at = p.xFirstReadAt(a, now, at)
 		}
 		if at.After(now) {

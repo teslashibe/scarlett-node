@@ -1,5 +1,3 @@
-// One visible, temporary browser per sign-in. No access to an existing browser
-// profile. The operator completes Reddit's login and asks Scarlett to finish.
 "use strict";
 const { createInterface } = require("node:readline");
 const { chromium } = require("./node_modules/playwright");
@@ -55,7 +53,7 @@ async function run() {
       reply({ status: "pending" });
       continue;
     }
-    // Wait for the private pipe to flush before disposing the browser.
+
     await new Promise((resolve) =>
       process.stdout.write(JSON.stringify({ status: "complete", cookies }) + "\n", resolve),
     );

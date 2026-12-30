@@ -9,7 +9,7 @@
 
 <p align="center">
   A program you run at home, as a desktop app or a headless binary, that earns points on the Scarlett network<br>
-  by proving with TLS proofs that an X read, a Reddit read, a Codex run or a public web page came straight from its source, unaltered.
+  by proving with TLS proofs that an X read, a Reddit read or a public web page came straight from its source, unaltered.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
   <a href="https://docs.scarlett.ai/nodes/">Operator docs</a> ·
   <a href="packaging/INSTALL.md">Install</a> ·
   <a href="desktop/README.md">Desktop app</a> ·
-  <a href=".agents/skills/scarlett-node/SKILL.md">Setup skill</a> ·
+  <a href="https://scarlett.ai/skill/scarlett-node/SKILL.md">Setup skill</a> ·
   <a href="api/node-v1.openapi.yaml">Wire API</a> ·
   <a href="api/x-request-catalog.json">X catalog</a> ·
   <a href="api/reddit-request-catalog.json">Reddit catalog</a>
@@ -35,7 +35,7 @@
 
 ## What it is
 
-Scarlett Node is the supplier client for the Scarlett network. You run it on a machine you own, with your own Codex login or X session, and it takes jobs from the network's coordinator: run one Codex request, fetch one public X read (a search, a profile, a post, a thread), or fetch one public web page. Instead of handing back a result and asking to be believed, the node produces a [TLSNotary](https://tlsnotary.org) proof that the bytes came from `chatgpt.com` or `x.com` in answer to exactly the request the job pinned, or, for a web page, lets the operator's verifier fetch the page itself through the node's connection. The coordinator reads the result from the verifier, not from the node.
+Scarlett Node is the supplier client for the Scarlett network. You run it on a machine you own, with your own X or Reddit session, and it takes jobs from the network's coordinator: fetch one public X read (a search, a profile, a post, a thread), fetch one public Reddit read, or fetch one public web page. Instead of handing back a result and asking to be believed, the node proves over keyed relay that the bytes came from `x.com` or `reddit.com` in answer to the exact request the job pinned, or, for a web page, lets the operator's verifier fetch the page itself through the node's connection. The coordinator reads the result from the verifier, not from the node.
 
 Web pages need no account. They are fetched from the node's own address, so a site sees a home connection (or the residential proxy a cloud node is configured with). Pages behind bot protection can be rendered in a hidden, sandboxed browser that the node downloads and verifies itself; the node then re-fetches the page through the verified relay with the browser's anti-bot clearance cookies, so the buyer gets a TLS-verified copy whenever the site allows it.
 
@@ -51,26 +51,25 @@ flowchart LR
     N["Scarlett Node<br/>Go node + Rust prover"]
     B["Hidden browser<br/>web browser jobs only"]
     V["Verifier<br/>operator-run"]
-    P["Provider or website<br/>chatgpt.com · x.com · public https"]
+    P["Provider or website<br/>x.com · reddit.com · public https"]
 
     C -- "lease: pinned request,<br/>one-use verifier token" --> N
     N -- "/proven" --> C
     N -- "TCP from the node's own address" --> P
-    N <-- "MPC-TLS: TLS keys held jointly<br/>~60 MB upload per X read" --> V
     V -- "keyed relay: verifier is the TLS client,<br/>records pass through the node" --> N
     N <-- "browser jobs: render through<br/>the node's filtering egress proxy" --> B
     N -- "/browser-result: rendered copy,<br/>not TLS-verified" --> C
-    V -- "verified response, model, usage, page" --> C
+    V -- "verified response, page" --> C
 ```
 
-1. The node heartbeats to the coordinator and may receive leases, up to eight at once. A lease pins the exact request (a Codex `response.create` payload, an X GraphQL read with its operation, query ID, variables and features, or one canonical `https` URL) and carries a single-use verifier token.
-2. The node opens the TCP connection to the provider or website from its own address and runs the request through the `scarlett-prover` helper with the verifier on the other side of a TLSNotary or keyed-relay session. For a web page the node first resolves the host and refuses private, local and reserved addresses.
+1. The node heartbeats to the coordinator and may receive leases, up to eight at once. A lease pins the exact request (an X GraphQL read with its operation, query ID, variables and features, a Reddit read, or one canonical `https` URL) and carries a single-use verifier token.
+2. The node opens the TCP connection to the provider or website from its own address and runs the request through the `scarlett-prover` helper with the verifier on the other side of a keyed-relay session. For a web page the node first resolves the host and refuses private, local and reserved addresses.
 3. The verifier checks the proven request against the job, records the full response, and the node posts `/proven`. The node never submits the answer itself.
-4. The coordinator reads model, output and usage (Codex) or the verified response (X, web) from the verifier and settles separately. A stored proof is not a paid receipt.
+4. The coordinator reads the verified response from the verifier and settles separately. A stored proof is not a paid receipt.
 
 A web job comes in two modes. A **relay** job is steps 1–4 with the verifier as the TLS client. When the coordinator sees bot protection on the verified response, or the buyer asks for it, it sends a **browser** job: the node renders the page in its hidden browser, uploads that rendered copy, and at the same time re-fetches the page through the verified relay, sending the browser's User-Agent and only its anti-bot clearance cookies. The coordinator serves the verified re-fetch when it is not blocked and carries the page's content, and otherwise the browser's copy, labelled as not TLS-verified.
 
-For X there are two ways to run step 2. **MPC-TLS** is the standard TLSNotary mode: node and verifier hold the TLS keys jointly, so the verifier can neither read the hidden cookie values nor change what is sent. **Keyed relay** is a lighter mode in which the verifier is the TLS client and holds the session keys, while the node still owns the TCP connection and adds its hidden cookie bits to the one request record. Relay cuts a node's upload per read by roughly three orders of magnitude, and it is on by default; the trade is spelled out under [Security and trust model](#security-and-trust-model).
+For X and Reddit reads, **keyed relay** makes the verifier the TLS client holding the session keys while the node owns the TCP connection and adds its hidden session bits to the single request record over oblivious transfer; the trust trade-off is spelled out under [Security and trust model](#security-and-trust-model).
 
 ## Features
 
@@ -78,25 +77,25 @@ For X there are two ways to run step 2. **MPC-TLS** is the standard TLSNotary mo
   <tr>
     <td width="33%" valign="top">
       <b>Proven, not asserted</b><br>
-      Every Codex run and X read carries a TLSNotary proof that the response is exactly what the provider returned to exactly the request the job pinned.
+      Every X and Reddit read is verified on the wire so the response is what the provider returned to the exact request the job pinned.
     </td>
     <td width="33%" valign="top">
       <b>Credentials stay home</b><br>
-      Codex logins and X sessions live in private local files, reach the prover over stdin, and are hidden inside the proof. Nothing is sent to the coordinator.
+      X and Reddit sessions live in private local files, reach the prover over stdin, and are hidden inside the relay session. Nothing is sent to the coordinator.
     </td>
     <td width="33%" valign="top">
       <b>Outbound only</b><br>
-      HTTPS polling to the coordinator. No inbound port, no wallet key, and no gateway or verifier address ever comes from a job.
+      HTTPS polling to the coordinator. No inbound port, no wallet key, and no verifier address ever comes from a job.
     </td>
   </tr>
   <tr>
     <td width="33%" valign="top">
       <b>Durable attempts</b><br>
-      An exclusive journal commits each lease before the provider call and persists the result before submission. A crash or redelivery never reruns paid work.
+      An exclusive journal commits each lease before the provider call and persists the result before submission. A crash or redelivery never reruns work.
     </td>
     <td width="33%" valign="top">
       <b>Multiple accounts</b><br>
-      Up to 32 Codex, 32 X and 100 Reddit accounts per node, fair rotation, and per-account cooldowns that survive restart.
+      Up to 32 X and 100 Reddit accounts per node, fair rotation, and per-account cooldowns that survive restart.
     </td>
     <td width="33%" valign="top">
       <b>Desktop or headless</b><br>
@@ -105,8 +104,8 @@ For X there are two ways to run step 2. **MPC-TLS** is the standard TLSNotary mo
   </tr>
   <tr>
     <td width="33%" valign="top">
-      <b>Two X proof modes</b><br>
-      MPC-TLS or keyed relay per job. Relay brings node upload per read from about 60 MB down to under 100 KB.
+      <b>Keyed relay proofs</b><br>
+      Keyed relay keeps node upload under 100 KB per X or Reddit read while checking every verifier request opening.
     </td>
     <td width="33%" valign="top">
       <b>Signed updates, never mid-job</b><br>
@@ -114,7 +113,7 @@ For X there are two ways to run step 2. **MPC-TLS** is the standard TLSNotary mo
     </td>
     <td width="33%" valign="top">
       <b>Pinned supply chain</b><br>
-      Pinned x-go runtime snapshot, pinned tlsn fork, pinned open-agent-api release, and checksummed native bundles.
+      Pinned x-go and reddit-go runtime snapshots, pinned tlsn fork, and checksummed native bundles.
     </td>
   </tr>
   <tr>
@@ -143,7 +142,7 @@ The desktop app serves web pages by default from 0.1.14. **Serve web pages** in 
 
 ### Headless
 
-Bundles ship the Go node, the pinned Rust proof helper, the Codex templates and a Linux user-service template. Supported targets are Linux amd64 on Ubuntu 24.04, macOS arm64 and macOS amd64. Full steps, including upgrade and rollback, are in [`packaging/INSTALL.md`](packaging/INSTALL.md). `scarlett-node update check` and `scarlett-node update apply` install signed releases in place; the optional `scarlett-node-update.timer` with `SCARLETT_AUTO_UPDATE=install` does it automatically. Release notes for every version are at <https://network.scarlett.ai/changelog/>.
+Bundles ship the Go node, the pinned Rust proof helper and a Linux user-service template. Supported targets are Linux amd64 on Ubuntu 24.04, macOS arm64 and macOS amd64. Full steps, including upgrade and rollback, are in [`packaging/INSTALL.md`](packaging/INSTALL.md). `scarlett-node update check` and `scarlett-node update apply` install signed releases in place; the optional `scarlett-node-update.timer` with `SCARLETT_AUTO_UPDATE=install` does it automatically. Release notes for every version are at <https://network.scarlett.ai/changelog/>.
 
 1. Download the bundle for your platform and its checksum from the reviewed repository release or CI artifact, then verify it.
 
@@ -191,11 +190,7 @@ cargo build --release --manifest-path prover/Cargo.toml
 
 ## Services
 
-Set `SCARLETT_EXECUTOR=services` and choose one or more of `codex`, `x_read`, `reddit_read` and `web` in `SCARLETT_SERVICES` (for example `codex,x_read,web`). This is the only mode that uses proven execution for every service.
-
-### Codex
-
-The lease carries the exact Codex `response.create` payload. The node runs `scarlett-prover prove` against the verifier, hides only its Codex login token, proves the transcript came from `chatgpt.com`, and posts `/proven`. Nodes advertise the reviewed base-model catalog in [`internal/config/codex-model-catalog.json`](internal/config/codex-model-catalog.json). Proven execution accepts exact base IDs with low reasoning and the default service tier; tools, instruction overrides, reasoning or service-tier changes and retained responses are rejected. Claude execution is unavailable in this binary.
+Set `SCARLETT_EXECUTOR=services` and choose one or more of `x_read`, `reddit_read` and `web` in `SCARLETT_SERVICES` (for example `x_read,reddit_read,web`).
 
 ### X reads
 
@@ -210,7 +205,7 @@ The node serves four public reads, the ones published in [`api/x-request-catalog
 
 The coordinator constructs the request; buyers cannot supply URLs, query IDs, feature flags, extra variables or an initial cursor. Only the values of the `auth_token`, `ct0` and `kdt` cookies and of `X-Csrf-Token` are hidden. Writes, other `x.com/i/api/` requests, other hosts and hidden response bytes are refused. Results are what X showed the node's account at that moment; the proof does not show that X returned everything that exists.
 
-Set `SCARLETT_X_EGRESS_PROXY=(http|socks5)://[user:pass@]host:port` to route X browser logins, session validation, bootstrap requests and both proof modes through a non-intercepting proxy. Use a residential endpoint when X should not see this machine's address. X and web proxies are independent, so each service can use a different provider, endpoint, region or rotation behavior. For a desktop-launched node, save the X URL alone in the private 0600 file `x-egress-proxy` inside the node state directory. The proxy sees only the tunnel to `x.com:443`; its address and credentials never enter jobs, proofs, logs or heartbeats.
+Set `SCARLETT_X_EGRESS_PROXY=(http|socks5)://[user:pass@]host:port` to route X browser logins, session validation, bootstrap requests and keyed-relay proofs through a non-intercepting proxy. Use a residential endpoint when X should not see this machine's address. X and web proxies are independent, so each service can use a different provider, endpoint, region or rotation behavior. For a desktop-launched node, save the X URL alone in the private 0600 file `x-egress-proxy` inside the node state directory. The proxy sees only the tunnel to `x.com:443`; its address and credentials never enter jobs, proofs, logs or heartbeats.
 
 The **Proxies** screen sets Web pages, X and Reddit independently. Each source supports Webshare, Decodo or both. For a headless node, set the primary environment variable and optionally the other provider in `SCARLETT_WEB_EGRESS_PROXY_SECOND`, `SCARLETT_X_EGRESS_PROXY_SECOND` or `SCARLETT_REDDIT_EGRESS_PROXY_SECOND`. When set, the environment pair replaces the local settings for that source. Desktop settings keep the first URL in the existing private file and bind the other to it in a private `.second` file. Use the app to change the pair together.
 
@@ -222,17 +217,9 @@ Newly connected X accounts follow a 4-stage warm-up ramp stored in private `x-wa
 
 Reddit account sessions use the same sticky routing through `SCARLETT_REDDIT_EGRESS_PROXY` or the private state file `reddit-egress-proxy`. The Reddit Webshare block starts at 994526, immediately after the first ten X endpoints: `r01` selects 994526, `r02` selects 994527 and `r100` selects 994625; other local IDs use a stable hash. A saved Reddit session's own `proxy` takes precedence and is preserved across verification and reconnect.
 
-### X proof modes
+### Keyed relay proofs
 
-| | MPC-TLS | Keyed relay |
-| --- | --- | --- |
-| Helper | `scarlett-prover prove-x` | `scarlett-prover relay-x` |
-| Who holds the TLS keys | Node and verifier jointly | The verifier only |
-| Verifier can learn hidden values | No | Yes, if dishonest or compromised (see below) |
-| Verifier decides what is sent | No | Yes, one request per session |
-| Node upload per read | 60–62 MB measured | 68–89 KB measured, growing with the response |
-| Reads allowed | Typed jobs use the four catalog reads; the transport allows 14 | Only the four catalog reads; the verifier refuses others |
-| Default | Always served | On; `SCARLETT_X_RELAY=0` turns it off |
+X reads run through `scarlett-prover relay-x` (`proof_mode: "relay"`, `proof_policy: "x-relay-v1"`) and Reddit reads run through `scarlett-prover relay-reddit` (`proof_mode: "relay"`, `proof_policy: "reddit-relay-v1"`). The verifier holds the TLS session keys, checks the request against the pinned catalog operation, and opens the sealed request record after the response completes; node upload per read is roughly 68–89 KB.
 
 ### Reddit reads
 
@@ -246,7 +233,7 @@ The node serves five public Reddit reads, published in [`api/reddit-request-cata
 | Post | `post_info` | One post by `t3_` ID |
 | Comments | `post_comments` | One post's comment tree (`comment_limit` up to 500, `comment_depth` up to 10) |
 
-Each exchange pins an exact `GET` to `www.reddit.com` or `oauth.reddit.com`, proven by MPC-TLS (`scarlett-prover prove-reddit`) or keyed relay (`scarlett-prover relay-reddit`, policy `reddit-relay-v1`, controlled by `SCARLETT_X_RELAY`). Only the OAuth `Authorization` bearer value and the `token_v2`, `reddit_session`, `csrf_token`, `loid`, `session` and `session_tracker` cookie values are hidden. When Reddit challenges a JSON endpoint, the worker falls back to the derived public HTML target allowed by the verifier plan, deduplicating rotated session cookies across cursor-chained pages and retrying transient proxy 502s without spending verifier attempts.
+Each exchange pins an exact `GET` to `www.reddit.com` or `oauth.reddit.com`, proven over keyed relay (`scarlett-prover relay-reddit`, policy `reddit-relay-v1`). Only the OAuth `Authorization` bearer value and the `token_v2`, `reddit_session`, `csrf_token`, `loid`, `session` and `session_tracker` cookie values are hidden. When Reddit challenges a JSON endpoint, the worker falls back to the derived public HTML target allowed by the verifier plan, deduplicating rotated session cookies across cursor-chained pages and retrying transient proxy 502s without spending verifier attempts.
 
 ### Web pages
 
@@ -259,7 +246,7 @@ A `web` job fetches one public `https` page from the node's own connection, so t
 - **Webshare and Decodo**. Choose one or both HTTP proxy URLs with a port. With both, a stable hash of the registrable domain selects one provider per site. The exact gateways `p.webshare.io` and `gate.decodo.com` receive the site hostname and port for each CONNECT, including redirects, browser resources and the verified re-fetch. Decodo's `gate.decodo.com:7000` requires a username and password. Keep any country or session settings in the username supplied by Decodo. Percent-encode URL credentials and keep the URL in private configuration. Other proxies keep checked-IP CONNECT. A provider refusal never triggers a switch to another provider or a direct connection.
 - **Network boundary**. Every local DNS answer for the website and supported gateway must pass the address guard. Only the checked public gateway IP is dialed locally. The provider does its own destination lookup and must block private destinations at its exit. A hostname tunnel cannot guarantee that remote DNS matches the IP seen locally. If exact target IP pinning is required, use direct routing or a custom proxy that accepts checked IPs. Browser requests for IP literals are refused on the two hostname gateways. The gateway sees destination names and HTTP proxy authentication is sent over the connection to the gateway. Only use a trusted network and provider.
 - `SCARLETT_WEB_CONCURRENCY=auto` lets the node find its own limit between 2 and 16 pages, starting at 4. It takes one more page after 20 healthy pages in a row: each proven with no timeout or `verifier_busy`, with at least half the limit running, while the relay helper's p90 time stays within 1.25× its five-minute median, CPU is under 70% and memory is not tight. It halves, never below 2, after 3 pages time out or are turned away as `verifier_busy` within 60 s, when the p90 passes twice the median, or under critical memory pressure. A lower limit only stops new pages; running pages always finish. The heartbeat advertises the limit as web capacity, and `scarlett-node status` shows it as `web_limit` (`limit_mode`, `limit`, `limit_reason`, `limit_changed_at`).
-- A caught verifier misuse latches the same node-wide relay halt as for X. Web has no MPC fallback, so it stops until `scarlett-node relay-resume`. A first hop the verifier ended before opening the node's request is reported `execution_uncertain` and counts toward the relay rest described under keyed relay below. Web stops during a rest and starts again when it ends.
+- A caught verifier misuse latches the same node-wide relay halt as for X and Reddit, stopping web until `scarlett-node relay-resume`. A first hop the verifier ended before opening the node's request is reported `execution_uncertain` and counts toward the relay rest and 24-hour unopened halt window described under keyed relay below.
 
 Known residual: a site that resolves to the node's own public IP behind NAT (hairpin) is not detected.
 
@@ -278,19 +265,13 @@ Some sites answer a plain client with a bot check instead of the page, and some 
 
 The web entry in the heartbeat carries a `browser` object: `ready` with its capacity (1–4, inside web capacity), Chrome for Testing version and, when configured and under the day's cap, `solvers` (provider names), or `unavailable` with one reason: `disabled`, `web_unavailable`, `memory_low`, `disk_low`, `runtime_missing`, `runtime_invalid`, `browser_downloading`, `browser_download_failed`, `browser_invalid`, `deps_missing`, `sandbox_unavailable` or `helper_failed`. A browser job that cannot start reports `web_browser_unavailable`, and one whose browser failed with nothing proven reports `web_browser_failed`; neither changes the web service state.
 
-Other executors exist for fixtures and earlier modes (`gateway`, `codex`, `codex-tlsn`); they are documented in the [reference](docs/REFERENCE.md).
-
 **Warm X clients.** The node keeps one x-go client per X account, built at start and kept across jobs, so a job on a warm account does only its proven reads: x-go's two session-validation reads and two transaction-ID bootstrap fetches, which used to run unproven before every job (about 12 s around a 2 s proof), happen once per account. Each job's pinned exchanges and verifier token travel in its own request context, never in the shared client, and an X API request without a job behind it is refused. `x_read` reports `ready` once a client has validated the session against X, `configured` while one is still being built (or, for up to 15 seconds, after a rest ended or the session file was rewritten), and `auth_required`, `exhausted` or `unreachable` when the build failed, so a job is not needed to find out. The client is replaced in the background when the session file changes or X refuses the session, and a background refresh (`SCARLETT_X_REFRESH_SECONDS`, default 30 minutes) renews its transaction-ID material and asks X once whether the session still holds, without touching the jobs in flight. A check every 15 seconds builds a client for any account that has none (a new account, a new session file, a build that failed earlier) and drops the clients of removed accounts; a job builds a client itself only as a last resort. Details in the [reference](docs/REFERENCE.md).
 
 ## Security and trust model
 
-**What a proof shows.** The response is exactly what the provider returned to exactly the request the job pinned. It does not show that the supplier's machine is honest, that a subscription is unused, or that X returned everything that exists. It is not on-chain settlement.
+**What a proof shows.** The response is what the provider returned to the exact request the job pinned. It does not show that the supplier's machine is honest or that X or Reddit returned everything that exists. It is not on-chain settlement.
 
-**MPC-TLS.** The node opens the connection to `x.com`, directly or through its configured X egress proxy, while the verifier jointly holds the TLS keys. The verifier can neither read the account's hidden values nor change what is sent.
-
-**Keyed relay.** The node still opens the TCP connection, but the verifier is the TLS client and the only party holding the session keys. It decides what is sealed and sent with the node's real cookie and CSRF values. A node serving relay is therefore trusting its verifier with its X account. A dishonest or compromised verifier can make the node send one request of its own choosing per session as that account, read the answer, and learn chosen hidden bits from whether X accepts a distorted record; with the node's traffic to X it could read the values outright. The node cannot prevent this. It detects it afterwards: the verifier must open the request record once the response is complete, and the helper fails with `verifier sealed a request this node did not authorize` if the opening is malformed, if its key does not authenticate the record, or if the record holds something other than the node's own request. The node then logs one `ALERT keyed relay halted` line, stops listing relay in its heartbeat, declines relay offers, and keeps serving MPC-TLS. The halt is recorded in the node's state directory, so a restart does not re-arm relay; `scarlett-node status` shows `relay_halted` and `scarlett-node relay-resume` clears it once the operator has checked the verifier. Detection comes after the request has already been sent. A session that ends after the request went out but before the verifier opened it proves nothing about the verifier, since a verifier timeout, a dropped connection or a Mac that slept all end a session that way, and it never halts the node. The helper reports `verifier did not open this node's request record` and the read is reported `execution_uncertain`: the request went out with the account's cookie, so it is not run again automatically. The same holds however such a session ends: the connection drops, the verifier sends something out of turn, the session runs into its own deadline, or the job's deadline stops the helper while a relay read is with it. After three such sessions within 10 minutes the node rests keyed relay, X and web, for one minute. A rest that starts within an hour of the last one ending lasts twice as long as that one, up to 10 minutes, so a verifier restart that drops the sessions in flight costs a minute while a verifier that keeps withholding openings is held to the longest rest. It logs one `keyed relay resting until` line, advertises MPC only, shows `relay_rest_until` in `scarlett-node status`, and resumes on its own. A relay job that starts during the rest fails as `service_unavailable` before anything is sent; a job already running finishes. A verifier that withholds openings can still get about two sessions per cycle, plus one for each relay job running when the rest begins. Releases through 0.1.19 also halted on these sessions, under the text `verifier misused this node's X session`; from 0.1.20 the node removes a marker holding exactly that text when it starts and logs one line saying so. It never halts on such a marker, even one it cannot remove yet, and the desktop app shows no halt for one. With an honest verifier the account is used only for the four catalog reads; the verifier refuses a relay job for anything else, including the account's own feed and details.
-
-Relay is on by default because every verifier is run by the network operator and the node already trusts it with its session. If you would rather not extend that trust, set `SCARLETT_X_RELAY=0` and the node serves MPC-TLS only. Either way, prefer an account kept for this purpose over a personal one. Keyed relay is new and has not yet been reviewed by an outside cryptographer.
+**Keyed relay.** The node opens the TCP connection, while the verifier is the TLS client holding the session keys. It decides what is sealed and sent with the node's cookie, CSRF or bearer values. A node serving relay is therefore trusting its verifier with its X or Reddit account; prefer accounts kept for this purpose over personal ones. A dishonest or compromised verifier can make the node send one request of its own choosing per session as that account and read the answer. The node detects this afterwards: the verifier must open the request record once the response is complete, and the helper fails with `verifier sealed a request this node did not authorize` if the opening is malformed, if its key does not authenticate the record, or if the record holds something other than the node's own request. The node then logs one `ALERT keyed relay halted` line, stops listing `relay` in its heartbeat, and declines relay offers. The halt is recorded in the node's state directory, so a restart does not re-arm relay; `scarlett-node status` shows `relay_halted` and `scarlett-node relay-resume` clears it once the operator has checked the verifier. A single session that ends after the request went out but before the verifier opened it reports `verifier did not open this node's request record` and `execution_uncertain`. Three such unopened sessions within 10 minutes rest keyed relay for one minute (doubling up to 10 minutes on recurrence within an hour), and six unopened sessions within a rolling 24-hour window permanently halt relay (`verifier repeatedly failed to open this node's request records`) until manual `scarlett-node relay-resume`. Releases through 0.1.19 halted immediately under `verifier misused this node's X session`; from 0.1.20 the node removes a marker holding that exact legacy text when it starts. With an honest verifier the account is used only for the catalog reads; the verifier refuses a relay job for anything else.
 
 **Web pages.** For a relay web job the verifier is the TLS client and the node only carries ciphertext, so the node can neither read nor change the page, and nothing secret of the operator's is sent: the request carries fixed headers and, for a browser job's re-fetch, only the browser's pinned User-Agent and allowlisted clearance cookies, which the verifier checks. What the buyer gets is Scarlett's signed statement of what its verifier received, not a zero-knowledge proof. A browser job's rendered copy is different: Scarlett did not see it on the wire, so it is labelled not TLS-verified and signed only as received from the node. The site sees the node's address (or its proxy's), and a web job fetches whatever public page a buyer names, so the egress guard, not the buyer, decides what the node may reach: only public addresses, for the relay and for every connection the browser makes.
 
@@ -298,7 +279,7 @@ Relay is on by default because every verifier is run by the network operator and
 
 **Local state.** Pairing writes a private `identity.json` (0600) in a 0700 state directory. The journal stores no provider credentials, verifier tokens, prompts or complete leases. Account files, session files and `node.env` must stay private.
 
-**Known gaps.** Committed job identities are not yet cryptographically verified against the Solana program. Usage limits are checked after inference rather than imposed as an upstream spending ceiling. Request headers other than `Host` are not pinned, so a dishonest node can hide short extra bytes inside a cookie value, up to its length limit. See the [reference](docs/REFERENCE.md) for the full list.
+**Known gaps.** Committed job identities are not yet cryptographically verified against the Solana program. Request headers other than `Host` are not pinned, so a dishonest node can hide short extra bytes inside a cookie value, up to its length limit. See the [reference](docs/REFERENCE.md) for the full list.
 
 ## Configuration
 
@@ -308,18 +289,15 @@ Settings come from the environment, typically via `~/.config/scarlett-node/node.
 | --- | --- |
 | `SCARLETT_COORDINATOR` | HTTPS origin of the coordinator the node polls |
 | `SCARLETT_PROFILE` | Profile name sent when pairing and heartbeating |
-| `SCARLETT_EXECUTOR` | Execution mode; `services` for proven community work |
-| `SCARLETT_SERVICES` | Which services to serve: one or more of `codex`, `x_read`, `reddit_read` and `web` |
-| `SCARLETT_VERIFIER` | `host:port` of the operator-run TLSNotary verifier |
+| `SCARLETT_EXECUTOR` | Execution mode; `services` for community work |
+| `SCARLETT_SERVICES` | Which services to serve: one or more of `x_read`, `reddit_read` and `web` |
+| `SCARLETT_VERIFIER` | `host:port` of the operator-run verifier |
 | `SCARLETT_VERIFIER_CA_FILE` | Absolute PEM path for a private verifier CA; control connection only |
 | `SCARLETT_COORDINATOR_CA_FILE` | Absolute PEM path adding roots for the coordinator transport only |
 | `SCARLETT_PROVER` | Path to the `scarlett-prover` helper when it is not beside the node |
-| `SCARLETT_CODEX_HOME` | Absolute Codex home holding a writable `auth.json` (single-account mode) |
 | `SCARLETT_X_SESSION` | Absolute path to a private x-go session JSON file (single-account mode) |
 | `SCARLETT_REDDIT_SESSION` | Absolute path to a private Reddit session JSON file (single-account mode) |
 | `SCARLETT_ACCOUNTS_FILE` | Absolute path of the multi-account registry, if not in the state directory |
-| `SCARLETT_X_RELAY` | Serve X and Reddit jobs proven by keyed relay; `0` serves MPC-TLS only |
-| `SCARLETT_CODEX_CONCURRENCY` | Total simultaneous Codex jobs across accounts |
 | `SCARLETT_X_CONCURRENCY` | Total simultaneous X jobs across accounts, 1–32 (headless and desktop Device settings) |
 | `SCARLETT_REDDIT_CONCURRENCY` | Total simultaneous Reddit jobs across accounts, 1–32 (headless and desktop Device settings; capped at 32 by the coordinator contract in `api/node-v1.openapi.yaml`) |
 | `SCARLETT_REDDIT_EGRESS_PROXY` | Optional HTTP `CONNECT` or SOCKS5 proxy for Reddit session validation and proofs; desktop uses private state file `reddit-egress-proxy`; Webshare sticky endpoints are assigned per account |
@@ -339,9 +317,8 @@ Settings come from the environment, typically via `~/.config/scarlett-node/node.
 | `SCARLETT_X_REFRESH_SECONDS` | How often each warm X client refreshes its transaction-ID material and re-checks its session with X in the background (default 1800) |
 | `SCARLETT_STATE_DIR` | Private directory for identity, journal and account health |
 | `SCARLETT_BID` | Standing assignment bid; lower wins |
-| `SCARLETT_INFERENCE_TIMEOUT_SECONDS` | Per-job Codex/gateway deadline, and the bound on one X request or client build; an x_read job runs to its lease deadline less 15 s |
-| `SCARLETT_MAX_INPUT_BYTES` | Largest prompt or serialized X request the node accepts |
-| `SCARLETT_MAX_OUTPUT_TOKENS` | Largest Codex completion the node accepts |
+| `SCARLETT_INFERENCE_TIMEOUT_SECONDS` | Bound on one X or Reddit request or client build; a job runs to its lease deadline less the report margin |
+| `SCARLETT_MAX_INPUT_BYTES` | Largest serialized request the node accepts |
 | `SCARLETT_JOURNAL_MAX_RECORDS` | Ceiling on unfinished journal attempts; a full journal refuses new work. Finished receipts do not count |
 | `SCARLETT_JOURNAL_MAX_RECORD_BYTES` | Largest single journal record |
 | `SCARLETT_JOURNAL_MAX_TOTAL_BYTES` | Space reserved for unfinished attempts |
@@ -358,7 +335,6 @@ scarlett-node drain                        # stop taking work; persists across r
 scarlett-node resume
 scarlett-node relay-resume                 # clear a keyed-relay halt after checking the verifier
 scarlett-node web-runtime check            # verify the bundled web runtime; --with-browser also fetches and probes the browser
-scarlett-node accounts add codex work /absolute/private/codex-home 1
 scarlett-node accounts add x_read research /absolute/private/x-session.json 1
 scarlett-node accounts add reddit_read r01 /absolute/private/reddit-session.json 1
 scarlett-node accounts list
@@ -382,7 +358,7 @@ go test ./...
 cd prover && cargo test
 ```
 
-CI ([`ci.yml`](.github/workflows/ci.yml)) runs `gofmt` over first-party Go files, `go build`, `go vet`, `go test -race ./...` and `cargo test --locked`. The gateway is used only through the public `github.com/teslashibe/open-agent-api/pkg/codex` package at a pinned release; `third_party/x-go`, `third_party/reddit-go` and `third_party/impersonate-go` are pinned snapshots with source hashes in `UPSTREAM.json`.
+CI ([`ci.yml`](.github/workflows/ci.yml)) runs `gofmt` over first-party Go files, `go build`, `go vet`, `go test -race ./...` and `cargo test --locked`. `third_party/x-go`, `third_party/reddit-go` and `third_party/impersonate-go` are pinned snapshots with source hashes in `UPSTREAM.json`.
 
 The live X check is opt-in and uses a real X session, calling read methods only:
 

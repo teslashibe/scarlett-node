@@ -70,15 +70,12 @@ func TestPrivateWindowsRejectsReparsePoint(t *testing.T) {
 	}
 }
 
-// Desktop profile reservation previously used CreateDirectoryW(path, NULL),
-// as os.Mkdir does here: the directory only inherits ACEs, so every later
-// CheckDir rejected it and Connect Codex failed on Windows.
 func TestCreateDirWindowsProtectsAtCreationAndNeverAdoptsInheritedDirectories(t *testing.T) {
-	parent := filepath.Join(t.TempDir(), "codex-logins")
+	parent := filepath.Join(t.TempDir(), "profile-logins")
 	if err := EnsureDir(parent); err != nil {
 		t.Fatal(err)
 	}
-	inherited := filepath.Join(parent, "codex-1")
+	inherited := filepath.Join(parent, "profile-1")
 	if err := os.Mkdir(inherited, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +88,7 @@ func TestCreateDirWindowsProtectsAtCreationAndNeverAdoptsInheritedDirectories(t 
 	if err := CheckDir(inherited); err == nil {
 		t.Fatal("inherited directory was adopted or repaired")
 	}
-	path := filepath.Join(parent, "codex-2")
+	path := filepath.Join(parent, "profile-2")
 	if err := CreateDir(path); err != nil {
 		t.Fatal(err)
 	}
@@ -111,9 +108,7 @@ func TestCreateDirWindowsProtectsAtCreationAndNeverAdoptsInheritedDirectories(t 
 	if err := WriteAtomic(filepath.Join(path, "synthetic.json"), []byte("{}"), false); err != nil {
 		t.Fatal("new directory cannot hold private files", err)
 	}
-	// An inherited-ACL parent, such as a plain temporary directory, is not a
-	// private root for new profiles.
-	if err := CreateDir(filepath.Join(t.TempDir(), "codex-3")); err == nil || errors.Is(err, fs.ErrExist) {
+	if err := CreateDir(filepath.Join(t.TempDir(), "profile-3")); err == nil || errors.Is(err, fs.ErrExist) {
 		t.Fatal("profile created below an unprotected parent", err)
 	}
 }
@@ -127,10 +122,6 @@ func currentUserSID(t *testing.T) *windows.SID {
 	return u.User.Sid
 }
 
-// A non-elevated desktop's codex-cli owns its files as the user. An elevated
-// administrator on Windows Server, as on hosted runners, may create them owned
-// by BUILTIN\Administrators instead, so fixtures reassign only the owner and
-// leave the DACL exactly as created.
 func ownAsCurrentUser(t *testing.T, path string) {
 	t.Helper()
 	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, currentUserSID(t), nil, nil, nil); err != nil {
@@ -145,7 +136,7 @@ func requireInheritedDACL(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 	if control, _, err := sd.Control(); err != nil || control&windows.SE_DACL_PROTECTED != 0 {
-		t.Fatal("fixture DACL is protected, unlike a codex-cli file", err)
+		t.Fatal("fixture DACL is protected, unlike an inherited credential file", err)
 	}
 	acl, _, err := sd.DACL()
 	if err != nil || acl == nil || acl.AceCount == 0 {
@@ -154,14 +145,12 @@ func requireInheritedDACL(t *testing.T, path string) {
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(acl, i, &ace); err != nil || ace.Header.AceFlags&windows.INHERITED_ACE == 0 {
-			t.Fatal("fixture has an explicit ACE, unlike a codex-cli file", err)
+			t.Fatal("fixture has an explicit ACE, unlike an inherited credential file", err)
 		}
 	}
 }
 
-// codex-cli (Rust OpenOptions) creates auth.json with CreateFileW and no
-// security descriptor, so its DACL holds only ACEs inherited from CODEX_HOME.
-func writeLikeCodexCLI(t *testing.T, path string, raw []byte) {
+func writeInheritedFile(t *testing.T, path string, raw []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
@@ -170,12 +159,9 @@ func writeLikeCodexCLI(t *testing.T, path string, raw []byte) {
 	requireInheritedDACL(t, path)
 }
 
-// open-agent-api persists a renewal through os.CreateTemp in the same
-// directory and a rename. v0.1.32 copies the replaced profile's owner, and its
-// DACL only when protected, so a codex-cli profile keeps the inherited DACL.
-func replaceLikeOpenAgentAPI(t *testing.T, path string, raw []byte) {
+func replaceInheritedFile(t *testing.T, path string, raw []byte) {
 	t.Helper()
-	temp, err := os.CreateTemp(filepath.Dir(path), ".codex-auth-*.tmp")
+	temp, err := os.CreateTemp(filepath.Dir(path), ".auth-*.tmp")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,14 +186,13 @@ func replaceLikeOpenAgentAPI(t *testing.T, path string, raw []byte) {
 	requireInheritedDACL(t, path)
 }
 
-// privateProfile reserves CODEX_HOME as desktop Connect Codex does.
 func privateProfile(t *testing.T) string {
 	t.Helper()
-	parent := filepath.Join(t.TempDir(), "codex-logins")
+	parent := filepath.Join(t.TempDir(), "profile-logins")
 	if err := EnsureDir(parent); err != nil {
 		t.Fatal(err)
 	}
-	home := filepath.Join(parent, "codex-1")
+	home := filepath.Join(parent, "profile-1")
 	if err := CreateDir(home); err != nil {
 		t.Fatal(err)
 	}
@@ -244,27 +229,22 @@ func setUnprotectedACE(t *testing.T, path, ace string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The explicit ACE joins the inherited ones; the DACL stays unprotected.
+
 	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// Desktop Connect Codex reserves CODEX_HOME with CreateDir. codex-cli writes
-// auth.json there and open-agent-api renewals replace it, both with only
-// inherited ACEs. Strict OpenPrivate rejects that file, which left every
-// Windows desktop Codex account auth_required.
-func TestOpenPrivateInheritedAcceptsCodexCLIFileInPrivateProfile(t *testing.T) {
+func TestOpenPrivateInheritedAcceptsInheritedFileInPrivateProfile(t *testing.T) {
 	path := filepath.Join(privateProfile(t), "auth.json")
-	writeLikeCodexCLI(t, path, []byte("synthetic codex-cli login"))
+	writeInheritedFile(t, path, []byte("synthetic inherited login"))
 	if f, err := OpenPrivate(path); err == nil {
 		f.Close()
 		t.Fatal("strict OpenPrivate accepted an inherited DACL")
 	}
-	readInherited(t, path, "synthetic codex-cli login")
-	replaceLikeOpenAgentAPI(t, path, []byte("synthetic renewed login"))
+	readInherited(t, path, "synthetic inherited login")
+	replaceInheritedFile(t, path, []byte("synthetic renewed login"))
 	readInherited(t, path, "synthetic renewed login")
-	// Protected files stay readable wherever OpenPrivate reads them.
 	protected := filepath.Join(t.TempDir(), "protected")
 	f, err := LockPrivate(protected)
 	if err != nil {
@@ -278,7 +258,7 @@ func TestOpenPrivateInheritedRejectsBroadOrForeignACLs(t *testing.T) {
 	for _, sid := range []string{"WD", "AU", "BU", "BA"} {
 		t.Run(sid, func(t *testing.T) {
 			path := filepath.Join(privateProfile(t), "auth.json")
-			writeLikeCodexCLI(t, path, []byte("synthetic"))
+			writeInheritedFile(t, path, []byte("synthetic"))
 			readInherited(t, path, "synthetic")
 			setUnprotectedACE(t, path, "(A;;FR;;;"+sid+")")
 			rejectInherited(t, path, "inherited credential with a broader ACE accepted")
@@ -286,7 +266,7 @@ func TestOpenPrivateInheritedRejectsBroadOrForeignACLs(t *testing.T) {
 	}
 	t.Run("owner", func(t *testing.T) {
 		path := filepath.Join(privateProfile(t), "auth.json")
-		writeLikeCodexCLI(t, path, []byte("synthetic"))
+		writeInheritedFile(t, path, []byte("synthetic"))
 		readInherited(t, path, "synthetic")
 		admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
 		if err != nil {
@@ -298,11 +278,9 @@ func TestOpenPrivateInheritedRejectsBroadOrForeignACLs(t *testing.T) {
 		requireInheritedDACL(t, path)
 		rejectInherited(t, path, "inherited credential owned by another SID accepted")
 	})
-	// Waiving SE_DACL_PROTECTED never waives the DACL: a NULL DACL grants
-	// everyone full access, so the file opens and only the ACL check refuses it.
 	t.Run("null DACL", func(t *testing.T) {
 		path := filepath.Join(privateProfile(t), "auth.json")
-		writeLikeCodexCLI(t, path, []byte("synthetic"))
+		writeInheritedFile(t, path, []byte("synthetic"))
 		readInherited(t, path, "synthetic")
 		if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, nil, nil); err != nil {
 			t.Fatal(err)
@@ -311,7 +289,6 @@ func TestOpenPrivateInheritedRejectsBroadOrForeignACLs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Windows reports either a present NULL DACL or none; both grant everyone.
 		if acl, _, err := sd.DACL(); err == nil && acl != nil {
 			t.Fatal("fixture still has a DACL")
 		}
@@ -320,11 +297,9 @@ func TestOpenPrivateInheritedRejectsBroadOrForeignACLs(t *testing.T) {
 		}
 		rejectInherited(t, path, "inherited credential with a NULL DACL accepted")
 	})
-	// Only ACCESS_ALLOWED ACEs are understood. A deny ACE that leaves the file
-	// readable still fails closed.
 	t.Run("deny ACE", func(t *testing.T) {
 		path := filepath.Join(privateProfile(t), "auth.json")
-		writeLikeCodexCLI(t, path, []byte("synthetic"))
+		writeInheritedFile(t, path, []byte("synthetic"))
 		readInherited(t, path, "synthetic")
 		setUnprotectedACE(t, path, "(D;;0x2;;;WD)")
 		if _, err := os.ReadFile(path); err != nil {
@@ -334,9 +309,6 @@ func TestOpenPrivateInheritedRejectsBroadOrForeignACLs(t *testing.T) {
 	})
 }
 
-// An inherited DACL is only as private as its directory. A directory that only
-// inherits ACEs (os.Mkdir, std::fs::DirBuilder) or a default one such as %TEMP%
-// or a stock ~/.codex is never a private parent.
 func TestOpenPrivateInheritedRequiresProtectedPrivateParent(t *testing.T) {
 	parent := filepath.Join(t.TempDir(), "private")
 	if err := EnsureDir(parent); err != nil {
@@ -352,8 +324,7 @@ func TestOpenPrivateInheritedRequiresProtectedPrivateParent(t *testing.T) {
 		t.Fatal("inherited-only directory passed the private-directory check")
 	}
 	path := filepath.Join(dir, "auth.json")
-	writeLikeCodexCLI(t, path, []byte("synthetic"))
-	// Owner and every ACE are private; only the parent's protection is missing.
+	writeInheritedFile(t, path, []byte("synthetic"))
 	rejectInherited(t, path, "credential below an unprotected parent accepted")
 	user := currentUserSID(t).String()
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user + ")(A;OICI;FA;;;SY)")
@@ -373,14 +344,14 @@ func TestOpenPrivateInheritedRequiresProtectedPrivateParent(t *testing.T) {
 	requireInheritedDACL(t, path)
 	readInherited(t, path, "synthetic")
 	plain := filepath.Join(t.TempDir(), "auth.json")
-	writeLikeCodexCLI(t, plain, []byte("synthetic"))
+	writeInheritedFile(t, plain, []byte("synthetic"))
 	rejectInherited(t, plain, "credential below a default temporary directory accepted")
 }
 
 func TestOpenPrivateInheritedRejectsReparsePoints(t *testing.T) {
 	home := privateProfile(t)
 	path := filepath.Join(home, "auth.json")
-	writeLikeCodexCLI(t, path, []byte("synthetic"))
+	writeInheritedFile(t, path, []byte("synthetic"))
 	readInherited(t, path, "synthetic")
 	link := filepath.Join(home, "linked-auth.json")
 	if err := os.Symlink(path, link); err != nil {

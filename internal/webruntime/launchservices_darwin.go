@@ -6,13 +6,8 @@ import (
 	"strings"
 )
 
-// lsregister is the fixed system path; it is never looked up through PATH.
 const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-// unregisterApp removes a Chrome for Testing .app and the helper apps nested
-// in its framework from LaunchServices. Launching CfT registers them (the
-// main app for http, https and file); the records would otherwise outlive
-// the helper and the files. lsregister -u also accepts a path already gone.
 func unregisterApp(app string) {
 	if app == "" {
 		return

@@ -24,7 +24,7 @@ func TestVerifyXSessionUsesAuthenticatedViewer(t *testing.T) {
 	if err != nil || identity.ID != "12" || identity.Username != "fixture" || identity.Stamp != "" {
 		t.Fatal("unexpected authenticated identity", identity, err)
 	}
-	// A cookie hint cannot override the identity returned by Viewer.
+
 	session.Twid = "u=999"
 	if _, err := VerifyXSession(context.Background(), session, opts...); err == nil {
 		t.Fatal("accepted a cookie identity that contradicted Viewer")
@@ -72,8 +72,7 @@ func TestSeparateXSessionClientsShareIdentityPacingAndKeepOwnCookies(t *testing.
 	if !strings.Contains(first.cookies[0], "synthetic-auth") || !strings.Contains(second.cookies[0], "other-auth") || strings.Contains(second.cookies[0], "synthetic-auth") {
 		t.Fatal("a client borrowed the other session's cookies")
 	}
-	// A cooldown on one client is visible on the other; generous later headers
-	// from the second session cannot relax it while that window is active.
+
 	limited := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		response := xResponse(r, 429, "")
 		response.Header.Set("Retry-After", "60")
@@ -94,7 +93,7 @@ func TestSeparateXSessionClientsShareIdentityPacingAndKeepOwnCookies(t *testing.
 	if clients.identities[identity] != prior || prior.pacing.RateLimit().ResetIn() < 59*time.Second {
 		t.Fatal("removing aliases discarded a live provider cooldown")
 	}
-	// Re-adding the same credential path must attach to the retained domain.
+
 	readded := clients.account(c, "new-alias", c.XSession, fake)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
@@ -192,8 +191,7 @@ func TestXAcceptedIdentityFenceStopsCredentialRotationBeforeProof(t *testing.T) 
 			c.ExpectedXIdentity = "12"
 			switch scenario {
 			case "changed stamp same user":
-				// The new credentials still authenticate the same provider user.
-				// Accepted work remains bound to the exact admitted session.
+
 				raw, _ := json.Marshal(x.Session{AuthToken: "rotated-auth", CT0: "rotated-csrf"})
 				if err := localfs.WriteAtomic(c.XSession, raw, true); err != nil {
 					t.Fatal(err)

@@ -1,21 +1,3 @@
-//! Verifier side of a relay session.
-//!
-//! The verifier runs the TLS 1.3 handshake itself through the supplier's
-//! tunnel, validates X's certificate, and keeps both traffic keys. It then
-//! authorizes exactly one request record: the supplier's public request
-//! bytes, checked against the X policy, with the supplier's hidden values
-//! joined in through the split tag. It opens X's records itself, so the
-//! response it returns is what X sent on this connection.
-//!
-//! A web hop (`web_session`) is the same session for any public https host
-//! with nothing hidden: the verifier seals exactly the canonical request for
-//! the hop URL, frames the response itself and streams its entity to a body
-//! file (`WebReader`), and sends the supplier no plaintext. Once the caller
-//! has recorded the hop it sends only the hop's status and the next URL it
-//! authorizes (OUTCOME), or, when the hop failed, the reason (FAILED). A web
-//! hop is held to its timing rules (`HopClock`) inside the session, so a
-//! sealed request is always opened for the supplier however the hop ends.
-
 use std::{
     collections::VecDeque,
     fmt, io,
@@ -30,43 +12,40 @@ use rustls::{ClientConfig, ClientConnection, ConnectionTrafficSecrets, RootCertS
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use zeroize::Zeroize;
 
 use super::{
     MAX_HIDDEN_BITS, MAX_REQUEST, TRANSPORT, VERSION,
-    ot::VerifierOt,
+    ot::{FORWARD_WIRE, FerretReceiverChannel, FerretSenderChannel, REVERSE_WIRE, derive_dual_rot_sender},
     record::{self, Keys},
+    sealing_zk::{self, PublicStatement, TranscriptTracker},
     tag,
     wire::{self, CHUNK, FrameReader},
 };
 use crate::{
     body::{Sink, Stored},
+    byte_zk::{self, ByteZkProof},
+    ct::CtEnforcingVerifier,
     webpolicy::{Counts, FrameError, Framer, Response},
     xpolicy,
 };
 
-/// Handshake bytes the verifier will accept from, or send to, the server.
 const MAX_HANDSHAKE: usize = 64 << 10;
 
-/// What the session established, in the shape the X policy checks.
+#[derive(Debug)]
 pub struct Outcome {
-    /// The request as the verifier saw it: hidden bytes are zero.
     pub sent: Vec<u8>,
     pub hidden: Vec<Range<usize>>,
-    /// X's response, decrypted by the verifier.
     pub received: Vec<u8>,
 }
 
-/// The server's certificate chain and protocol, as one web hop saw them.
 #[derive(Clone)]
 pub struct TlsInfo {
     pub alpn: Option<String>,
-    /// SHA-256 over each certificate as a big-endian u32 length and its DER.
     pub cert_chain_sha256: [u8; 32],
     pub leaf_cert_sha256: [u8; 32],
 }
 
-/// One verified web hop, for tests: the request the verifier sealed, the
-/// response it framed and the entity it stored.
 #[cfg(test)]
 pub struct WebOutcome {
     pub sent: Vec<u8>,
@@ -75,8 +54,6 @@ pub struct WebOutcome {
     pub body: Vec<u8>,
 }
 
-/// Why a web hop ended without a verified response. Every error from
-/// `web_session` carries one; anything unclassified is `ProofRejected`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     TlsFailed,
@@ -114,8 +91,6 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-/// Which timing rule ended a web hop (`session_timeout` in the receipt):
-/// `hop_limit`, `ttfb_timeout`, `idle_timeout` or `throughput_floor`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimedOut(pub &'static str);
 
@@ -127,40 +102,35 @@ impl fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
-/// The timing rules of one web hop (api/verifier-v1.md section 8.2).
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// From the sealed request's release to the first decrypted response byte.
     pub ttfb: Duration,
-    /// After the first response byte, the longest gap with no target bytes.
     pub idle: Duration,
-    /// The throughput floor applies from this long after the first byte,
     pub floor_after: Duration,
-    /// over the trailing window of this length,
     pub floor_window: Duration,
-    /// at this many bytes per second.
     pub floor_rate: u64,
 }
 
 impl Timing {
-    pub const WEB: Self = Self { ttfb: Duration::from_secs(60), idle: Duration::from_secs(20), floor_after: Duration::from_secs(30), floor_window: Duration::from_secs(30), floor_rate: 64 << 10 };
+    pub const WEB: Self = Self {
+        ttfb: Duration::from_secs(60),
+        idle: Duration::from_secs(20),
+        floor_after: Duration::from_secs(30),
+        floor_window: Duration::from_secs(30),
+        floor_rate: 64 << 10,
+    };
 
-    /// The bytes the floor requires over its window.
     pub fn floor_bytes(&self) -> u64 {
         (u128::from(self.floor_rate) * self.floor_window.as_millis() / 1000) as u64
     }
 }
 
-/// The clock of one web hop: its deadline and timing rules, fed with the
-/// session's events and asked when it must be checked next.
 pub struct HopClock {
     timing: Timing,
     deadline: Instant,
     sent: Option<Instant>,
     first: Option<Instant>,
     last: Option<Instant>,
-    /// Target bytes so far, and (time, total) after each arrival, pruned to
-    /// one entry at or before the floor window.
     total: u64,
     samples: VecDeque<(Instant, u64)>,
     next_floor: Option<Instant>,
@@ -168,15 +138,22 @@ pub struct HopClock {
 
 impl HopClock {
     pub fn new(timing: Timing, deadline: Instant) -> Self {
-        Self { timing, deadline, sent: None, first: None, last: None, total: 0, samples: VecDeque::new(), next_floor: None }
+        Self {
+            timing,
+            deadline,
+            sent: None,
+            first: None,
+            last: None,
+            total: 0,
+            samples: VecDeque::new(),
+            next_floor: None,
+        }
     }
 
-    /// The sealed request went to the supplier.
     pub fn request_sent(&mut self, now: Instant) {
         self.sent.get_or_insert(now);
     }
 
-    /// `bytes` arrived from the target.
     pub fn target(&mut self, now: Instant, bytes: usize) {
         self.total += bytes as u64;
         self.samples.push_back((now, self.total));
@@ -185,7 +162,6 @@ impl HopClock {
         }
     }
 
-    /// The first decrypted response byte.
     pub fn first_byte(&mut self, now: Instant) {
         if self.first.is_none() {
             self.first = Some(now);
@@ -194,7 +170,6 @@ impl HopClock {
         }
     }
 
-    /// When `check` must run next.
     pub fn wake(&self) -> Instant {
         let mut wake = self.deadline;
         if let (Some(sent), None) = (self.sent, self.first) {
@@ -209,7 +184,6 @@ impl HopClock {
         wake
     }
 
-    /// Ends the hop when a rule is broken at `now`, naming the rule.
     pub fn check(&mut self, now: Instant) -> Result<(), TimedOut> {
         if now >= self.deadline {
             return Err(TimedOut("hop_limit"));
@@ -241,24 +215,16 @@ impl HopClock {
     }
 }
 
-/// How a session takes the server's response.
 trait Reader {
-    /// Whether the supplier receives the plaintext as it arrives.
     const PLAIN: bool;
-    /// Whether the request may hide bytes from the verifier.
     const HIDDEN: bool;
-    /// Takes decrypted application data; returns whether the response is complete.
     fn push(&mut self, data: &[u8]) -> Result<bool>;
-    /// Passes on what `push` framed, before the next record is read.
     fn flush(&mut self) -> impl Future<Output = Result<()>> + Send;
-    /// The server's close_notify.
     fn close_notify(&mut self) -> Result<()>;
     fn complete(&self) -> bool;
-    /// Records why the session failed, where the caller wants to know.
     fn tag(error: anyhow::Error, failure: Failure) -> anyhow::Error;
 }
 
-/// An X read: the whole response, relayed to the supplier as it arrives.
 struct XReader(Vec<u8>, usize);
 
 impl Reader for XReader {
@@ -285,9 +251,6 @@ impl Reader for XReader {
     }
 }
 
-/// A web hop's response: framed as it arrives and kept by the verifier. Its
-/// entity streams to the body file `path` unless the response is a
-/// followable redirect.
 pub struct WebReader {
     framer: Framer,
     path: PathBuf,
@@ -299,14 +262,10 @@ impl WebReader {
         Self { framer, path, sink: None }
     }
 
-    /// What the hop took, also when it failed.
     pub fn counts(&self) -> Counts {
         self.framer.counts()
     }
 
-    /// After a complete session: the response, and its body file closed
-    /// (flushed, fsynced, renamed, directory fsynced) unless it was a
-    /// followable redirect.
     pub async fn finish(&mut self) -> Result<(Response, Option<Stored>)> {
         let response = self.framer.finish();
         if response.followable {
@@ -333,7 +292,11 @@ impl Reader for WebReader {
             return Ok(());
         }
         let path = &self.path;
-        self.sink.get_or_insert_with(|| Sink::open(path.clone())).write(&entity).await.map_err(|e| e.context(Failure::ProofRejected))
+        self.sink
+            .get_or_insert_with(|| Sink::open(path.clone()))
+            .write(&entity)
+            .await
+            .map_err(|e| e.context(Failure::ProofRejected))
     }
     fn close_notify(&mut self) -> Result<()> {
         self.framer.close_notify().map_err(frame_failure)
@@ -355,26 +318,18 @@ fn frame_failure(error: FrameError) -> anyhow::Error {
     anyhow::Error::new(error).context(failure)
 }
 
-/// What a session sealed, and the server it reached.
 pub struct Sealed {
-    /// The request as the verifier saw it: hidden bytes are zero.
     pub sent: Vec<u8>,
     pub hidden: Vec<Range<usize>>,
     pub tls: TlsInfo,
 }
 
-/// DONE's payloads: the connection waits for the supplier's next token, or closes.
 pub const DONE_KEEP: &[u8] = br#"{"status":"complete","keep":true}"#;
 pub const DONE_CLOSE: &[u8] = br#"{"status":"complete","keep":false}"#;
 
-/// The most PINGs one pre-token wait answers, and the most bytes of the last
-/// session's target traffic it discards; beyond either the connection closes.
 const MAX_PINGS: u32 = 16;
 const MAX_STRAGGLING: usize = 256 << 10;
 
-/// How long a connection may wait for its next token. A new connection has
-/// `short` unless it sends PING, which gives it `long` from when it began
-/// waiting; one that finished a session (transport 2) has `long`.
 pub struct TokenWait {
     began: Instant,
     deadline: Instant,
@@ -387,12 +342,26 @@ pub struct TokenWait {
 impl TokenWait {
     pub fn fresh(short: Duration, long: Duration) -> Self {
         let began = Instant::now();
-        Self { began, deadline: began + short, long, extended: false, pings: 0, straggling: 0 }
+        Self {
+            began,
+            deadline: began + short,
+            long,
+            extended: false,
+            pings: 0,
+            straggling: 0,
+        }
     }
 
     pub fn after_session(long: Duration) -> Self {
         let began = Instant::now();
-        Self { began, deadline: began + long, long, extended: true, pings: 0, straggling: 0 }
+        Self {
+            began,
+            deadline: began + long,
+            long,
+            extended: true,
+            pings: 0,
+            straggling: 0,
+        }
     }
 
     fn ping(&mut self) -> Result<()> {
@@ -408,12 +377,12 @@ impl TokenWait {
     }
 }
 
-/// One exact read, by `deadline`.
 async fn exact<R: AsyncRead + Unpin>(reader: &mut FrameReader<R>, out: &mut [u8], deadline: Instant) -> Result<bool> {
-    tokio::time::timeout_at(deadline.into(), reader.read_exact(out)).await.map_err(|_| anyhow::anyhow!("no session token in time"))?
+    tokio::time::timeout_at(deadline.into(), reader.read_exact(out))
+        .await
+        .map_err(|_| anyhow::anyhow!("no session token in time"))?
 }
 
-/// The verifier's end of one supplier connection.
 pub struct Conn<S> {
     reader: FrameReader<ReadHalf<S>>,
     writer: WriteHalf<S>,
@@ -422,21 +391,12 @@ pub struct Conn<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     pub fn new(socket: S) -> Self {
         let (reader, writer) = tokio::io::split(socket);
-        Self { reader: FrameReader::new(reader), writer }
+        Self {
+            reader: FrameReader::new(reader),
+            writer,
+        }
     }
 
-    /// The whole connection, for a session that is not a relay session
-    /// (TLSNotary). Only `next_token` may have read from it, which never
-    /// reads ahead.
-    pub fn into_inner(self) -> Result<S> {
-        Ok(self.reader.into_inner()?.unsplit(self.writer))
-    }
-
-    /// Waits for the supplier's next token line within `wait`, answering
-    /// each PING with PONG. After a session (`after_session`) the supplier
-    /// may still be forwarding its last target's bytes; those frames are
-    /// discarded unread. `None`: the supplier closed cleanly between items.
-    /// Anything else, or the wait running out, is an error.
     pub async fn next_token(&mut self, wait: &mut TokenWait, after_session: bool) -> Result<Option<String>> {
         loop {
             let mut first = [0u8; 1];
@@ -472,7 +432,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                         wire::send(&mut self.writer, wire::PONG, &[]).await?;
                         continue;
                     }
-                    // Only the last session's target traffic may still be on its way.
                     wait.straggling += len;
                     if !after_session || len > CHUNK || (kind == wire::SERVER_EOF && len != 0) || wait.straggling > MAX_STRAGGLING {
                         bail!("unexpected frame while waiting for a token");
@@ -487,9 +446,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         }
     }
 
-    /// Ends a session with its result: a web hop's OUTCOME, then DONE. With
-    /// `keep` the connection then waits for the supplier's next token; else
-    /// it closes.
     pub async fn done(&mut self, outcome: Option<&[u8]>, keep: bool) -> Result<()> {
         if let Some(frame) = outcome {
             wire::send(&mut self.writer, wire::OUTCOME, frame).await?;
@@ -501,16 +457,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         Ok(())
     }
 
-    /// Ends a web session without a hop: one FAILED frame naming `reason`.
     pub async fn refuse(&mut self, reason: &str) -> Result<()> {
         wire::send(&mut self.writer, wire::FAILED, &serde_json::to_vec(&serde_json::json!({ "reason": reason }))?).await?;
         self.close().await;
         Ok(())
     }
 
-    /// The supplier may still be forwarding the server's close. Dropping the
-    /// socket with those frames unread can reset it and lose the last frame
-    /// on its way out, so close our half and let the supplier finish, briefly.
     async fn close(&mut self) {
         let _ = self.writer.shutdown().await;
         let reader = self.reader.get_mut();
@@ -527,37 +479,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 struct Hello {
     version: u8,
     transfers: usize,
-    /// Required: one-shot transport 1 is gone with node 0.1.17.
     transport: u8,
+    #[serde(default)]
+    request_bytes: usize,
 }
 
 struct Request {
     public: Vec<u8>,
     hidden: Vec<Range<usize>>,
     corrections: Vec<bool>,
+    byte_zk: Option<ByteZkProof>,
 }
 
-/// TLS 1.3 with AES-128-GCM only: the one suite the split tag covers.
-pub fn tls_config(roots: RootCertStore) -> Result<Arc<ClientConfig>> {
+fn build_tls_config(roots: RootCertStore, enforce_ct: bool) -> Result<Arc<ClientConfig>> {
     let mut provider = rustls::crypto::ring::default_provider();
     provider.cipher_suites.retain(|suite| suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
-    let mut config = ClientConfig::builder_with_provider(Arc::new(provider)).with_protocol_versions(&[&rustls::version::TLS13])?.with_root_certificates(roots).with_no_client_auth();
+    provider.kx_groups = sealing_zk::capturing_kx_groups();
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let mut config = if enforce_ct {
+        let verifier = CtEnforcingVerifier::new(roots, true)?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    } else {
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_secret_extraction = true;
     Ok(Arc::new(config))
 }
 
-/// The pinned Mozilla roots TLSNotary proofs already trust.
+pub fn tls_config(roots: RootCertStore) -> Result<Arc<ClientConfig>> {
+    build_tls_config(roots, false)
+}
+
+pub fn production_tls_config() -> Result<Arc<ClientConfig>> {
+    build_tls_config(mozilla_roots()?, true)
+}
+
 pub fn mozilla_roots() -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
-    for root in tlsn::webpki::RootCertStore::mozilla().roots {
-        roots.add(rustls::pki_types::CertificateDer::from(root.0))?;
-    }
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Ok(roots)
 }
 
-fn parse_request(payload: &[u8], transfers: usize) -> Result<Request> {
+fn parse_request(payload: &[u8], transfers: usize, expected_request_bytes: usize) -> Result<Request> {
     let take = |at: &mut usize, n: usize| -> Result<&[u8]> {
         let slice = payload.get(*at..*at + n).context("truncated relay request")?;
         *at += n;
@@ -567,6 +536,9 @@ fn parse_request(payload: &[u8], transfers: usize) -> Result<Request> {
     let len = u32::from_be_bytes(take(&mut at, 4)?.try_into()?) as usize;
     if len == 0 || len > MAX_REQUEST {
         bail!("request must be 1-{MAX_REQUEST} bytes");
+    }
+    if transfers > 0 && len != expected_request_bytes {
+        bail!("request length does not match hello commitment");
     }
     let public = take(&mut at, len)?.to_vec();
     let ranges = u16::from_be_bytes(take(&mut at, 2)?.try_into()?) as usize;
@@ -581,50 +553,64 @@ fn parse_request(payload: &[u8], transfers: usize) -> Result<Request> {
         bail!("request hides {bits} bits but the session prepared {transfers} transfers");
     }
     let packed = take(&mut at, bits.div_ceil(8))?;
+    let byte_zk = if bits > 0 {
+        let zk_len = u32::from_be_bytes(take(&mut at, 4)?.try_into()?) as usize;
+        let zk_raw = take(&mut at, zk_len)?;
+        Some(wire::decode::<ByteZkProof>(zk_raw).context("invalid hidden-byte ZK proof")?)
+    } else {
+        None
+    };
     if at != payload.len() {
         bail!("trailing bytes after relay request");
     }
-    // A hidden position that still carried a byte would be sealed as public.
     if hidden.iter().flat_map(|range| &public[range.clone()]).any(|&byte| byte != 0) {
         bail!("hidden request bytes must be zero in the public view");
     }
     let corrections = (0..bits).map(|k| packed[k / 8] & (0x80 >> (k % 8)) != 0).collect();
-    Ok(Request { public, hidden, corrections })
+    Ok(Request {
+        public,
+        hidden,
+        corrections,
+        byte_zk,
+    })
 }
 
-/// Runs one relay session with a supplier and returns what X answered.
-/// The connection closes after it: X sessions are one per connection.
-///
-/// `authorize` sees the public request and its hidden ranges before any key
-/// material is used for it, and must reject anything the job does not allow.
 #[cfg(test)]
 pub async fn run<S>(conn: &mut Conn<S>, config: Arc<ClientConfig>, server_name: &str, authorize: impl Fn(&[u8], &[Range<usize>]) -> Result<()>) -> Result<Outcome>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    run_with_limit(conn, config, server_name, crate::xprove::MAX_RECV, authorize).await
+    run_with_limit(conn, config, server_name, xpolicy::MAX_RECV, authorize).await
 }
 
-pub async fn run_with_limit<S>(conn: &mut Conn<S>, config: Arc<ClientConfig>, server_name: &str, max_recv: usize, authorize: impl Fn(&[u8], &[Range<usize>]) -> Result<()>) -> Result<Outcome>
+pub async fn run_with_limit<S>(
+    conn: &mut Conn<S>,
+    config: Arc<ClientConfig>,
+    server_name: &str,
+    max_recv: usize,
+    authorize: impl Fn(&[u8], &[Range<usize>]) -> Result<()>,
+) -> Result<Outcome>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut received = XReader(Vec::new(), max_recv);
     let sealed = session(conn, config, server_name, authorize, &mut received, None).await?;
     conn.done(None, false).await?;
-    Ok(Outcome { sent: sealed.sent, hidden: sealed.hidden, received: received.0 })
+    Ok(Outcome {
+        sent: sealed.sent,
+        hidden: sealed.hidden,
+        received: received.0,
+    })
 }
 
-/// Runs one web hop for `server_name` on `conn`, up to the complete
-/// response. The verifier authorizes only a request with nothing hidden that
-/// `authorize` accepts (see `webpolicy::authorize`), frames the response with
-/// `reader` (whose framer holds the hop's limits) and holds the hop to
-/// `clock`. Whatever the outcome, a sealed request is opened for the
-/// supplier before this returns. The caller then records the hop and ends
-/// the session with `Conn::done` (OUTCOME) or `Conn::refuse` (FAILED), so the
-/// supplier cannot start the next hop before this one is recorded. Errors
-/// carry a `Failure`; a timing failure also carries its `TimedOut`.
-pub async fn web_session<S>(conn: &mut Conn<S>, config: Arc<ClientConfig>, server_name: &str, authorize: impl Fn(&[u8]) -> Result<()>, reader: &mut WebReader, clock: &mut HopClock) -> Result<Sealed>
+pub async fn web_session<S>(
+    conn: &mut Conn<S>,
+    config: Arc<ClientConfig>,
+    server_name: &str,
+    authorize: impl Fn(&[u8]) -> Result<()>,
+    reader: &mut WebReader,
+    clock: &mut HopClock,
+) -> Result<Sealed>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -637,9 +623,6 @@ where
     session(conn, config, server_name, authorize, reader, Some(clock)).await
 }
 
-/// One whole web hop for tests: `web_session` with the default timing and
-/// the body file `body` (read back into the outcome), then `conclude` for
-/// the OUTCOME frame, and DONE.
 #[cfg(test)]
 pub async fn run_web<S>(
     socket: S,
@@ -665,13 +648,17 @@ where
         }
         None => Vec::new(),
     };
-    let outcome = WebOutcome { sent: sealed.sent, response, tls: sealed.tls, body };
+    let outcome = WebOutcome {
+        sent: sealed.sent,
+        response,
+        tls: sealed.tls,
+        body,
+    };
     let frame = conclude(&outcome)?;
     conn.done(Some(&frame), false).await?;
     Ok(outcome)
 }
 
-/// The next frame, or the hop's first broken timing rule.
 async fn next_frame<T: AsyncRead + Unpin>(reader: &mut FrameReader<T>, clock: &mut Option<&mut HopClock>) -> Result<(u8, Vec<u8>)> {
     let Some(clock) = clock.as_deref_mut() else {
         return reader.recv().await;
@@ -684,9 +671,12 @@ async fn next_frame<T: AsyncRead + Unpin>(reader: &mut FrameReader<T>, clock: &m
     }
 }
 
-/// Tags a timing failure as `session_timeout`.
 fn timed<R: Reader>(error: anyhow::Error) -> anyhow::Error {
-    if error.downcast_ref::<TimedOut>().is_some() { R::tag(error, Failure::SessionTimeout) } else { error }
+    if error.downcast_ref::<TimedOut>().is_some() {
+        R::tag(error, Failure::SessionTimeout)
+    } else {
+        error
+    }
 }
 
 async fn session<S, R: Reader>(
@@ -706,15 +696,39 @@ where
         bail!("relay session must start with a hello");
     }
     let hello: Hello = serde_json::from_slice(&payload).context("invalid relay hello")?;
-    if hello.version != VERSION || hello.transfers > MAX_HIDDEN_BITS || hello.transport != TRANSPORT {
+    if hello.version != VERSION || hello.transfers > MAX_HIDDEN_BITS || !hello.transfers.is_multiple_of(8) || hello.transport != TRANSPORT {
         bail!("unsupported relay hello");
     }
-    if !R::HIDDEN && hello.transfers > 0 {
+    if !R::HIDDEN && (hello.transfers > 0 || hello.request_bytes > 0) {
         return Err(R::tag(anyhow::anyhow!("this session hides nothing from the verifier"), Failure::RequestRejected));
     }
-    let mut ot = (hello.transfers > 0).then(|| VerifierOt::new(hello.transfers));
+    if hello.transfers > 0 && !(1..=MAX_REQUEST).contains(&hello.request_bytes) {
+        bail!("hello with hidden bits must commit a valid request_bytes");
+    }
+
+    let byte_zk_needed = if hello.transfers > 0 {
+        byte_zk::zk_rcot_count(hello.transfers / 8)?
+    } else {
+        0
+    };
+    let forward_budget = hello.transfers + byte_zk_needed;
+    let reverse_budget = if hello.transfers > 0 {
+        sealing_zk::rcot_budget(hello.request_bytes)
+    } else {
+        0
+    };
+
+    let mut forward_ot = (hello.transfers > 0).then(|| FerretSenderChannel::new(forward_budget, FORWARD_WIRE));
+    let mut reverse_ot = if hello.transfers > 0 {
+        let (ch, (rk, rp)) = FerretReceiverChannel::start(reverse_budget, REVERSE_WIRE)?;
+        wire::send(writer, rk, &rp).await?;
+        Some(ch)
+    } else {
+        None
+    };
 
     let mut tls = Some(ClientConnection::new(config, ServerName::try_from(server_name.to_owned())?).map_err(|e| R::tag(e.into(), Failure::TlsFailed))?);
+    let mut tracker = Some(TranscriptTracker::default());
     let mut to_server = 0usize;
     let mut from_server = 0usize;
     let mut keys: Option<(ClientKey, Keys)> = None;
@@ -723,161 +737,261 @@ where
     let mut request: Option<Request> = None;
     let mut sent: Option<(Vec<u8>, Vec<Range<usize>>)> = None;
 
-    // The ClientHello does not depend on the server, so it goes out first.
-    flush_handshake(tls.as_mut().expect("handshake is in progress"), writer, &mut to_server).await.map_err(|e| R::tag(e, Failure::TlsFailed))?;
+    flush_handshake(
+        tls.as_mut().expect("handshake is in progress"),
+        writer,
+        &mut to_server,
+        tracker.as_mut(),
+    )
+    .await
+    .map_err(|e| R::tag(e, Failure::TlsFailed))?;
 
-    // Whatever ends the session after a record was sealed, success or any
-    // failure, the supplier gets the client key and so can always check what
-    // it was made to send. A verifier that sealed and then went quiet would
-    // otherwise be indistinguishable from one hiding a request of its own.
     let outcome: Result<()> = async {
-    loop {
-        let (kind, payload) = next_frame(reader, &mut clock).await.map_err(timed::<R>)?;
-        match kind {
-            wire::CO_SETUP => {
-                let (kind, reply) = ot.as_mut().context("session prepared no transfers")?.on_setup(&payload)?;
-                wire::send(writer, kind, &reply).await?;
-            }
-            wire::CO_PAYLOAD => ot.as_mut().context("session prepared no transfers")?.on_payload(&payload)?,
-            wire::KOS_EXTEND => {
-                if let Some((kind, chi)) = ot.as_mut().context("session prepared no transfers")?.on_extend(&payload)? {
-                    wire::send(writer, kind, &chi).await?;
+        loop {
+            let (kind, payload) = next_frame(reader, &mut clock).await.map_err(timed::<R>)?;
+            match kind {
+                wire::CO_SETUP => {
+                    let (rk, reply) = forward_ot.as_mut().context("session prepared no transfers")?.on_setup(&payload)?;
+                    wire::send(writer, rk, &reply).await?;
                 }
-            }
-            wire::KOS_CHECK => ot.as_mut().context("session prepared no transfers")?.on_check(&payload)?,
-            wire::REQUEST => {
-                if request.is_some() || sent.is_some() {
-                    bail!("a relay session authorizes one request");
-                }
-                let parsed = parse_request(&payload, hello.transfers).map_err(|e| R::tag(e, Failure::RequestRejected))?;
-                authorize(&parsed.public, &parsed.hidden).map_err(|e| R::tag(e, Failure::RequestRejected))?;
-                request = Some(parsed);
-            }
-            wire::FROM_SERVER => {
-                if let Some(clock) = clock.as_deref_mut() {
-                    clock.target(Instant::now(), payload.len());
-                }
-                inbound.extend_from_slice(&payload);
-                while let Some((outer, record)) = record::take(&mut inbound)? {
-                    if let Some(conn) = tls.as_mut() {
-                        let failed = |e: anyhow::Error| R::tag(e, Failure::TlsFailed);
-                        from_server += record.len();
-                        if from_server > MAX_HANDSHAKE {
-                            return Err(failed(anyhow::anyhow!("server handshake is too large")));
-                        }
-                        // One record at a time, so nothing past the handshake is ever inside the TLS library.
-                        // The library takes a bounded amount per call, so a large
-                        // record needs several.
-                        let mut cursor = io::Cursor::new(&record);
-                        while (cursor.position() as usize) < record.len() {
-                            if conn.read_tls(&mut cursor).map_err(|e| failed(e.into()))? == 0 {
-                                return Err(failed(anyhow::anyhow!("TLS library refused handshake bytes")));
-                            }
-                            conn.process_new_packets().context("TLS handshake with the server failed").map_err(failed)?;
-                        }
-                        flush_handshake(conn, writer, &mut to_server).await.map_err(failed)?;
-                        if !conn.is_handshaking() {
-                            let conn = tls.take().expect("handshake just completed");
-                            server_tls = Some(tls_info(&conn));
-                            keys = Some(traffic_keys(conn).map_err(failed)?);
-                        }
-                        continue;
+                wire::CO_PAYLOAD => forward_ot.as_mut().context("session prepared no transfers")?.on_payload(&payload)?,
+                wire::KOS_EXTEND => {
+                    if let Some((rk, chi)) = forward_ot.as_mut().context("session prepared no transfers")?.on_kos_extend(&payload)? {
+                        wire::send(writer, rk, &chi).await?;
                     }
-                    let (_, server) = keys.as_mut().expect("keys exist once the handshake is done");
-                    if outer != record::APPLICATION_DATA {
-                        bail!("server sent an unprotected record after the handshake");
+                }
+                wire::KOS_CHECK => forward_ot.as_mut().context("session prepared no transfers")?.on_kos_check(&payload)?,
+                wire::FERRET_INIT => forward_ot.as_mut().context("session prepared no transfers")?.on_ferret_init(&payload)?,
+                wire::FERRET_RECV_EXTEND => {
+                    let (rk, ext) = forward_ot.as_mut().context("session prepared no transfers")?.on_ferret_recv_extend(&payload)?;
+                    wire::send(writer, rk, &ext).await?;
+                }
+                wire::FERRET_RECV_CHECK => {
+                    let (rk, chk) = forward_ot.as_mut().context("session prepared no transfers")?.on_ferret_recv_check(&payload)?;
+                    wire::send(writer, rk, &chk).await?;
+                }
+                wire::REV_CO_CHOOSE => {
+                    for (rk, frame) in reverse_ot.as_mut().context("session prepared no reverse OT")?.on_choose(&payload)? {
+                        wire::send(writer, rk, &frame).await?;
                     }
-                    match server.open(&record)? {
-                        (record::APPLICATION_DATA, data) => {
-                            if sent.is_none() {
-                                bail!("server sent application data before the request");
+                }
+                wire::REV_KOS_CHI => {
+                    for (rk, frame) in reverse_ot.as_mut().context("session prepared no reverse OT")?.on_kos_chi(&payload)? {
+                        wire::send(writer, rk, &frame).await?;
+                    }
+                }
+                wire::REV_FERRET_SEND_EXTEND => {
+                    let (rk, chk) = reverse_ot.as_mut().context("session prepared no reverse OT")?.on_ferret_send_extend(&payload)?;
+                    wire::send(writer, rk, &chk).await?;
+                }
+                wire::REV_FERRET_SEND_CHECK => {
+                    if let Some((rk, more)) = reverse_ot.as_mut().context("session prepared no reverse OT")?.on_ferret_send_check(&payload)? {
+                        wire::send(writer, rk, &more).await?;
+                    }
+                }
+                wire::REQUEST => {
+                    if request.is_some() || sent.is_some() {
+                        bail!("a relay session authorizes one request");
+                    }
+                    let parsed = parse_request(&payload, hello.transfers, hello.request_bytes).map_err(|e| R::tag(e, Failure::RequestRejected))?;
+                    authorize(&parsed.public, &parsed.hidden).map_err(|e| R::tag(e, Failure::RequestRejected))?;
+                    request = Some(parsed);
+                }
+                wire::FROM_SERVER => {
+                    if let Some(clock) = clock.as_deref_mut() {
+                        clock.target(Instant::now(), payload.len());
+                    }
+                    inbound.extend_from_slice(&payload);
+                    while let Some((outer, record)) = record::take(&mut inbound)? {
+                        if let Some(conn) = tls.as_mut() {
+                            let failed = |e: anyhow::Error| R::tag(e, Failure::TlsFailed);
+                            from_server += record.len();
+                            if from_server > MAX_HANDSHAKE {
+                                return Err(failed(anyhow::anyhow!("server handshake is too large")));
                             }
-                            if !data.is_empty()
-                                && let Some(clock) = clock.as_deref_mut()
-                            {
-                                clock.first_byte(Instant::now());
-                            }
-                            let complete = response.push(&data)?;
-                            response.flush().await?;
-                            if R::PLAIN {
-                                for chunk in data.chunks(CHUNK) {
-                                    wire::send(writer, wire::PLAIN, chunk).await?;
+                            if let Some(tr) = tracker.as_mut() {
+                                if outer == record::HANDSHAKE {
+                                    tr.on_server_plaintext(&record[5..]).map_err(failed)?;
+                                } else if outer == record::APPLICATION_DATA {
+                                    tr.on_server_encrypted_record(&record).map_err(failed)?;
                                 }
                             }
-                            // X closes right behind a `Connection: close` response, and
-                            // that alert can share a frame with the last data record.
-                            // Stop at the response's own end rather than reading on.
-                            if complete {
+                            let mut cursor = io::Cursor::new(&record);
+                            while (cursor.position() as usize) < record.len() {
+                                if conn.read_tls(&mut cursor).map_err(|e| failed(e.into()))? == 0 {
+                                    return Err(failed(anyhow::anyhow!("TLS library refused handshake bytes")));
+                                }
+                                let (res, captured) = sealing_zk::with_ecdhe_capture(|| conn.process_new_packets());
+                                res.context("TLS handshake with the server failed").map_err(failed)?;
+                                if let (Some(secret), Some(tr)) = (captured, tracker.as_mut()) {
+                                    tr.set_ecdhe(secret).map_err(failed)?;
+                                }
+                            }
+                            flush_handshake(conn, writer, &mut to_server, tracker.as_mut()).await.map_err(failed)?;
+                            if !conn.is_handshaking() {
+                                let conn = tls.take().expect("handshake just completed");
+                                server_tls = Some(tls_info(&conn));
+                                keys = Some(traffic_keys(conn).map_err(failed)?);
+                            }
+                            continue;
+                        }
+                        let (_, server) = keys.as_mut().expect("keys exist once the handshake is done");
+                        if outer != record::APPLICATION_DATA {
+                            bail!("server sent an unprotected record after the handshake");
+                        }
+                        match server.open(&record)? {
+                            (record::APPLICATION_DATA, data) => {
+                                if sent.is_none() {
+                                    bail!("server sent application data before the request");
+                                }
+                                if !data.is_empty()
+                                    && let Some(clock) = clock.as_deref_mut()
+                                {
+                                    clock.first_byte(Instant::now());
+                                }
+                                let complete = response.push(&data)?;
+                                response.flush().await?;
+                                if R::PLAIN {
+                                    for chunk in data.chunks(CHUNK) {
+                                        wire::send(writer, wire::PLAIN, chunk).await?;
+                                    }
+                                }
+                                if complete {
+                                    break;
+                                }
+                            }
+                            (record::HANDSHAKE, message) if message.first() == Some(&4) => {}
+                            (record::HANDSHAKE, _) => bail!("unsupported post-handshake message"),
+                            (record::ALERT, alert) if alert == [1, 0] => {
+                                if sent.is_none() {
+                                    return Err(R::tag(anyhow::anyhow!("server closed before the response was complete"), Failure::ServerClosed));
+                                }
+                                response.close_notify()?;
                                 break;
                             }
+                            (record::ALERT, _) => return Err(R::tag(anyhow::anyhow!("server sent a TLS alert"), Failure::ServerClosed)),
+                            _ => bail!("unexpected TLS content type"),
                         }
-                        // Session tickets are the only post-handshake message a plain read expects.
-                        (record::HANDSHAKE, message) if message.first() == Some(&4) => {}
-                        (record::HANDSHAKE, _) => bail!("unsupported post-handshake message"),
-                        // An authenticated close ends a response whose length is the connection's.
-                        (record::ALERT, alert) if alert == [1, 0] => {
-                            if sent.is_none() {
-                                return Err(R::tag(anyhow::anyhow!("server closed before the response was complete"), Failure::ServerClosed));
-                            }
-                            response.close_notify()?;
-                            break;
-                        }
-                        (record::ALERT, _) => return Err(R::tag(anyhow::anyhow!("server sent a TLS alert"), Failure::ServerClosed)),
-                        _ => bail!("unexpected TLS content type"),
                     }
                 }
+                wire::SERVER_EOF => {
+                    let failure = if tls.is_some() { Failure::TlsFailed } else { Failure::ServerClosed };
+                    return Err(R::tag(anyhow::anyhow!("server connection ended before the response was complete"), failure));
+                }
+                _ => bail!("unexpected relay frame {kind}"),
             }
-            wire::SERVER_EOF => {
-                let failure = if tls.is_some() { Failure::TlsFailed } else { Failure::ServerClosed };
-                return Err(R::tag(anyhow::anyhow!("server connection ended before the response was complete"), failure));
-            }
-            _ => bail!("unexpected relay frame {kind}"),
-        }
 
-        if sent.is_none()
-            && let (Some(parsed), Some((client, _))) = (request.as_ref(), keys.as_ref())
-            && ot.as_ref().is_none_or(VerifierOt::ready)
-        {
-            let transfers = match ot.as_mut() {
-                Some(ot) => ot.take(hello.transfers)?,
-                None => Vec::new(),
-            };
-            let material = tag::verifier_material(&client.key, &client.iv, client.seq, &parsed.public, &parsed.hidden, &parsed.corrections, &transfers)?;
-            // From here this key and sequence number are spent: there is no
-            // second material for this record, whatever happens next.
-            let parsed = request.take().expect("request was just read");
-            sent = Some((parsed.public, parsed.hidden));
-            let mut payload = Vec::with_capacity(4 + material.ciphertext.len() + 16 + 16 * material.masked.len());
-            payload.extend_from_slice(&(material.ciphertext.len() as u32).to_be_bytes());
-            payload.extend_from_slice(&material.ciphertext);
-            payload.extend_from_slice(&material.tag_share);
-            material.masked.iter().for_each(|block| payload.extend_from_slice(block));
-            wire::send(writer, wire::MATERIAL, &payload).await?;
+            if sent.is_none()
+                && request.is_some()
+                && keys.is_some()
+                && forward_ot.as_ref().is_none_or(FerretSenderChannel::ready)
+                && reverse_ot.as_ref().is_none_or(FerretReceiverChannel::ready)
+            {
+                let parsed = request.take().expect("request is present");
+                let (client, _) = keys.as_ref().expect("keys are present");
+                if hello.transfers == 0 {
+                    let material = tag::verifier_material(&client.key, &client.iv, client.seq, &parsed.public, &[], &[], &[], [0u8; 16], &[])?;
+                    sent = Some((parsed.public, parsed.hidden));
+                    let mut payload = Vec::with_capacity(4 + material.ciphertext.len() + 16);
+                    payload.extend_from_slice(&(material.ciphertext.len() as u32).to_be_bytes());
+                    payload.extend_from_slice(&material.ciphertext);
+                    payload.extend_from_slice(&material.tag_share);
+                    wire::send(writer, wire::MATERIAL, &payload).await?;
+                } else {
+                    let fwd = forward_ot.as_mut().expect("forward OT present");
+                    let rev = reverse_ot.as_mut().expect("reverse OT present");
+                    let forward_delta = fwd.delta();
+                    let mut rot_keys = fwd.take_rcot(hello.transfers)?;
+                    let mut zk_keys = fwd.take_rcot(byte_zk_needed)?;
+                    let byte_proof = parsed.byte_zk.context("missing hidden-byte ZK proof").map_err(|e| R::tag(e, Failure::RequestRejected))?;
+                    byte_zk::verify(hello.transfers / 8, forward_delta, &rot_keys, &parsed.corrections, &zk_keys, byte_proof)
+                        .map_err(|e| R::tag(e, Failure::RequestRejected))?;
+                    for b in &mut zk_keys {
+                        let mut raw = b.to_bytes();
+                        raw.zeroize();
+                        *b = mpz_core::Block::from(raw);
+                    }
+
+                    let mut c_pub_preview = parsed.public.clone();
+                    c_pub_preview.push(record::APPLICATION_DATA);
+                    let preview_nonce = record::nonce(&client.iv, client.seq);
+                    let _ = record::aes128_gcm_seal_in_place(&client.key, &preview_nonce, &record::aad(c_pub_preview.len()), &mut c_pub_preview);
+
+                    let (sh_hash, fin_rec, witness) = tracker
+                        .take()
+                        .context("handshake transcript unavailable")?
+                        .into_verifier_witness()?;
+                    let stmt = PublicStatement {
+                        sh_transcript_hash: sh_hash,
+                        client_finished_record: fin_rec,
+                        public_request: &parsed.public,
+                        hidden: &parsed.hidden,
+                        c_pub: &c_pub_preview,
+                    };
+                    let (mut rev_choices, mut rev_macs) = rev.take_rcot(reverse_budget)?;
+                    let p_out = sealing_zk::prove(&stmt, &witness, &rev_choices, &rev_macs)?;
+                    rev_choices.zeroize();
+                    for b in &mut rev_macs {
+                        let mut raw = b.to_bytes();
+                        raw.zeroize();
+                        *b = mpz_core::Block::from(raw);
+                    }
+
+                    let mut transfers = derive_dual_rot_sender(forward_delta, &rot_keys);
+                    for b in &mut rot_keys {
+                        let mut raw = b.to_bytes();
+                        raw.zeroize();
+                        *b = mpz_core::Block::from(raw);
+                    }
+                    let material = tag::verifier_material(
+                        &client.key,
+                        &client.iv,
+                        client.seq,
+                        &parsed.public,
+                        &parsed.hidden,
+                        &parsed.corrections,
+                        &transfers,
+                        p_out.t_pub_vole_mac,
+                        &p_out.corr_vole_macs,
+                    )?;
+                    for pair in &mut transfers {
+                        for (a, b) in pair {
+                            a.zeroize();
+                            b.zeroize();
+                        }
+                    }
+
+                    sent = Some((parsed.public, parsed.hidden));
+                    let zk_bytes = wire::encode(&p_out.proof)?;
+                    wire::send(writer, wire::SEALING_ZK, &zk_bytes).await?;
+
+                    let mut payload = Vec::with_capacity(4 + material.ciphertext.len() + 32 + 32 * material.masked.len());
+                    payload.extend_from_slice(&(material.ciphertext.len() as u32).to_be_bytes());
+                    payload.extend_from_slice(&material.ciphertext);
+                    payload.extend_from_slice(&material.tag_share);
+                    payload.extend_from_slice(&material.tag_mac_share);
+                    material.masked.iter().for_each(|block| payload.extend_from_slice(block));
+                    material.masked_mac.iter().for_each(|block| payload.extend_from_slice(block));
+                    wire::send(writer, wire::MATERIAL, &payload).await?;
+                }
+                if let Some(clock) = clock.as_deref_mut() {
+                    clock.request_sent(Instant::now());
+                }
+            }
+            if sent.is_some() && response.complete() {
+                break;
+            }
             if let Some(clock) = clock.as_deref_mut() {
-                clock.request_sent(Instant::now());
+                let now = Instant::now();
+                if now >= clock.wake() {
+                    clock.check(now).map_err(|e| timed::<R>(e.into()))?;
+                }
             }
         }
-        if sent.is_some() && response.complete() {
-            break;
-        }
-        // A busy session may never let the timer win the race for the
-        // next frame, so the rules are checked here too.
-        if let Some(clock) = clock.as_deref_mut() {
-            let now = Instant::now();
-            if now >= clock.wake() {
-                clock.check(now).map_err(|e| timed::<R>(e.into()))?;
-            }
-        }
-    }
-    Ok(())
+        Ok(())
     }
     .await;
-    // The client key has no further use to us once a record is sealed:
-    // there is no second material for it. Hand it over, on success or
-    // failure, so the supplier can check that the record it completed was
-    // its own request and nothing else. Best effort on failure: the supplier
-    // reports a sealed record that is never opened as unopened
-    // (node::UNOPENED), which counts toward resting its relay.
+
     if sent.is_some()
         && let Some((client, _)) = keys.as_ref()
     {
@@ -888,12 +1002,14 @@ where
             opening?;
         }
     }
-    // Both keys are wiped here, as the session's state goes, before the
-    // connection could serve another session.
     drop(keys);
     outcome?;
     let (sent, hidden) = sent.expect("loop ends only after a request was sent");
-    Ok(Sealed { sent, hidden, tls: server_tls.expect("a request is sent only after the handshake") })
+    Ok(Sealed {
+        sent,
+        hidden,
+        tls: server_tls.expect("a request is sent only after the handshake"),
+    })
 }
 
 fn tls_info(conn: &ClientConnection) -> TlsInfo {
@@ -910,9 +1026,12 @@ fn tls_info(conn: &ClientConnection) -> TlsInfo {
     }
 }
 
-/// Forwards whatever the handshake wants to write. Nothing is written
-/// through the TLS library after the handshake.
-async fn flush_handshake<W: AsyncWrite + Unpin>(conn: &mut ClientConnection, writer: &mut W, total: &mut usize) -> Result<()> {
+async fn flush_handshake<W: AsyncWrite + Unpin>(
+    conn: &mut ClientConnection,
+    writer: &mut W,
+    total: &mut usize,
+    mut tracker: Option<&mut TranscriptTracker>,
+) -> Result<()> {
     let mut out = Vec::new();
     while conn.wants_write() {
         conn.write_tls(&mut out)?;
@@ -921,14 +1040,22 @@ async fn flush_handshake<W: AsyncWrite + Unpin>(conn: &mut ClientConnection, wri
     if *total > MAX_HANDSHAKE {
         bail!("client handshake is too large");
     }
+    if let Some(tr) = tracker.as_deref_mut() {
+        let mut inspect = out.clone();
+        while let Some((outer, rec)) = record::take(&mut inspect)? {
+            if outer == record::HANDSHAKE {
+                tr.on_client_plaintext(&rec[5..])?;
+            } else if outer == record::APPLICATION_DATA {
+                tr.set_client_finished(&rec)?;
+            }
+        }
+    }
     for chunk in out.chunks(CHUNK) {
         wire::send(writer, wire::TO_SERVER, chunk).await?;
     }
     Ok(())
 }
 
-/// The client write key of the session's one request record: kept until
-/// OPENING reveals it, and wiped when dropped.
 struct ClientKey {
     key: [u8; 16],
     iv: [u8; 12],
@@ -943,29 +1070,31 @@ impl Drop for ClientKey {
     }
 }
 
-/// Takes both application traffic keys out of the finished handshake.
-/// rustls wipes its own copies (`AeadKey`) when they drop.
 fn traffic_keys(conn: ClientConnection) -> Result<(ClientKey, Keys)> {
     if conn.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
         bail!("server did not negotiate TLS 1.3");
     }
     let secrets = conn.dangerous_extract_secrets().context("extracting TLS traffic keys")?;
     let part = |(seq, secrets): (u64, ConnectionTrafficSecrets)| -> Result<ClientKey> {
-        let ConnectionTrafficSecrets::Aes128Gcm { key, iv } = secrets else { bail!("server did not negotiate AES-128-GCM") };
-        Ok(ClientKey { key: key.as_ref().try_into().context("unexpected traffic key length")?, iv: iv.as_ref().try_into().context("unexpected traffic IV length")?, seq })
+        let ConnectionTrafficSecrets::Aes128Gcm { key, iv } = secrets else {
+            bail!("server did not negotiate AES-128-GCM")
+        };
+        Ok(ClientKey {
+            key: key.as_ref().try_into().context("unexpected traffic key length")?,
+            iv: iv.as_ref().try_into().context("unexpected traffic IV length")?,
+            seq,
+        })
     };
     let client = part(secrets.tx)?;
     let server = part(secrets.rx)?;
     Ok((client, Keys::new(&server.key, server.iv, server.seq)?))
 }
 
-/// The X policy's request check alone, for tests that have no job.
 #[cfg(test)]
 pub fn authorize_x(public: &[u8], hidden: &[Range<usize>]) -> Result<()> {
     xpolicy::check_request(public, hidden).map(|_| ())
 }
 
-/// The Reddit public-read request check alone, for relay tests without a job.
 #[cfg(test)]
 pub fn authorize_reddit(public: &[u8], hidden: &[Range<usize>]) -> Result<()> {
     crate::redditpolicy::check_request(public, hidden).map(|_| ())

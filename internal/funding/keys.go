@@ -1,6 +1,3 @@
-// Package funding validates the pinned v2 protocol's signed quotes and account
-// evidence. The current protocol is a test-USDC prototype; these checks alone
-// do not establish real paid eligibility or authorize provider execution.
 package funding
 
 import (
@@ -61,8 +58,6 @@ func (k Key) String() string {
 	return out
 }
 
-// PDA follows Solana's canonical descending bump search. The curve check uses
-// the maintained Edwards decoder, including accepted noncanonical encodings.
 func PDA(program Key, seeds ...[]byte) (Key, byte, error) {
 	if len(seeds) > 15 {
 		return Key{}, 0, ErrInvalid

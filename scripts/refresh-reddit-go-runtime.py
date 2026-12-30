@@ -16,8 +16,6 @@ from pathlib import Path
 
 MODULE = "github.com/teslashibe/reddit-go"
 REPOSITORY = "https://github.com/teslashibe/reddit-go"
-# Upstream's post-insights test runs on a page captured while signed in, which
-# identifies the account. Upstream keeps it; public snapshots leave it out.
 LOGGED_IN_CAPTURES = ("testdata/poststats_", "poststats_unit_test.go")
 
 
@@ -38,7 +36,6 @@ def main():
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise SystemExit("Invalid upstream revision")
     names = sorted(git(args.source, "ls-tree", "-r", "--name-only", revision).decode().splitlines())
-    # Keep upstream engineering notes and CI configuration out of public releases.
     names = [name for name in names if not name.startswith(("docs/", ".claude/", ".cursor/", ".github/"))]
     names = [name for name in names if not name.startswith(LOGGED_IN_CAPTURES)]
     if not names or not any(name.endswith(".go") for name in names):

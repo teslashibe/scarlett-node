@@ -30,7 +30,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// scriptedBrowser is a ready browser tier that renders one fixed page.
 type scriptedBrowser struct {
 	mu       sync.Mutex
 	dir      string
@@ -39,7 +38,6 @@ type scriptedBrowser struct {
 	doms     []string
 }
 
-// renderedDOM is the page the scripted browser renders.
 const renderedDOM = "<p>rendered</p>"
 
 const syntheticUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
@@ -56,7 +54,7 @@ func (s *scriptedBrowser) Fetch(_ context.Context, req worker.BrowserFetchReques
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.fetches = append(s.fetches, req)
-	// The DOM travels as a file the worker owns from here on.
+
 	dom := filepath.Join(s.dir, fmt.Sprintf("dom-%d.html", len(s.fetches)))
 	if err := os.WriteFile(dom, []byte(renderedDOM), 0o600); err != nil {
 		return worker.BrowserFetchResult{}, err
@@ -88,11 +86,6 @@ func leaseFixture(t *testing.T, name string) coordinator.Lease {
 	return l
 }
 
-// A web node with the browser on advertises it inside web, takes a browser
-// offer into a browser slot, uploads the rendered copy to /browser-result,
-// re-fetches through the relay helper with the browser's User-Agent and
-// clearance cookie only, and reports proven. A relay offer carrying the
-// pre-warm hint starts the browser.
 func TestRunLoopServesWebBrowserLease(t *testing.T) {
 	for _, tc := range []struct{ name, fixture string }{{"browser job", "lease-web-browser-offer.json"}, {"pre-warm hint", "lease-web-prewarm-offer.json"}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,7 +148,7 @@ func TestRunLoopServesWebBrowserLease(t *testing.T) {
 					accepted.VerifierToken = strings.Repeat("ab", 32)
 					json.NewEncoder(w).Encode(coordinator.LeaseAcceptance{Version: coordinator.Version, State: "leased", FundingAuthority: "production_receipt", Lease: accepted})
 				case "/api/node/v1/jobs/" + offer.JobID + "/browser-result/parts":
-					// Nothing stored yet: the node sends every part.
+
 					if r.Method != http.MethodGet {
 						w.WriteHeader(http.StatusMethodNotAllowed)
 						return
@@ -192,7 +185,7 @@ func TestRunLoopServesWebBrowserLease(t *testing.T) {
 				}
 			}))
 			t.Cleanup(server.Close)
-			c := config.Config{Executor: config.ExecutorServices, Services: []string{"web"}, Profile: "standard", StateDir: filepath.Join(dir, "state"), AccountsFile: filepath.Join(dir, "state", "accounts.json"), AccountsRequired: true, Credential: "synthetic-credential", NodeID: "synthetic-node", CodexConcurrency: 1, XConcurrency: 1, WebConcurrency: 2, WebBrowser: true, Bid: 100, Verifier: "verifier:7047", Prover: prover, JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 32768, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second, DiagnosticsDisabled: true}
+			c := config.Config{Executor: config.ExecutorServices, Services: []string{"web"}, Profile: "standard", StateDir: filepath.Join(dir, "state"), AccountsFile: filepath.Join(dir, "state", "accounts.json"), AccountsRequired: true, Credential: "synthetic-credential", NodeID: "synthetic-node", XConcurrency: 1, WebConcurrency: 2, WebBrowser: true, Bid: 100, Verifier: "verifier:7047", Prover: prover, JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 32768, InferenceTimeout: 3 * time.Second, DiagnosticsDisabled: true}
 			c.Coordinator = server.URL
 			c.CoordinatorCA = filepath.Join(privateTestDir(t), "synthetic-coordinator-ca.pem")
 			if err := writePrivateFixture(c.CoordinatorCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
@@ -214,7 +207,7 @@ func TestRunLoopServesWebBrowserLease(t *testing.T) {
 				reader.Close()
 			}()
 			first := <-heartbeats
-			web := first.Services[2]
+			web := first.Services[1]
 			if web.Kind != "web" || web.Browser == nil || !reflect.DeepEqual(*web.Browser, coordinator.BrowserHealth{State: "ready", Capacity: 1, Version: "155.0.8059.39", KillBytes: 16 << 30}) || first.Capacity != 2 {
 				t.Fatalf("browser heartbeat %+v %+v", web, web.Browser)
 			}
@@ -237,13 +230,12 @@ func TestRunLoopServesWebBrowserLease(t *testing.T) {
 				t.Fatalf("helper input %v", err)
 			}
 			prewarms, fetches := browser.counts()
-			// Prewarm runs beside the acceptance; give it a moment.
+
 			for start := time.Now(); prewarms == 0 && time.Since(start) < 2*time.Second; time.Sleep(10 * time.Millisecond) {
 				prewarms, fetches = browser.counts()
 			}
 			if tc.fixture == "lease-web-prewarm-offer.json" {
-				// A relay job: no browser work, no node headers, no upload;
-				// the hint started the browser.
+
 				if in["node_headers"] != nil || fetches != 0 || prewarms != 1 || len(uploads) != 0 {
 					t.Fatalf("relay job with the hint: headers %v fetches %d prewarms %d", in["node_headers"], fetches, prewarms)
 				}
@@ -271,8 +263,7 @@ func TestRunLoopServesWebBrowserLease(t *testing.T) {
 				strings.Contains(string(raw), renderedDOM) || strings.Contains(string(raw), "synthetic-clearance") || strings.Contains(string(raw), "synthetic-session") {
 				t.Fatalf("manifest %s %v", raw, err)
 			}
-			// The DOM arrived as one gzip part, sent before the manifest and
-			// bound to the lease and the upload digest.
+
 			mu.Lock()
 			part, partReqs := parts[1], partRequests
 			mu.Unlock()
@@ -288,7 +279,7 @@ func TestRunLoopServesWebBrowserLease(t *testing.T) {
 			if dom, err := io.ReadAll(zr); err != nil || string(dom) != renderedDOM {
 				t.Fatalf("uploaded DOM %q %v", dom, err)
 			}
-			// The browser slot is released with the job.
+
 			deadline := time.After(10 * time.Second)
 			for {
 				var h coordinator.Heartbeat
@@ -297,11 +288,11 @@ func TestRunLoopServesWebBrowserLease(t *testing.T) {
 				case <-deadline:
 					t.Fatal("browser slot not released")
 				}
-				if web := h.Services[2]; web.InFlight == 0 && web.Browser != nil && web.Browser.InFlight == 0 {
+				if web := h.Services[1]; web.InFlight == 0 && web.Browser != nil && web.Browser.InFlight == 0 {
 					break
 				}
 			}
-			// The worker deleted the DOM file and its gzip stream.
+
 			browser.mu.Lock()
 			doms := browser.doms
 			browser.mu.Unlock()

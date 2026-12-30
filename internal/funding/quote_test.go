@@ -73,7 +73,7 @@ func TestAnchorBorshSignatureAndPDAVectors(t *testing.T) {
 	if e != nil || escrow.String() != v.Escrow || bump != v.EscrowBump {
 		t.Fatal("escrow PDA disagrees with Solana", e)
 	}
-	// A funded quote may be past quote expiry but still before the job deadline.
+
 	if _, e = VerifyQuote(trust, raw, sig, expected, time.Unix(v.Now+30, 0)); e != nil {
 		t.Fatal("funded quote prematurely expired", e)
 	}
@@ -125,7 +125,7 @@ func TestQuoteCannotChangeOwnerRequestServiceBoundsOrLocalPins(t *testing.T) {
 
 func TestSignedInvalidQuoteStillFailsSemanticChecks(t *testing.T) {
 	v, trust, expected, raw, _ := fixture(t)
-	// The signing seed is a public synthetic fixture, never a production key.
+
 	seed := filled(7)
 	private := ed25519.NewKeyFromSeed(seed[:])
 	for name, edit := range map[string]func([]byte, *Expected){

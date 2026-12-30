@@ -14,9 +14,7 @@ import (
 
 func storeURI(path string) string {
 	p := filepath.ToSlash(path)
-	// SQLite's portable Go VFS needs the drive path itself on Windows. A
-	// file:///C:/ URI leaves a /C:/ prefix that its Go filesystem cannot open.
-	// Escape the filename separately so profile names cannot supply URI options.
+
 	u := url.URL{Path: p}
 	q := url.Values{"mode": {"ro"}, "immutable": {"1"}, "_pragma": {"query_only(ON)", "trusted_schema(OFF)", "busy_timeout(0)", "mmap_size(0)"}}
 	return "file:" + u.EscapedPath() + "?" + q.Encode()
@@ -99,7 +97,7 @@ func readChrome(ctx context.Context, conn *sql.Conn, path string, selected selec
 	if conn.QueryRowContext(ctx, "SELECT value FROM meta WHERE key='version'").Scan(&version) != nil || version < 1 || version > 1000 {
 		return Invalid
 	}
-	// Chrome added partition keys without changing the cookie file name.
+
 	partition := "''"
 	columns, err := conn.QueryContext(ctx, "PRAGMA table_info(cookies)")
 	if err != nil {

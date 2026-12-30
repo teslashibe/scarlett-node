@@ -15,16 +15,11 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// keeperX stands in for X behind the warm-client cache: it answers the two
-// session-validation reads and counts every request by the auth cookie it
-// carried. Nothing here reaches a network. The bootstrap pages answer 404, so
-// clients are built without transaction-ID material, which these tests do not
-// need.
 type keeperX struct {
 	mu      sync.Mutex
 	byToken map[string]int
 	refuse  atomic.Bool
-	// missing makes the Viewer read answer 404, as a rotated query ID does.
+
 	missing atomic.Bool
 }
 
@@ -88,10 +83,8 @@ func eventually(t *testing.T, what string, ok func() bool) {
 	}
 }
 
-// A validated build's outcome moves the account exactly as a job's would, but
-// success only promotes configured to ready and in-flight counts stay put.
 func TestXValidatedAppliesBuildOutcomesToThePool(t *testing.T) {
-	p := poolFixture(t, "codex", "x_read")
+	p := poolFixture(t, "reddit_read", "x_read")
 	session := p.config.XSession
 	if s := healthKind(t, p, "x_read"); s.State != "configured" {
 		t.Fatal("fixture state", s.State)
@@ -112,7 +105,7 @@ func TestXValidatedAppliesBuildOutcomesToThePool(t *testing.T) {
 	if s := healthKind(t, p, "x_read"); s.State != "unreachable" || s.LastErrorCode != "x_request_failed" || s.Capacity != 0 {
 		t.Fatalf("unreachable X at build: %+v", s)
 	}
-	// A validation does not end a rest early.
+
 	p.xValidated(session, worker.XSessionStamp(session), "")
 	if s := healthKind(t, p, "x_read"); s.State != "unreachable" {
 		t.Fatal("validation ended a rest", s.State)
@@ -141,17 +134,16 @@ func TestXValidatedAppliesBuildOutcomesToThePool(t *testing.T) {
 	if refused.acquire("x_read") {
 		t.Fatal("refused session still leasable")
 	}
-	// Success never clears an authentication failure; only a new file does.
+
 	refused.xValidated(refused.config.XSession, worker.XSessionStamp(refused.config.XSession), "")
 	if s := healthKind(t, refused, "x_read"); s.State != "auth_required" {
 		t.Fatal("validation cleared an authentication failure", s.State)
 	}
-	// The failure survives a restart, as a job's does.
+
 	if s := healthKind(t, newServicePool(refused.config), "x_read"); s.State != "auth_required" {
 		t.Fatal("refused session not persisted", s.State)
 	}
 
-	// Managed accounts are found by their session path.
 	m := multiPool(t)
 	accounts := m.xAccounts()
 	m.xValidated(accounts[1].Path, worker.XSessionStamp(accounts[1].Path), "")
@@ -159,13 +151,11 @@ func TestXValidatedAppliesBuildOutcomesToThePool(t *testing.T) {
 	for _, a := range m.accountStatus() {
 		states[a.Service+":"+a.ID] = a.State
 	}
-	if states["x_read:two"] != "ready" || states["x_read:one"] != "configured" || states["codex:two"] != "configured" {
+	if states["x_read:two"] != "ready" || states["x_read:one"] != "configured" || states["reddit_read:two"] != "ready" {
 		t.Fatalf("managed validation: %v", states)
 	}
 }
 
-// The paths handed to Retain cover every X session the pool still holds,
-// including a removed account that is still draining a job.
 func TestXSessionPathsIncludeDrainingAccounts(t *testing.T) {
 	m := multiPool(t)
 	accounts := m.xAccounts()
@@ -198,8 +188,6 @@ func TestXSessionPathsIncludeDrainingAccounts(t *testing.T) {
 	}
 }
 
-// The keeper warms the account at start and reports it ready without a job;
-// a session X refuses is reported auth_required and not asked about again.
 func TestXKeeperReportsValidatedReadiness(t *testing.T) {
 	p := poolFixture(t, "x_read")
 	x := &keeperX{}
@@ -218,13 +206,11 @@ func TestXKeeperReportsValidatedReadiness(t *testing.T) {
 	}
 }
 
-// The keeper builds a client for an account that becomes usable after start,
-// in the background, and evicts the client of an account that is removed.
 func TestXKeeperWarmsLateAccountsAndEvictsRemovedOnes(t *testing.T) {
 	m := multiPool(t)
 	m.config.XRefresh = 40 * time.Millisecond
 	accounts := m.xAccounts()
-	// Account two starts without a usable session.
+
 	writePrivateFixture(accounts[1].Path, []byte(`{}`), 0600)
 	x := &keeperX{}
 	keeperFixture(t, m, x)
@@ -243,7 +229,6 @@ func TestXKeeperWarmsLateAccountsAndEvictsRemovedOnes(t *testing.T) {
 	writePrivateFixture(accounts[1].Path, []byte(`{"auth_token":"late-auth","ct0":"late-csrf"}`), 0600)
 	eventually(t, "the late account to become ready without a job", func() bool { return state("two") == "ready" })
 
-	// Remove account two: its refresh stops; account one's goes on.
 	f, e := loadAccounts(m.config.AccountsFile)
 	if e != nil {
 		t.Fatal(e)
@@ -257,7 +242,7 @@ func TestXKeeperWarmsLateAccountsAndEvictsRemovedOnes(t *testing.T) {
 	f.Accounts = kept
 	saveAccountFixture(t, m, f)
 	eventually(t, "the removed account to leave the pool", func() bool { return state("two") == "" })
-	time.Sleep(100 * time.Millisecond) // a keeper tick, and any refresh already running
+	time.Sleep(100 * time.Millisecond)
 	gone, live := x.requests("late-auth"), x.requests("synthetic-private-auth-one")
 	eventually(t, "the kept account to keep refreshing", func() bool { return x.requests("synthetic-private-auth-one") >= live+4 })
 	if after := x.requests("late-auth"); after != gone {
@@ -265,14 +250,12 @@ func TestXKeeperWarmsLateAccountsAndEvictsRemovedOnes(t *testing.T) {
 	}
 }
 
-// Stopping the keeper waits for a check that is under way, so nothing can
-// reach the cache after the caller goes on to stop it.
 func TestXKeeperStopWaitsForTheKeeper(t *testing.T) {
 	p := poolFixture(t, "x_read")
 	clients := worker.NewXClients()
 	clients.Base = &keeperX{}
 	t.Cleanup(clients.Stop)
-	// The keeper's first pool call waits here.
+
 	p.mu.Lock()
 	stop := startXKeeper(context.Background(), p.config, clients, p, 10*time.Millisecond)
 	stopped := make(chan struct{})
@@ -291,8 +274,6 @@ func TestXKeeperStopWaitsForTheKeeper(t *testing.T) {
 	}
 }
 
-// A build whose validation X answers with not-found rests the account like an
-// unreachable X; it is not parked as refused until its session file changes.
 func TestXKeeperDoesNotParkAnAccountOnANotFoundValidation(t *testing.T) {
 	p := poolFixture(t, "x_read")
 	x := &keeperX{}
@@ -307,9 +288,6 @@ func TestXKeeperDoesNotParkAnAccountOnANotFoundValidation(t *testing.T) {
 	}
 }
 
-// An account whose validated client is still installed is reported ready again
-// once a rest ends or its session file is rewritten with the same content,
-// without another request to X.
 func TestXKeeperConfirmsAWarmAccountAfterARest(t *testing.T) {
 	p := poolFixture(t, "x_read")
 	x := &keeperX{}
@@ -332,9 +310,6 @@ func TestXKeeperConfirmsAWarmAccountAfterARest(t *testing.T) {
 	}
 }
 
-// The observer can finish its provider work before a login but wait for the
-// pool lock until after the session's atomic replacement. Neither an old
-// refusal nor an old success is evidence about the new session.
 func TestXValidatedFencesSessionReplacementUnderPoolLock(t *testing.T) {
 	for _, test := range []struct {
 		name            string
@@ -356,9 +331,7 @@ func TestXValidatedFencesSessionReplacementUnderPoolLock(t *testing.T) {
 			arrived := make(chan struct{})
 			var arriveOnce sync.Once
 			clients.Observe(func(path, stamp, code string) {
-				// Warm may rebuild a replacement immediately after discarding its
-				// old construction. This test isolates the original observation;
-				// fresh observations belong to the newly admitted credentials.
+
 				if stamp != admittedStamp {
 					return
 				}
@@ -398,8 +371,6 @@ func TestXValidatedFencesSessionReplacementUnderPoolLock(t *testing.T) {
 	}
 }
 
-// The cache retains the warm pointer while the pool rests an account. Its
-// autonomous timer must also consult that pool, not merely the keeper's list.
 func TestXRefreshRespectsPoolCooldownAndResumes(t *testing.T) {
 	p := poolFixture(t, "x_read")
 	p.config.XRefresh = 40 * time.Millisecond
@@ -416,8 +387,7 @@ func TestXRefreshRespectsPoolCooldownAndResumes(t *testing.T) {
 		}
 		return admitted
 	})
-	// Hold pool admission closed during initial warm-up, then prove several
-	// actual timer ticks are denied while the retained client remains idle.
+
 	p.mu.Lock()
 	p.refresh(time.Now())
 	a := p.accounts["x_read:legacy"]

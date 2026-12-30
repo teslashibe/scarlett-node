@@ -24,10 +24,6 @@ import (
 	x "github.com/teslashibe/x-go"
 )
 
-// X serves x_read leases. Base carries the unproven bootstrap fetches of
-// client construction (nil: http.DefaultTransport); Proof replaces the
-// per-lease proving transport in tests; Clients is the warm client cache
-// (nil: DefaultXClients).
 type X struct {
 	Config  config.Config
 	Base    http.RoundTripper
@@ -50,23 +46,15 @@ type xPlan struct {
 	ProofPolicy string  `json:"proof_policy,omitempty"`
 }
 
-// xRelayPolicy is the only relay policy this node knows. Under it the
-// verifier, not the node, holds the TLS session keys for the X connection.
 const xRelayPolicy = "x-relay-v1"
 
-// xTransport is the proving transport a validated plan asks for.
-func xTransport(c config.Config, plan xPlan, token string) XTransport {
-	relay, ok := plan.relay(c)
-	return XTransport{Prover: c.Prover, Verifier: c.Verifier, VerifierCA: c.VerifierCA, PlaintextFixture: c.VerifierPlaintextFixture, Token: token, Relay: relay && ok, Proxy: xProxyFor(c.XEgressProxy, c.LocalAccountID)}
+func xTransport(c config.Config, token string) XTransport {
+	return XTransport{Prover: c.Prover, Verifier: c.Verifier, VerifierCA: c.VerifierCA, PlaintextFixture: c.VerifierPlaintextFixture, Token: token, Proxy: xProxyFor(c.XEgressProxy, c.LocalAccountID)}
 }
 
-// XOfferServable reports whether this node could serve an x_read offer's
-// proof mode, from the payload the offer carries. It lets the node decline
-// before funded acceptance instead of burning the job afterwards. An offer
-// without a payload cannot be judged yet and passes.
-func XOfferServable(c config.Config, payload json.RawMessage) bool {
-	if len(payload) == 0 {
-		return true
+func XOfferServable(_ config.Config, payload json.RawMessage) bool {
+	if RelayPaused() || len(payload) == 0 {
+		return false
 	}
 	var plan struct {
 		ProofMode   string `json:"proof_mode"`
@@ -75,51 +63,23 @@ func XOfferServable(c config.Config, payload json.RawMessage) bool {
 	if json.Unmarshal(payload, &plan) != nil {
 		return false
 	}
-	relay, ok := xPlan{ProofMode: plan.ProofMode, ProofPolicy: plan.ProofPolicy}.relay(c)
-	return ok && !(relay && RelayPaused())
+	return xPlan{ProofMode: plan.ProofMode, ProofPolicy: plan.ProofPolicy}.validProof()
 }
 
-// relay reports whether the plan asks for a keyed relay proof, and whether
-// its proof mode and policy are a pair this node may serve.
-func (p xPlan) relay(c config.Config) (relay, ok bool) {
-	switch {
-	case (p.ProofMode == "" || p.ProofMode == "mpc") && p.ProofPolicy == "":
-		return false, true
-	case p.ProofMode == "relay" && p.ProofPolicy == xRelayPolicy:
-		// The operator must have opted in: this mode changes who could read
-		// the session cookie, so a coordinator cannot select it alone. A node
-		// that has caught its verifier misusing the session serves no more
-		// relay until an operator resumes it. A relay rest is not checked
-		// here: it declines offers (XOfferServable) and jobs that start
-		// during it (X.Run), while a job already running finishes.
-		return true, c.XRelay && !RelayHalted()
-	}
-	return false, false
+func (p xPlan) validProof() bool {
+	return p.ProofMode == "relay" && p.ProofPolicy == xRelayPolicy && !RelayHalted()
 }
 
-// relayMisuseMarker is how a caught verifier misuse arrives from the relay
-// helper's stderr. It must match relay::node::MISUSE in prover/src/relay/node.rs.
 const relayMisuseMarker = "verifier sealed a request this node did not authorize"
 
-// legacyRelayMisuseMarker is the halt text releases through 0.1.19 wrote.
-// They also wrote it when a session merely ended before the verifier opened
-// the node's request record, which is what every observed case was.
 const legacyRelayMisuseMarker = "verifier misused this node's X session"
 
-// legacyRelayUnopened are the endings a relay helper from 0.1.19 or earlier
-// put after legacyRelayMisuseMarker for a session that ended before the
-// verifier opened the record. Its other endings were proof of misuse.
 var legacyRelayUnopened = []string{
 	"the session ended before it opened the request record",
 	"it ended the session before it opened the request record",
 	"it did not open the request record",
 }
 
-// relayVerdict reads what a relay helper's error says about the verifier's
-// handling of the node's request record: misuse it proved, or a session that
-// ended before the verifier opened the record. A helper from an older
-// release than the node, run through SCARLETT_PROVER, said both under the
-// legacy text; its ending tells them apart.
 func relayVerdict(cause string) (misuse, unopened bool) {
 	switch {
 	case strings.Contains(cause, relayMisuseMarker):
@@ -137,45 +97,52 @@ func relayVerdict(cause string) (misuse, unopened bool) {
 	return false, false
 }
 
-// relayUnopenedMarker is how a session that ended after the node's request
-// record went out, but before the verifier opened it, arrives from the relay
-// helper. It must match relay::node::UNOPENED in prover/src/relay/node.rs.
-// It is not misuse: a verifier that timed the session out, a dropped
-// connection or a machine that slept ends a session the same way.
 const relayUnopenedMarker = "verifier did not open this node's request record"
 
-// A node that sees relayUnopenedLimit unopened sessions within
-// relayUnopenedWindow rests keyed relay, then resumes on its own. The first
-// rest is relayRestFirst, about what a verifier restart that drops the
-// sessions in flight should cost; a rest that starts within relayRestCalm of
-// the last one ending is twice as long as that one, up to relayRestMax.
 const (
-	relayUnopenedLimit  = 3
-	relayUnopenedWindow = 10 * time.Minute
-	relayRestFirst      = time.Minute
-	relayRestMax        = 10 * time.Minute
-	relayRestCalm       = time.Hour
+	relayUnopenedLimit     = 3
+	relayUnopenedWindow    = 10 * time.Minute
+	relayUnopenedHaltLimit = 6
+	relayUnopenedHaltSpan  = 24 * time.Hour
+	relayUnopenedHaltText  = "verifier repeatedly failed to open this node's request records"
+	relayRestFirst         = time.Minute
+	relayRestMax           = 10 * time.Minute
+	relayRestCalm          = time.Hour
 )
 
-// relayRest throttles keyed relay, X and web alike, after unopened sessions.
-// Times are wall-clock readings (monotonic stripped): a machine that slept
-// through the rest has served it.
 var relayRest struct {
 	sync.Mutex
-	unopened []time.Time
-	until    time.Time
-	length   time.Duration // of the latest rest
+	unopened    []time.Time
+	unopenedDay []time.Time
+	until       time.Time
+	length      time.Duration
 }
 
-// noteRelayUnopened counts one unopened session and starts a rest when it
-// makes relayUnopenedLimit within relayUnopenedWindow. A session that ends
-// during a rest is not counted: it was already running when the rest began,
-// as part of whatever started it, so it must not count toward the next one.
 func noteRelayUnopened() {
-	now := time.Now().Round(0)
+	noteRelayUnopenedAt(time.Now().Round(0))
+}
+
+func noteRelayUnopenedAt(now time.Time) {
+	now = now.Round(0)
+	if RelayHalted() {
+		return
+	}
 	relayRest.Lock()
-	defer relayRest.Unlock()
 	if relayRestingLocked(now) {
+		relayRest.Unlock()
+		return
+	}
+	day := relayRest.unopenedDay[:0]
+	for _, at := range relayRest.unopenedDay {
+		if age := now.Sub(at); age >= 0 && age < relayUnopenedHaltSpan {
+			day = append(day, at)
+		}
+	}
+	relayRest.unopenedDay = append(day, now)
+	if len(relayRest.unopenedDay) >= relayUnopenedHaltLimit {
+		relayRest.unopened, relayRest.unopenedDay, relayRest.until, relayRest.length = nil, nil, time.Time{}, 0
+		relayRest.Unlock()
+		HaltRelay(relayUnopenedHaltText)
 		return
 	}
 	recent := relayRest.unopened[:0]
@@ -186,25 +153,28 @@ func noteRelayUnopened() {
 	}
 	relayRest.unopened = append(recent, now)
 	if len(relayRest.unopened) < relayUnopenedLimit {
+		relayRest.Unlock()
 		return
 	}
+	until, rest := startRelayRestLocked(now)
+	relayRest.Unlock()
+	fmt.Fprintf(os.Stderr, "keyed relay resting until %s (%s): %d relay sessions within %s ended before the verifier opened this node's request; it resumes on its own\n", until.UTC().Format(time.RFC3339), rest, relayUnopenedLimit, relayUnopenedWindow)
+}
+
+func startRelayRestLocked(now time.Time) (time.Time, time.Duration) {
 	rest := relayRestFirst
 	if since := now.Sub(relayRest.until); relayRest.length > 0 && since >= 0 && since < relayRestCalm {
 		rest = min(2*relayRest.length, relayRestMax)
 	}
 	relayRest.until, relayRest.length, relayRest.unopened = now.Add(rest), rest, nil
-	fmt.Fprintf(os.Stderr, "keyed relay resting until %s (%s): %d relay sessions within %s ended before the verifier opened this node's request; it resumes on its own\n", relayRest.until.UTC().Format(time.RFC3339), rest, relayUnopenedLimit, relayUnopenedWindow)
+	return relayRest.until, rest
 }
 
-// relayRestingLocked also ends a rest whose end is further off than the whole
-// rest, which only a wall clock set back can cause.
 func relayRestingLocked(now time.Time) bool {
 	left := relayRest.until.Sub(now)
 	return left > 0 && left <= relayRest.length
 }
 
-// RelayRestUntil is when the current relay rest ends, or zero when keyed
-// relay is not resting.
 func RelayRestUntil() time.Time {
 	relayRest.Lock()
 	defer relayRest.Unlock()
@@ -214,38 +184,21 @@ func RelayRestUntil() time.Time {
 	return relayRest.until
 }
 
-// RelayPaused reports whether this node takes no new keyed-relay work now:
-// halted after a caught misuse, or resting after unopened sessions.
 func RelayPaused() bool {
 	return RelayHalted() || !RelayRestUntil().IsZero()
 }
 
-// relayHalt latches the first time this node catches its verifier sealing
-// something other than the node's own request. It is a node-wide stop, not a
-// per-account one: every account routes through the single operator-run
-// verifier, so a misuse implicates the verifier, not the account. The node
-// keeps serving MPC-TLS and offers no more keyed relay until an operator
-// investigates and resumes it — deliberately sticky, because this is a trust
-// break the operator should see, not a transient error to retry past.
 var relayHalt struct {
 	sync.Mutex
-	halted bool
-	reason string
-	at     time.Time
-	// file, when set, makes the halt durable: it is written on halt and read
-	// at startup, so a restart (the desktop app restarts the node on its own)
-	// cannot quietly re-arm relay. `scarlett-node relay-resume` removes it.
+	halted   bool
+	reason   string
+	at       time.Time
 	file     string
-	recorded bool // Absence is a resume only after this halt was saved successfully.
+	recorded bool
 }
 
-// RelayHaltFile is the marker's name inside the node's state directory.
 const RelayHaltFile = "relay-halt"
 
-// LoadRelayHalt makes the halt durable under dir and restores one left by an
-// earlier run. A marker with the legacy text never halts: it proved no
-// misuse, so it is removed, and one that cannot be removed yet is left for
-// the next start. Call once at startup, before any heartbeat.
 func LoadRelayHalt(dir string) error {
 	path := filepath.Join(dir, RelayHaltFile)
 	raw, err := os.ReadFile(path)
@@ -276,13 +229,10 @@ func LoadRelayHalt(dir string) error {
 	return nil
 }
 
-// HaltRelay stops this node from offering or accepting keyed-relay work and
-// prints one alert line. Safe to call repeatedly; only the first halts and alerts.
 func HaltRelay(reason string) {
 	relayHalt.Lock()
 	defer relayHalt.Unlock()
-	// A new failure after the operator removed the earlier marker must publish
-	// a new halt, even if no heartbeat has observed that resume yet.
+
 	refreshRelayHaltLocked()
 	first := !relayHalt.halted
 	relayHalt.halted, relayHalt.reason, relayHalt.at = true, reason, time.Now()
@@ -293,7 +243,7 @@ func HaltRelay(reason string) {
 	relayHalt.recorded = false
 	fmt.Fprintf(os.Stderr, "ALERT keyed relay halted: %s — this node serves no more relay jobs until `scarlett-node relay-resume`; investigate the verifier first\n", reason)
 	if file != "" {
-		// Best effort: the in-memory halt holds for this run regardless.
+
 		if err := localfs.WriteAtomic(file, []byte(reason+"\n"), true); err != nil {
 			fmt.Fprintln(os.Stderr, "keyed relay halt could not be recorded:", err)
 		} else {
@@ -302,11 +252,6 @@ func HaltRelay(reason string) {
 	}
 }
 
-// refreshRelayHaltLocked observes the operator's relay-resume command without
-// restarting the node. Holding the latch lock through publication and this
-// check prevents a reader seeing the gap before a new marker is written.
-// A failed write, an unreadable marker or a missing state directory keeps the
-// halt: none proves that the operator removed a saved marker.
 func refreshRelayHaltLocked() {
 	if !relayHalt.halted || !relayHalt.recorded || relayHalt.file == "" {
 		return
@@ -321,7 +266,6 @@ func refreshRelayHaltLocked() {
 	fmt.Fprintln(os.Stderr, "keyed relay resumed by the operator")
 }
 
-// RelayHaltReason is the recorded reason, or empty when relay is not halted.
 func RelayHaltReason() string {
 	relayHalt.Lock()
 	defer relayHalt.Unlock()
@@ -332,8 +276,6 @@ func RelayHaltReason() string {
 	return relayHalt.reason
 }
 
-// RelayHalted reports whether a caught verifier misuse has stopped relay on
-// this node. MPC-TLS X reads are unaffected.
 func RelayHalted() bool {
 	relayHalt.Lock()
 	defer relayHalt.Unlock()
@@ -341,28 +283,25 @@ func RelayHalted() bool {
 	return relayHalt.halted
 }
 
-// RestRelayForTests starts a relay rest now, as unopened sessions do.
 func RestRelayForTests() {
-	for range relayUnopenedLimit {
-		noteRelayUnopened()
+	now := time.Now().Round(0)
+	relayRest.Lock()
+	defer relayRest.Unlock()
+	if !relayRestingLocked(now) {
+		startRelayRestLocked(now)
 	}
 }
 
-// ResetRelayHaltForTests clears the latch, forgets the marker path and ends
-// any relay rest. The only runtime reset of a halt is the operator's
-// `scarlett-node relay-resume`; a rest ends on its own.
 func ResetRelayHaltForTests() {
 	relayHalt.Lock()
 	relayHalt.halted, relayHalt.reason, relayHalt.at, relayHalt.file = false, "", time.Time{}, ""
 	relayHalt.recorded = false
 	relayHalt.Unlock()
 	relayRest.Lock()
-	relayRest.unopened, relayRest.until, relayRest.length = nil, time.Time{}, 0
+	relayRest.unopened, relayRest.unopenedDay, relayRest.until, relayRest.length = nil, nil, time.Time{}, 0
 	relayRest.Unlock()
 }
 
-// privateBytes reads a small private credential file; its callers never log
-// the content. Errors carry no content either.
 func privateBytes(path string) ([]byte, error) {
 	f, e := localfs.OpenPrivate(path)
 	if e != nil {
@@ -400,8 +339,6 @@ func safeSecret(s string, max int, required bool) bool {
 }
 func XConfigured(path string) bool { _, _, err := readXSession(path); return err == nil }
 
-// XSessionStamp returns the private, locally valid session content fingerprint.
-// An empty stamp means the session cannot be used. Never log the fingerprint.
 func XSessionStamp(path string) string {
 	_, stamp, err := readXSession(path)
 	if err != nil {
@@ -410,10 +347,6 @@ func XSessionStamp(path string) string {
 	return stamp
 }
 
-// readXSession reads and checks a session file. The stamp is the SHA-256 of
-// the file's content: a warm client built from one stamp is dropped when the
-// file no longer hashes to it. The hash reveals nothing about the content and
-// is never logged.
 func readXSession(path string) (x.Session, string, error) {
 	var session x.Session
 	raw, e := privateBytes(path)
@@ -423,17 +356,13 @@ func readXSession(path string) (x.Session, string, error) {
 	if e := decodePrivateJSON(raw, &session); e != nil {
 		return session, "", e
 	}
-	// A stored session proxy is login affinity only; the node's prove-aware
-	// switchboard ignores it (xclient.go construct) and routes via the
-	// configured X egress proxy. Any valid http(s) URL is accepted so a
-	// proxied login can be saved; anything else stays invalid.
+
 	if session.Validate() != nil || session.Proxy != "" && !validStoredProxy(session.Proxy) || !safeSecret(session.AuthToken, 64, true) || !safeSecret(session.CT0, 160, true) || !safeSecret(session.KDT, 64, false) || len(session.Twid) > 64 || strings.ContainsAny(session.Twid, "\r\n;") || len(session.UserAgent) > 512 || strings.ContainsAny(session.UserAgent, "\r\n") {
 		return x.Session{}, "", errors.New("invalid or unsupported X session")
 	}
 	return session, SHA(string(raw)), nil
 }
 
-// Unique integer JSON matches the verifier policy and rejects ambiguous keys.
 func uniqueJSON(raw []byte) (any, error) {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
@@ -538,7 +467,7 @@ func validateXLease(c config.Config, l coordinator.Lease) (xPlan, time.Time, str
 	var plan xPlan
 	op, pages, ok := xRequestPolicy(l.XRequest)
 	request, e := json.Marshal(l.XRequest)
-	if !ok || e != nil || l.ServiceType != "x_read" || l.Version != coordinator.Version || l.JobID == "" || l.SignedJobID == "" || l.Attempt == "" || l.Fence == "" || l.Profile != c.Profile || SHA(string(request)) != l.InputSHA256 || len(request) > c.MaxInputBytes || l.ModelID != "" || l.Prompt != "" || l.MaxInputTokens != 0 || l.MaxOutputTokens != 0 || len(l.CodexPayload) != 0 || len(l.XPayload) == 0 || len(l.XPayload) > 65536 || len(l.VerifierToken) != 64 || !isHex(l.VerifierToken) {
+	if !ok || e != nil || l.ServiceType != "x_read" || l.Version != coordinator.Version || l.JobID == "" || l.SignedJobID == "" || l.Attempt == "" || l.Fence == "" || l.Profile != c.Profile || SHA(string(request)) != l.InputSHA256 || len(request) > c.MaxInputBytes || len(l.XPayload) == 0 || len(l.XPayload) > 65536 || len(l.VerifierToken) != 64 || !isHex(l.VerifierToken) {
 		return plan, time.Time{}, "invalid_lease"
 	}
 	if _, e := uniqueJSON(l.XPayload); e != nil {
@@ -550,7 +479,7 @@ func validateXLease(c config.Config, l coordinator.Lease) (xPlan, time.Time, str
 	if d.Decode(&plan) != nil || plan.Type != "x.read" || len(plan.Exchanges) != pages || plan.MaxAttempts != pages {
 		return plan, time.Time{}, "invalid_lease"
 	}
-	if _, ok := plan.relay(c); !ok {
+	if !plan.validProof() {
 		return plan, time.Time{}, "invalid_lease"
 	}
 	for i, s := range plan.Exchanges {
@@ -590,10 +519,7 @@ func validateXLease(c config.Config, l coordinator.Lease) (xPlan, time.Time, str
 	if l.SettlementDeadline.Before(deadline) {
 		deadline = l.SettlementDeadline
 	}
-	// An x_read job is paced by X's quota, not bounded by a provider
-	// response time: it may use the whole lease except the time its proven
-	// report and the coordinator's verifier read need to land before the
-	// deadline. Work that cannot leave that margin spends no X quota.
+
 	deadline = deadline.Add(-xReportMargin)
 	if !deadline.After(now) {
 		return plan, time.Time{}, "expired"
@@ -601,34 +527,14 @@ func validateXLease(c config.Config, l coordinator.Lease) (xPlan, time.Time, str
 	return plan, deadline, ""
 }
 
-// xReportMargin is the part of an x_read lease kept for after the last page:
-// the journal writes, the proven report, the coordinator's inline verifier
-// read and, when that read is busy, one tick of its ten-second proof
-// reconciler. It also covers clock skew: ValidOffer refuses an offer whose
-// deadline is more than its OfferLifetime plus OfferClockSkew (5 s) past the
-// node's clock, so a node that accepted work lags the coordinator by at most
-// that much. It is the same for every page count: a ten-page search's longer
-// deadline is for its pages, not its report.
 const xReportMargin = 15 * time.Second
 
-// Run serves one x_read lease on the account's warm client (see XClients).
-// The lease is validated first, and acquire checks the session file before
-// building, so invalid work never builds a client. A job waits for a build
-// only when no usable client exists: the background has not built one yet
-// (or its build failed), or the lease pins a query ID the client was not
-// built with.
 func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 	plan, deadline, code := validateXLease(w.Config, l)
 	if code != "" {
 		return code
 	}
-	// Whether this job's reads go over keyed relay, as xTransport decides.
-	relay, ok := plan.relay(w.Config)
-	relayed := relay && ok
-	// A relay job that starts while relay rests was accepted during the rest
-	// or just before it began, such as an offer that carried no payload to
-	// judge. It spends nothing: no read goes out.
-	if relayed && !RelayRestUntil().IsZero() {
+	if !RelayRestUntil().IsZero() {
 		return "service_unavailable"
 	}
 	ids := map[string]string{}
@@ -650,7 +556,7 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 	account := clients.account(w.Config, w.Config.LocalAccountID, w.Config.XSession, w.Base)
 	proof := w.Proof
 	if proof == nil {
-		proof = xTransport(w.Config, plan, l.VerifierToken)
+		proof = xTransport(w.Config, l.VerifierToken)
 	}
 	warm, releaseIdentity, e := account.acquireJob(ctx, ids, false)
 	if e != nil {
@@ -661,18 +567,14 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 	if !w.expectedIdentity(warm) {
 		return "auth_required"
 	}
-	// X's last reported quota on this account makes x-go hold the next read
-	// back. When that wait cannot fit in the lease, the job would only burn its
-	// deadline and leave its reserved slot behind: rest the account instead,
-	// before any proof is spent.
+
 	eligibility := warm.client.NextEligibility(time.Now(), XGraphQLOperation(l.XRequest.Operation))
 	if wait := time.Until(eligibility.At); wait > 0 && (eligibility.Reason == "spread" || eligibility.Reason == "reset") {
 		if wait >= time.Until(deadline) {
 			return w.limitedEligibility(eligibility)
 		}
 		if warm.exhausted() > 0 {
-			// The reset fits in the lease. x-go would let the read through before
-			// it, so the node waits here.
+
 			endWait := diagnostics.Start(ctx, "quota_wait", 0)
 			select {
 			case <-ctx.Done():
@@ -705,9 +607,7 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 		if e == nil {
 			return code
 		}
-		// The client built its request with another query ID than the lease
-		// pins, so the switchboard refused it before any proof was spent.
-		// Build once with the lease's override and try again.
+
 		if attempt == 0 && binding.wasStale() && binding.proven() == 0 {
 			if warm, e = account.acquire(ctx, ids, true); e == nil {
 				if !w.expectedIdentity(warm) {
@@ -720,20 +620,12 @@ func (w X) Run(ctx context.Context, l coordinator.Lease) string {
 		if xAuthFailure(e) {
 			account.drop(warm)
 		} else if ctx.Err() != nil && binding.idle() {
-			// The job ended while x-go held its read back. When X's quota is used
-			// up the client is kept, because a replacement would forget that, and
-			// the account rests until the reset. Otherwise the slot the job
-			// reserved stays on the shared client, which is replaced.
+
 			if reset := warm.exhausted(); reset > 0 {
 				return w.limitedEligibility(warm.client.NextEligibility(time.Now(), XGraphQLOperation(l.XRequest.Operation)))
 			}
 			account.replace(warm)
-		} else if relayed && ctx.Err() != nil {
-			// The job ended while a relay read was with the helper, which was
-			// stopped before it could say how its session went. The request may
-			// have reached X with the account's cookie, so it is not run again
-			// on its own, and it counts toward a relay rest as an unopened
-			// session does.
+		} else if ctx.Err() != nil {
 			if misuse, unopened := relayVerdict(e.Error()); !misuse && !unopened {
 				noteRelayUnopened()
 				return "execution_uncertain"
@@ -763,9 +655,6 @@ func xOutcomeVerdict(verdict xVerdict, served bool, code string) string {
 	return "failed"
 }
 
-// noteXRefusal applies what the job's last proven answer said about its
-// account (xrefusal.go) and logs the rest it starts. A search X answered with
-// data ends the identity's search backoff.
 func noteXRefusal(clients *XClients, account *xAccount, warm *xWarm, operation string, answer xVerdict, served bool) {
 	id := warm.identity.ID
 	if id == "" {
@@ -786,8 +675,6 @@ func (w X) expectedIdentity(warm *xWarm) bool {
 		(w.Config.ExpectedXIdentity == "" || warm.identity.ID == w.Config.ExpectedXIdentity)
 }
 
-// limited is a job that cannot be served before X's quota window resets: the
-// account rests until then.
 func (w X) limited(reset time.Duration) string {
 	if w.Config.AccountCooldown != nil {
 		w.Config.AccountCooldown(reset)
@@ -803,7 +690,6 @@ func (w X) limitedEligibility(eligibility x.Eligibility) string {
 	return w.limited(eligibility.Quota.ResetIn())
 }
 
-// read performs the lease's reads on client; ctx carries the job binding.
 func (w X) read(ctx context.Context, client *x.Client, request coordinator.XRequest) (string, error) {
 	var e error
 	switch request.Operation {
@@ -839,14 +725,11 @@ func (w X) read(ctx context.Context, client *x.Client, request coordinator.XRequ
 			cursor = page.NextCursor
 		}
 	}
-	// The coordinator reads the verifier's own response copies; none are submitted.
+
 	return "", e
 }
 func xFailure(ctx context.Context, e error) string {
-	// The relay helper caught the verifier sealing something other than this
-	// node's own request. The request has already gone out; what the node can
-	// still do is refuse to be used that way again and make the operator look.
-	// That holds even when the lease has meanwhile expired.
+
 	var misuse, unopened bool
 	if e != nil {
 		misuse, unopened = relayVerdict(e.Error())
@@ -855,9 +738,7 @@ func xFailure(ctx context.Context, e error) string {
 		HaltRelay(relayMisuseMarker)
 		return "relay_misuse"
 	}
-	// The session ended before the verifier opened the request record. The
-	// request went out with the account's cookie, so the read must not run
-	// again on its own; enough of these rest relay for a while.
+
 	if unopened {
 		noteRelayUnopened()
 		return "execution_uncertain"
@@ -877,16 +758,10 @@ func xFailure(ctx context.Context, e error) string {
 	return "x_request_failed"
 }
 
-// xAuthFailure reports whether X refused the session. x-go wraps any failure
-// of its validation read as ErrUnauthorized, including a transport failure
-// (ErrRequestFailed); that one is not X refusing the session and must not
-// park the account until its session file changes.
 func xAuthFailure(e error) bool {
 	return (errors.Is(e, x.ErrUnauthorized) || errors.Is(e, x.ErrInvalidAuth)) && !errors.Is(e, x.ErrRequestFailed)
 }
 
-// Only a typed rate-limit observation affects scheduling. Raw provider errors
-// and response headers never enter local status or coordinator reports.
 func (w X) failure(ctx context.Context, e error) string {
 	var limited *x.RateLimitError
 	if errors.As(e, &limited) {

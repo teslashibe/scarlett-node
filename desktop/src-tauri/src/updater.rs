@@ -1,10 +1,3 @@
-//! Driver-style updates. The Go node does every network read and byte check
-//! (`scarlett-node desktop update-check|update-stage`), so the desktop and
-//! headless updaters share one verifier. This shell decides when: it checks on
-//! a schedule, shows the notices, waits for accepted jobs to finish, hands the
-//! install to a detached guard (a copy of the node binary outside the bundle),
-//! and on the next launch reports whether the new version is healthy so the
-//! guard can keep it or roll back.
 use crate::local_api::LocalApi;
 use crate::node::{Error, Node, Result};
 use crate::preferences::Preferences;
@@ -22,7 +15,6 @@ use tokio::{
     sync::{Mutex, Notify},
 };
 
-/// The public changelog; entries are anchored #v<version>.
 pub const CHANGELOG: &str = "https://network.scarlett.ai/changelog/";
 const CHECK_EVERY: u64 = 6 * 3600;
 const EVENT_DEBOUNCE: u64 = 600;
@@ -30,11 +22,9 @@ const DRAIN_LIMIT: u64 = 30 * 60;
 const HEALTH_LIMIT: u64 = 4 * 60;
 const SERVING_SETTLE: u64 = 60;
 const COUNTDOWN: u64 = 60;
-// A revisioned state document (update.Revisioned) is the state plus a
-// 64-character revision.
+
 const STATE_LIMIT: usize = 17 * 1024;
-// A change refused because another writer got there first is read and applied
-// again this many times.
+
 const STATE_ATTEMPTS: usize = 8;
 
 fn now() -> u64 {
@@ -44,7 +34,6 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Semantic version precedence; None when either side is not a version.
 pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     fn parse(v: &str) -> Option<([u64; 3], Vec<String>)> {
         if v.is_empty() || v.len() > 64 {
@@ -114,8 +103,6 @@ fn newer(a: &str, b: &str) -> bool {
     compare_versions(a, b) == Some(std::cmp::Ordering::Greater)
 }
 
-/// Release notes as the manifest and the compiled-in notes carry them. All
-/// text is inserted into the page as text, never markup.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Notes {
     pub title: String,
@@ -139,8 +126,6 @@ impl Notes {
     }
 }
 
-/// Notes for the running version, compiled in by build.rs from
-/// release-notes/<version>.json; the "Updated to" banner needs no network.
 pub fn own_notes() -> Option<Notes> {
     let raw = include_str!(concat!(env!("OUT_DIR"), "/release-notes.json"));
     serde_json::from_str::<Notes>(raw)
@@ -148,7 +133,6 @@ pub fn own_notes() -> Option<Notes> {
         .filter(Notes::valid)
 }
 
-// The private update-state.json, owned by the Go helper (update.State).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Pending {
     pub phase: String,
@@ -210,45 +194,37 @@ fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
-/// A state with the revision it was read at (update.Revisioned). Writes name
-/// that revision, so the helper refuses one based on a state that another
-/// writer changed in between.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Revisioned {
     pub revision: String,
     pub state: State,
 }
-/// What `desktop update-state-set` reports.
+
 #[derive(Clone, Debug, Default, Deserialize)]
 struct SetResult {
     #[serde(default)]
     conflict: bool,
 }
 
-/// What `on_launch` decided from the state it read.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Launch {
-    /// Start the node again (it was serving before the install).
+
     resume: bool,
-    /// Lift the updater's pause on new work.
+
     resume_work: bool,
-    /// Check this version's health for the guard.
+
     verify: bool,
     failure: Option<Failure>,
-    /// Show the "Updated to" banner for a manual install.
+
     banner: bool,
 }
 
-/// The launch half of an install, applied to the state: finish a pending
-/// install, mark one to verify, and keep installed and high_water current.
 fn plan_launch(state: &mut State, version: &str, fresh: bool, identity: bool) -> Launch {
     let mut launch = Launch::default();
     if let Some(p) = state.pending.clone() {
         match p.phase.as_str() {
             "installed" | "verifying" if p.to == version => {
-                // The updater's pause (the drain marker persists across
-                // restarts) holds until this version proves healthy, so a
-                // rollback never has accepted jobs to wait for.
+
                 launch.resume = p.resume_serving;
                 launch.verify = true;
                 let pending = state.pending.as_mut().expect("pending");
@@ -256,8 +232,7 @@ fn plan_launch(state: &mut State, version: &str, fresh: bool, identity: bool) ->
                 pending.app_pid = std::process::id();
             }
             "failed" if p.to == version && p.reason == "restore_failed" => {
-                // This version failed its checks and the previous one could
-                // not be put back: it keeps running and says so.
+
                 if p.drain_owner == "updater" {
                     launch.resume_work = true;
                     if let Some(pending) = state.pending.as_mut() {
@@ -290,11 +265,11 @@ fn plan_launch(state: &mut State, version: &str, fresh: bool, identity: bool) ->
                 });
             }
             "healthy" if p.to == version => {
-                // The guard has kept this version; nothing is pending.
+
                 state.pending = None;
             }
             "draining" | "handoff" if p.from == version => {
-                // Interrupted before the guard ran: undo our pause.
+
                 launch.resume_work = p.drain_owner == "updater";
                 if let Some(pending) = state.pending.as_mut() {
                     pending.phase = "staged".into();
@@ -305,15 +280,14 @@ fn plan_launch(state: &mut State, version: &str, fresh: bool, identity: bool) ->
             _ => {}
         }
     }
-    // A manual install over existing state also gets the banner once.
+
     launch.banner = state.pending.is_none()
         && state.announced != version
         && ((fresh && identity) || (!state.installed.is_empty() && state.installed != version));
     if state.installed.is_empty() || (launch.banner && newer(version, &state.installed)) {
         state.installed = version.to_owned();
     }
-    // high_water is the highest version that proved healthy; one being
-    // verified now, or one that failed here, does not count yet.
+
     if !launch.verify
         && !state.failed.iter().any(|v| v == version)
         && (state.high_water.is_empty() || newer(version, &state.high_water))
@@ -323,7 +297,6 @@ fn plan_launch(state: &mut State, version: &str, fresh: bool, identity: bool) ->
     launch
 }
 
-/// What `desktop update-check` reports.
 #[derive(Clone, Debug, Default, Deserialize)]
 struct Check {
     #[serde(default)]
@@ -344,7 +317,6 @@ struct Check {
     error: Option<String>,
 }
 
-/// One line of `desktop update-stage` progress.
 #[derive(Clone, Debug, Default, Deserialize)]
 struct StageEvent {
     phase: String,
@@ -356,16 +328,14 @@ struct StageEvent {
     error: Option<String>,
 }
 
-/// The "Updated to x.y.z" banner.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct Banner {
     pub version: String,
     pub notes: Option<Notes>,
-    /// Offered once, after the first manual update to a version with the
-    /// updater, so automatic installs are never on without a choice.
+
     pub offer_automatic: bool,
 }
-/// A rolled-back or failed install, shown by the version still running.
+
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct Failure {
     pub version: String,
@@ -373,27 +343,25 @@ pub struct Failure {
     pub rolled_back: bool,
 }
 
-/// Everything the renderer shows. Codes are fixed strings.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct Status {
     pub version: String,
     pub mode: String,
-    /// idle, checking, available, downloading, verifying, ready, scheduled,
-    /// draining, installing or error.
+
     pub phase: String,
     pub latest: Option<String>,
     pub required: bool,
     pub notes: Option<Notes>,
     pub progress: Option<u8>,
     pub in_flight: Option<u64>,
-    /// Unix milliseconds of a scheduled automatic install.
+
     pub install_at: Option<u64>,
     pub error: Option<String>,
     pub checked_at: Option<u64>,
-    /// This build can verify and install the latest release by itself.
+
     pub can_install: bool,
     pub snoozed: bool,
-    /// The coordinator has announced a release the manifest does not list yet.
+
     pub stale: bool,
     pub updated: Option<Banner>,
     pub failure: Option<Failure>,
@@ -428,14 +396,12 @@ pub struct Updater {
     postpone_until: AtomicU64,
 }
 
-/// The shell's half of a hand-off: stop serving, exit, let the guard run.
 pub trait Shell: Send + Sync {
-    /// The window is visible and focused, so an automatic install shows its
-    /// one-minute notice first.
+
     fn window_attentive(&self) -> bool;
-    /// Exit at once after a hand-off; the node and local API are stopped.
+
     fn exit_for_update(&self);
-    /// Quit through the normal draining shutdown.
+
     fn quit(&self);
     fn changed(&self, status: &Status);
 }
@@ -496,7 +462,6 @@ impl Updater {
         shell.changed(&status);
     }
 
-    // State file through the Go helper, which validates and locks it.
     pub async fn read_state(&self) -> Result<State> {
         Ok(self.read_revisioned().await?.state)
     }
@@ -508,8 +473,7 @@ impl Updater {
             .map_err(|_| Error::PrivateStorageUnavailable)?;
         serde_json::from_slice(&raw).map_err(|_| Error::PrivateStorageUnavailable)
     }
-    /// Write `state` only while the saved state is still at `revision`;
-    /// false when another writer changed it first.
+
     async fn write_state(&self, revision: &str, state: &State) -> Result<bool> {
         let raw = serde_json::to_vec(&Revisioned {
             revision: revision.to_owned(),
@@ -530,10 +494,7 @@ impl Updater {
             serde_json::from_slice(&out).map_err(|_| Error::PrivateStorageUnavailable)?;
         Ok(!result.conflict)
     }
-    /// One read-modify-write. The helper holds the lock only for each call,
-    /// so the write is a compare-and-swap: when the guard, update-stage or
-    /// another task here changed the state since it was read, `change` is
-    /// applied again to the newer state instead of overwriting it.
+
     async fn change_state<F: FnMut(&mut State)>(&self, mut change: F) -> Result<State> {
         for _ in 0..STATE_ATTEMPTS {
             let Revisioned {
@@ -548,7 +509,6 @@ impl Updater {
         Err(Error::PrivateStorageUnavailable)
     }
 
-    /// The renderer finished its first render: one half of post-update health.
     pub fn ack(&self) {
         self.acked.store(true, Ordering::SeqCst);
         self.acked_notify.notify_waiters();
@@ -558,9 +518,6 @@ impl Updater {
         self.wake.notify_one();
     }
 
-    /// Hide an available optional update for 24 hours, or postpone a
-    /// scheduled automatic install (optional: 1 h, up to three times;
-    /// required: 10 minutes, once).
     pub async fn later(&self, shell: &dyn Shell) -> Result<()> {
         let (latest, required, phase) = {
             let inner = self.inner.lock().await;
@@ -608,7 +565,6 @@ impl Updater {
         Ok(())
     }
 
-    /// Dismiss the "Updated to" banner or a failure notice for good.
     pub async fn dismiss(&self, shell: &dyn Shell, notice: &str) -> Result<()> {
         match notice {
             "updated" => {
@@ -638,8 +594,6 @@ impl Updater {
             .is_ok_and(|p| p.updates == "automatic")
     }
 
-    /// Cancel a download or a drain before the hand-off, or an "Update now"
-    /// that is waiting for a login or the local model API.
     pub async fn cancel(&self) {
         if let Some(cancel) = self.cancel.lock().await.take() {
             let _ = cancel.send(());
@@ -652,11 +606,6 @@ impl Updater {
         }
     }
 
-    // ---------------------------------------------------------------- launch
-
-    /// Runs first at launch: finish a pending install, report health, show
-    /// the banner or a failure notice, and start the node again if it was
-    /// serving. Returns whether the node should start (resume serving).
     pub async fn on_launch(self: &Arc<Self>, shell: Arc<dyn Shell>) -> bool {
         let fresh = !self.state_dir.join("update-state.json").exists();
         let identity = self.state_dir.join("identity.json").exists();
@@ -694,8 +643,6 @@ impl Updater {
         launch.resume
     }
 
-    /// Post-update health: the window rendered and, when the node was
-    /// serving, it is still running this release a minute after start.
     async fn verify(self: Arc<Self>, shell: Arc<dyn Shell>, serving: bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(HEALTH_LIMIT);
         let acked = async {
@@ -762,7 +709,7 @@ impl Updater {
             })
             .await;
         if healthy && written.is_ok() && paused_by_updater {
-            // Healthy: new jobs again.
+
             let _ = self.node.control("resume").await;
         }
         if healthy && written.is_ok() {
@@ -776,17 +723,12 @@ impl Updater {
             })
             .await;
         } else if !healthy {
-            // Stop serving gracefully; the guard restores the previous
-            // version once this app exits.
+
             eprintln!("update: {version} is unhealthy ({reason}); quitting so it can be rolled back");
             shell.quit();
         }
     }
 
-    // ------------------------------------------------------------- the loop
-
-    /// Checks at launch (after a minute), every six hours with jitter, when
-    /// the coordinator announces a newer release, and on request.
     pub async fn run(self: Arc<Self>, shell: Arc<dyn Shell>) {
         let first = std::env::var("SCARLETT_DESKTOP_UPDATE_FIRST_CHECK_SECONDS")
             .ok()
@@ -794,7 +736,7 @@ impl Updater {
             .and_then(|v| v.parse().ok())
             .unwrap_or(60u64);
         let _ = tokio::time::timeout(Duration::from_secs(first), self.wake.notified()).await;
-        // Six hours, give or take 15 %.
+
         let spread = CHECK_EVERY * 15 / 100;
         let mut next_check = 0u64;
         loop {
@@ -806,7 +748,7 @@ impl Updater {
             if self.automatic() || self.install_now.load(Ordering::SeqCst) {
                 self.automatic_step(shell.clone()).await;
             }
-            // "Check for updates", "Update now" or a settings change.
+
             if tokio::time::timeout(Duration::from_secs(15), self.wake.notified())
                 .await
                 .is_ok()
@@ -816,8 +758,6 @@ impl Updater {
         }
     }
 
-    /// The coordinator's release header, refreshed on every heartbeat, makes a
-    /// running node notice a release within about a minute.
     async fn coordinator_event(&self, shell: &dyn Shell, next_check: &mut u64) {
         let snapshot = self.node.snapshot().await;
         let latest = snapshot
@@ -848,8 +788,7 @@ impl Updater {
         {
             *next_check = 0;
         }
-        // Freeze detection: the coordinator names a release the manifest has
-        // not listed for an hour. Offer the download page only.
+
         match &inner.coordinator_since {
             Some((v, since)) if *v == latest => {
                 let stale = !seen.is_empty() && newer(&latest, &seen) && now() - since > 3600;
@@ -928,10 +867,6 @@ impl Updater {
         shell.changed(&inner.status);
     }
 
-    // ------------------------------------------------------- installing
-
-    /// "Update now": download and verify unthrottled, then install as soon as
-    /// accepted jobs finish. The same path as automatic mode.
     pub fn install_now(&self) {
         self.install_now.store(true, Ordering::SeqCst);
         self.postpone_until.store(0, Ordering::SeqCst);
@@ -985,7 +920,7 @@ impl Updater {
                 return;
             }
         }
-        // When to install.
+
         let serving = self.node.snapshot().await.supervised;
         let first_seen = match state.first_seen.as_ref().filter(|s| s.version == latest) {
             Some(seen) => seen.at.max(0) as u64,
@@ -1019,7 +954,7 @@ impl Updater {
             .await;
             return;
         }
-        // Gates: never during a provider login or while the local API serves.
+
         if self.node.login_in_progress().await || self.api.snapshot().await.running {
             self.update(shell.as_ref(), |s| {
                 s.phase = "ready".into();
@@ -1028,7 +963,7 @@ impl Updater {
             .await;
             return;
         }
-        // A visible, focused window gets a one-minute notice it can postpone.
+
         if !manual && shell.window_attentive() {
             let mut inner = self.inner.lock().await;
             let until = *inner.countdown_until.get_or_insert(now() + COUNTDOWN);
@@ -1058,7 +993,6 @@ impl Updater {
         }
     }
 
-    /// Download and verify through the Go helper, reporting progress.
     async fn stage(&self, shell: &dyn Shell, mode: &str) -> std::result::Result<(), String> {
         let _busy = self.busy.lock().await;
         let mut command = self
@@ -1118,7 +1052,6 @@ impl Updater {
         outcome
     }
 
-    /// Drain to idle without interrupting accepted work, stop, and hand off.
     async fn install(self: &Arc<Self>, shell: Arc<dyn Shell>) -> std::result::Result<(), String> {
         let _busy = self.busy.lock().await;
         let state = self.read_state().await.map_err(|_| "install_failed")?;
@@ -1173,8 +1106,7 @@ impl Updater {
                     .and_then(|o| o.get("in_flight"))
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
-                // Only a status the node wrote after it saw the pause counts:
-                // a job accepted in the instant before is included there.
+
                 let settled = matches!(
                     observed
                         .and_then(|o| o.get("state"))
@@ -1212,7 +1144,7 @@ impl Updater {
             s.in_flight = None;
         })
         .await;
-        // Stop: closes the owner pipe; with nothing in flight it exits promptly.
+
         if self.api.stop().await.is_err() || self.node.stop().await.is_err() {
             undo(self.clone()).await;
             return Err("busy".into());
@@ -1235,11 +1167,6 @@ impl Updater {
         Ok(())
     }
 
-    /// The guard is a copy of the running node binary outside the bundle, so
-    /// the swap or installer never replaces the program doing it. Its path
-    /// never changes and its signature keeps the pinned designated
-    /// requirement, so a macOS App Management grant made for it once still
-    /// applies to later updates.
     fn copy_guard(&self) -> std::io::Result<PathBuf> {
         let dir = self.state_dir.join("updates").join("guard");
         std::fs::create_dir_all(&dir)?;
@@ -1256,7 +1183,6 @@ impl Updater {
     }
 }
 
-/// Error codes the renderer knows; anything else is install_failed.
 fn fixed_code(code: &str) -> String {
     match code {
         "network" | "signature_invalid" | "identity_mismatch" | "requirement_changed"
@@ -1275,7 +1201,6 @@ fn jitter_seconds(limit: u64) -> u64 {
     u64::from_le_bytes(bytes) % limit
 }
 
-/// Start the guard so that it outlives this app.
 pub fn spawn_guard(guard: &Path, state_dir: &Path) -> std::io::Result<()> {
     let mut command = std::process::Command::new(guard);
     command
@@ -1305,7 +1230,7 @@ pub fn spawn_guard(guard: &Path, state_dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // A new session: the guard survives the app's exit and its signals.
+
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -1325,7 +1250,7 @@ pub fn spawn_guard(guard: &Path, state_dir: &Path) -> std::io::Result<()> {
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
         match command.spawn() {
             Ok(_) => Ok(()),
-            // A job that forbids breakaway: start detached inside it.
+
             Err(_) => command
                 .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
                 .spawn()
@@ -1334,7 +1259,6 @@ pub fn spawn_guard(guard: &Path, state_dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The public changelog entry for a version.
 pub fn changelog_url(version: &str) -> Result<String> {
     if compare_versions(version, version).is_none() {
         return Err(Error::InvalidInput);
@@ -1392,7 +1316,7 @@ mod tests {
             change(&mut notes);
             assert!(!notes.valid(), "{notes:?}");
         }
-        // The compiled-in notes for this build are valid when present.
+
         if let Some(notes) = own_notes() {
             assert!(notes.valid());
         }
@@ -1400,8 +1324,7 @@ mod tests {
 
     #[test]
     fn state_round_trips_the_go_schema_and_drops_nothing_it_knows() {
-        // The Go side (update.TestStateMatchesTheDesktopShellSchema) decodes
-        // the same documents, each on its own platform.
+
         for raw in [
             include_str!("../../../internal/update/testdata/desktop-state-mac-app.json"),
             include_str!("../../../internal/update/testdata/desktop-state-nsis.json"),
@@ -1417,8 +1340,7 @@ mod tests {
 
     #[test]
     fn state_writes_carry_the_revision_they_read() {
-        // update-state-get and a successful update-state-set print a
-        // revisioned state; a refused write prints {"conflict":true}.
+
         let raw = format!(
             r#"{{"revision":"{}","state":{}}}"#,
             "0".repeat(64),
@@ -1455,7 +1377,7 @@ mod tests {
         assert!(launch.verify && launch.resume && !launch.resume_work && !launch.banner);
         let p = state.pending.as_ref().unwrap();
         assert_eq!((p.phase.as_str(), p.app_pid), ("verifying", std::process::id()));
-        // Not healthy yet: nothing below it is ruled out.
+
         assert_eq!((state.installed.as_str(), state.high_water.as_str()), ("0.1.13", "0.1.13"));
 
         state.pending = Some(pending("healthy"));
@@ -1465,8 +1387,6 @@ mod tests {
         assert_eq!(launch, Launch::default());
         assert!(state.pending.is_none());
 
-        // The previous version, back after a rollback, lifts the updater's
-        // pause and says what happened.
         state.pending = Some(Pending {
             reason: "health_timeout".into(),
             ..pending("rolled_back")

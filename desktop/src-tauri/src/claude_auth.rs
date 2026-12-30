@@ -1,5 +1,3 @@
-//! Subscription authentication stays in the bundled CLI's private config store.
-//! Neither provider credentials nor identity JSON cross the native UI boundary.
 use crate::node::{Error, Result, private_dir_with_helper, regular};
 use serde::Serialize;
 use serde_json::Value;
@@ -73,8 +71,7 @@ impl ClaudeAuth {
     fn admitted(&self) -> bool {
         matches!(std::fs::symlink_metadata(self.blocked()), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     }
-    // COMPONENTS is produced from integrity-pinned provider archives by the
-    // complete-bundle gate. It is part of the signed app, not an update feed.
+
     pub fn available(&self) -> bool {
         let exe = self.executable();
         if !regular(&exe) || !regular(&self.resources.join("COMPONENTS.json")) {
@@ -161,7 +158,7 @@ impl ClaudeAuth {
         *checked = valid.then_some((meta.len(), stamp, manifest_stamp));
         valid
     }
-    /// Whether this process has verified the bundled runtime's integrity.
+
     #[cfg(test)]
     pub(crate) fn integrity_checked(&self) -> bool {
         self.verified.lock().is_ok_and(|checked| checked.is_some())
@@ -264,8 +261,7 @@ impl ClaudeAuth {
     }
     pub async fn cancel(&self) -> Result<()> {
         let mut pending = self.login.lock().await;
-        // Serialize the durable block with completion's admission decision.
-        // A concurrent status poll must not clear cancellation's block.
+
         self.block()?;
         if let Some(mut login) = pending.take() {
             terminate(&mut login.child).await?;
@@ -412,7 +408,7 @@ mod tests {
         let resources = root.path().join("runtime");
         std::fs::create_dir_all(resources.join("claude")).unwrap();
         let exe = resources.join("claude/claude");
-        // Synthetic CLI: all writes are disposable, identity output is never saved.
+
         let script = r#"#!/bin/sh
 case "$2" in
 login)
@@ -495,7 +491,7 @@ esac
         assert_eq!(auth.connect().await, Err(Error::LoginBusy));
         auth.cancel().await.unwrap();
         assert!(!auth.connected().await);
-        // Even a late provider write or restart cannot undo cancellation.
+
         std::fs::write(auth.config().join("logged-in"), "synthetic").unwrap();
         let restarted = ClaudeAuth::new(
             auth.state.clone(),

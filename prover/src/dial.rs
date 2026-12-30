@@ -1,11 +1,3 @@
-//! The supplier's TCP connection to a web target. The node checks every
-//! destination. A supported remote gateway gets a hostname over a connection
-//! pinned to its checked gateway IP. Other routes pin the destination IP.
-//! TLS stays end to end between the verifier and the target.
-//!
-//! Proxy settings are local configuration. Nothing here prints the proxy's
-//! address or credentials.
-
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +8,6 @@ use tokio::{
     net::TcpStream,
 };
 
-/// Largest CONNECT reply head accepted from the proxy.
 const MAX_REPLY: usize = 8 << 10;
 const PROXY_ATTEMPTS: usize = 3;
 
@@ -51,26 +42,24 @@ fn proxy_retry_delay(attempt: usize) -> std::time::Duration {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proxy {
-    /// HTTP CONNECT by default; SOCKS5 for sticky X sessions.
+
     #[serde(default)]
     pub scheme: Option<String>,
     pub host: String,
     pub port: u16,
-    /// The exact `Proxy-Authorization` value, when the proxy needs one.
+
     pub authorization: Option<String>,
 }
 
-/// Why the target could not be reached.
 pub enum Error {
-    /// The direct TCP connection failed.
+
     Connect(anyhow::Error),
-    /// The proxy could not be reached or would not open the tunnel.
+
     Proxy(anyhow::Error),
 }
 
 impl Error {
-    /// X connections have one fixed public target, so direct and proxy
-    /// failures share its established `x.com unreachable` context.
+
     pub fn into_inner(self) -> anyhow::Error {
         match self {
             Self::Connect(error) | Self::Proxy(error) => error,
@@ -96,7 +85,6 @@ impl Proxy {
     }
 }
 
-/// Opens a TCP connection to `ip:port`, through `proxy` when one is configured.
 pub async fn target(ip: IpAddr, port: u16, proxy: Option<&Proxy>) -> Result<TcpStream, Error> {
     let connect_addr = SocketAddr::new(ip, port).to_string();
     let stream = match proxy {
@@ -107,8 +95,6 @@ pub async fn target(ip: IpAddr, port: u16, proxy: Option<&Proxy>) -> Result<TcpS
     Ok(stream)
 }
 
-/// Connect to a DNS target. For X and Reddit it is fixed by provider policy.
-/// Web hops use this only with a pinned gateway and a validated hop URL.
 pub async fn hostname(host: &str, port: u16, proxy: Option<&Proxy>) -> Result<TcpStream, Error> {
     if host.is_empty() || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
         return Err(Error::Connect(anyhow::anyhow!("invalid target hostname")));
@@ -216,7 +202,7 @@ async fn socks5_tunnel(proxy: &Proxy, host: &str, port: u16) -> std::result::Res
 async fn tunnel(proxy: &Proxy, target: &str) -> std::result::Result<TcpStream, ProxyAttemptError> {
     proxy.validate().map_err(ProxyAttemptError::permanent)?;
     let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await.context("egress proxy unreachable").map_err(ProxyAttemptError::retryable)?;
-    // SocketAddr brackets an IPv6 address, as the authority form requires.
+
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(value) = &proxy.authorization {
         request.push_str("Proxy-Authorization: ");
@@ -235,8 +221,7 @@ async fn tunnel(proxy: &Proxy, target: &str) -> std::result::Result<TcpStream, P
         let from = reply.len().saturating_sub(3);
         reply.extend_from_slice(&chunk[..n]);
         if let Some(at) = reply[from..].windows(4).position(|w| w == b"\r\n\r\n") {
-            // The target speaks only after the verifier's ClientHello, so
-            // anything here came from the proxy, not through the tunnel.
+
             if from + at + 4 != reply.len() {
                 return Err(ProxyAttemptError::permanent(anyhow::anyhow!("egress proxy sent bytes after its reply")));
             }
@@ -268,8 +253,6 @@ mod tests {
 
     const SECRET: &str = "Basic c3ludGhldGljOnByb3h5LXNlY3JldA==";
 
-    /// A one-shot proxy that records the request head and answers with `reply`.
-    /// After a 200 it echoes, standing in for the tunnelled target.
     async fn proxy(reply: &'static [u8]) -> (Proxy, Arc<Mutex<Vec<u8>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -398,7 +381,7 @@ mod tests {
             assert!(is_proxy, "{text}");
             assert!(!text.contains("c3ludGhldGlj") && !text.contains("127.0.0.1"), "{text}");
         }
-        // A proxy that never stops sending a head.
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -407,7 +390,7 @@ mod tests {
         });
         let config = Proxy { scheme: None, host: "127.0.0.1".into(), port, authorization: None };
         assert!(matches!(target("93.184.215.14".parse().unwrap(), 443, Some(&config)).await, Err(Error::Proxy(_))));
-        // Invalid local settings fail before any connection.
+
         for (host, auth) in [("", None), ("bad host", None), ("127.0.0.1", Some("a\r\nX-Injected: 1"))] {
             let config = Proxy { scheme: None, host: host.into(), port: 1, authorization: auth.map(Into::into) };
             let (is_proxy, text) = message(target("93.184.215.14".parse().unwrap(), 443, Some(&config)).await.err().unwrap());

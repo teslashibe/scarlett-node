@@ -7,21 +7,16 @@ import (
 	"time"
 )
 
-// BrowserCookie is one cookie the browser context held when a browser fetch
-// ended (Playwright's context.cookies()). Values reach Go only over loopback,
-// live for one job and are never logged, stored or reported; at most the
-// clearance cookies among them are sent on the proven re-fetch.
 type BrowserCookie struct {
 	Name     string  `json:"name"`
 	Value    string  `json:"value"`
 	Domain   string  `json:"domain"`
 	Path     string  `json:"path"`
-	Expires  float64 `json:"expires"` // Unix seconds; negative for a session cookie
+	Expires  float64 `json:"expires"`
 	Secure   bool    `json:"secure"`
 	HTTPOnly bool    `json:"http_only"`
 }
 
-// String and GoString keep cookie values out of any formatted output.
 func (BrowserCookie) String() string   { return "browser cookie [redacted]" }
 func (BrowserCookie) GoString() string { return "worker.BrowserCookie{}" }
 
@@ -31,11 +26,6 @@ const (
 	maxCookieNameBytes   = 256
 )
 
-// clearanceCookieNames are the anti-bot clearance cookies the re-fetch may
-// carry, matched exactly and case-sensitively (contract §1, the same list the
-// verifier enforces): Cloudflare; DataDome; Akamai Bot Manager, including
-// its sensor (sbsd) and SEC-CPT challenge cookies; HUMAN; Imperva; AWS WAF;
-// and Kasada's mirror of its x-kpsdk-ct token.
 var clearanceCookieNames = map[string]bool{
 	"cf_clearance": true, "__cf_bm": true, "_cfuvid": true, "datadome": true,
 	"_abck": true, "bm_sz": true, "ak_bmsc": true, "bm_sv": true, "bm_s": true, "bm_so": true, "bm_sc": true, "bm_lso": true, "bm_mi": true,
@@ -43,11 +33,8 @@ var clearanceCookieNames = map[string]bool{
 	"KP_UIDz": true, "KP_UIDz-ssn": true, "tkrm_alpekz_s1.3": true, "tkrm_alpekz_s1.3-ssn": true,
 }
 
-// clearanceCookiePrefixes match only when at least one more byte follows.
 var clearanceCookiePrefixes = []string{"_px", "incap_ses_", "visid_incap_", "nlbi_", "incap_sh_"}
 
-// ClearanceCookie reports whether name is an anti-bot clearance cookie the
-// verifier accepts on a browser job's re-fetch.
 func ClearanceCookie(name string) bool {
 	if !validCookieName(name) {
 		return false
@@ -63,10 +50,6 @@ func ClearanceCookie(name string) bool {
 	return false
 }
 
-// ValidCookie applies the Cookie header grammar shared with the verifier:
-// pair *("; " pair), 1-50 pairs and 1-4096 bytes, pair = name "=" value, name
-// 1-256 RFC 9110 tchar, value cookie-octets, optionally in double quotes.
-// Duplicate names are allowed. Names are checked apart, by ClearanceCookie.
 func ValidCookie(header string) bool {
 	if len(header) < 1 || len(header) > maxCookieHeaderBytes {
 		return false
@@ -97,8 +80,6 @@ func validCookieName(name string) bool {
 	return true
 }
 
-// validCookieValue is *cookie-octet or DQUOTE *cookie-octet DQUOTE, where
-// cookie-octet is %x21 / %x23-2B / %x2D-3A / %x3C-5B / %x5D-7E.
 func validCookieValue(value string) bool {
 	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
 		value = value[1 : len(value)-1]
@@ -112,12 +93,6 @@ func validCookieValue(value string) bool {
 	return true
 }
 
-// CookieHeader builds the Cookie value for one re-fetch hop from the cookies
-// the browser held: clearance-allowlisted names only, each matching the hop's
-// host (host-only or domain cookie) and path, secure only over https, not
-// expired, with a valid name and value. Longer paths come first, then the
-// browser's order; the result is capped at 50 pairs and 4096 bytes. It is ""
-// when nothing qualifies, and the hop then sends no Cookie line.
 func CookieHeader(cookies []BrowserCookie, hopURL string, now time.Time) string {
 	u, err := url.Parse(hopURL)
 	if err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" {
@@ -166,9 +141,6 @@ func CookieHeader(cookies []BrowserCookie, hopURL string, now time.Time) string 
 	return strings.Join(out, "; ")
 }
 
-// cookieDomainMatch is RFC 6265 §5.1.3 over Playwright's cookie domains: a
-// leading dot marks a domain cookie, which also matches subdomains; without
-// it the cookie is host-only.
 func cookieDomainMatch(host, domain string) bool {
 	domain = strings.ToLower(domain)
 	if trimmed, ok := strings.CutPrefix(domain, "."); ok {
@@ -177,7 +149,6 @@ func cookieDomainMatch(host, domain string) bool {
 	return domain != "" && host == domain
 }
 
-// cookiePathMatch is RFC 6265 §5.1.4.
 func cookiePathMatch(requestPath, cookiePath string) bool {
 	if requestPath == cookiePath {
 		return true

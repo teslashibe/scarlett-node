@@ -17,7 +17,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// AppName is the installed bundle's name.
 const AppName = "Scarlett Node.app"
 
 var sidecars = []string{"scarlett-node", "scarlett-prover", "open-agent-api"}
@@ -32,9 +31,6 @@ func run(ctx context.Context, name string, args ...string) (string, string, erro
 	return stdout.String(), stderr.String(), err
 }
 
-// verifyMacCode proves Scarlett's own signature on one file or bundle: the
-// pinned requirement, the pinned designated requirement, exactly the pinned
-// certificate embedded, and no team.
 func verifyMacCode(ctx context.Context, path, identifier string, trust Trust, deep bool) error {
 	requirement := trust.MacRequirement(identifier)
 	args := []string{"--verify", "--strict"}
@@ -94,13 +90,11 @@ func verifyMacApp(ctx context.Context, app string, trust Trust) error {
 	return nil
 }
 
-// DesignatedRequirement returns an app's "designated => ..." line.
 func DesignatedRequirement(ctx context.Context, app string) (string, error) {
 	out, _, err := run(ctx, "/usr/bin/codesign", "--display", "-r-", app)
 	return strings.TrimSpace(out), err
 }
 
-// InstalledApp returns the .app bundle that contains the running executable.
 func InstalledApp(exe string) (string, error) {
 	app := filepath.Dir(filepath.Dir(filepath.Dir(exe)))
 	if filepath.Base(app) != AppName || filepath.Base(filepath.Dir(exe)) != "MacOS" {
@@ -109,7 +103,6 @@ func InstalledApp(exe string) (string, error) {
 	return app, nil
 }
 
-// CheckInstallable refuses locations Scarlett cannot replace by itself.
 func CheckInstallable(app string) error {
 	if strings.Contains(app, "/AppTranslocation/") {
 		return fail(CodeTranslocated, errors.New("move Scarlett Node to Applications to enable updates"))
@@ -130,8 +123,6 @@ func sameVolume(a, b string) bool {
 	return syscall.Stat(a, &x) == nil && syscall.Stat(b, &y) == nil && x.Dev == y.Dev
 }
 
-// StagingRoot is a private directory on the installed app's volume, so the
-// swap is one rename.
 func StagingRoot(app, updates string) (string, error) {
 	if sameVolume(updates, filepath.Dir(app)) {
 		return updates, nil
@@ -147,8 +138,6 @@ func StagingRoot(app, updates string) (string, error) {
 	return root, nil
 }
 
-// StageMacApp verifies a downloaded DMG and the app inside it against the
-// pins and the running app, and copies the app beside the installed one.
 func StageMacApp(ctx context.Context, dmg string, t Target, trust Trust, app, updates string) (string, error) {
 	if err := CheckInstallable(app); err != nil {
 		return "", err
@@ -208,8 +197,6 @@ func StageMacApp(ctx context.Context, dmg string, t Target, trust Trust, app, up
 	return staged, nil
 }
 
-// SwapApp exchanges the staged and installed bundles in one rename. The
-// previous bundle is left at the staged path.
 func SwapApp(staged, app string) error {
 	err := unix.RenamexNp(staged, app, unix.RENAME_SWAP)
 	if err == nil {
@@ -224,7 +211,7 @@ func SwapApp(staged, app string) error {
 	if !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EINVAL) {
 		return fail(CodeInstallFailed, err)
 	}
-	// No swap support on this volume: two renames, restoring on failure.
+
 	aside := staged + ".previous"
 	if err = os.Rename(app, aside); err != nil {
 		return fail(CodeNotWritable, err)
@@ -236,7 +223,6 @@ func SwapApp(staged, app string) error {
 	return os.Rename(aside, staged)
 }
 
-// LaunchApp opens the installed app through LaunchServices.
 func LaunchApp(app string) error {
 	cmd := exec.Command("/usr/bin/open", "-n", app)
 	return cmd.Run()

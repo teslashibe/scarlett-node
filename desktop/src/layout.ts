@@ -1,5 +1,5 @@
 import { icon, logo } from "./icons.ts";
-// Static local UI. Dynamic values use textContent or explicit HTML escaping.
+
 export const layout = `
 <a class="skip-link" href="#main">Skip to node status</a>
 <header id="top">
@@ -106,14 +106,14 @@ export const layout = `
  <section data-view="settings" class="page" hidden><div class="inner">
     <section aria-labelledby="local-api-heading" hidden>
       <details id="local-api-panel" class="panel disclosure">
-        <summary aria-label="Local model API"><span><h2 id="local-api-heading">Local model API</h2><span class="section-description">Use Codex and Claude from your tools</span></span><span id="api-summary" class="summary-state">Checking</span></summary>
+        <summary aria-label="Local model API"><span><h2 id="local-api-heading">Local model API</h2><span class="section-description">Use Claude from your tools</span></span><span id="api-summary" class="summary-state">Checking</span></summary>
         <div class="disclosure-body">
           <p>Connect your tools using an OpenAI-compatible API. Stop network jobs before starting the local API</p>
           <p id="api-status" class="muted"></p>
           <div class="form-grid"><label>Local port<input id="api-port" type="number" min="1024" max="65535" value="8088"></label><label>Claude billing<select id="claude-mode"><option value="subscription">Claude subscription</option><option value="api_key">Anthropic API key · separate usage billing</option></select></label></div>
           <div class="subsection"><h3>Connect Claude</h3><p>Your browser handles subscription login. Claude keeps this app’s credentials on this device</p><p id="claude-status" class="muted"></p><div class="actions"><button id="claude-connect" type="button">Connect Claude subscription</button><button id="claude-cancel" type="button" class="quiet" hidden>Cancel Claude login</button><button id="claude-disconnect" type="button" class="quiet">Disconnect Claude</button></div></div>
           <label id="claude-key-label" hidden>Anthropic API key<input id="claude-key" type="password" autocomplete="off" spellcheck="false" maxlength="512"></label><p class="muted">Subscription mode uses your connected claude.ai account. API key mode bills Anthropic API usage separately; the key is cleared when the service stops. Stop the local API before changing billing mode</p>
-          <div class="actions"><button id="api-start" type="button">Start local API</button><button id="api-stop" type="button" class="quiet">Stop local API</button><button id="api-show-key" type="button" class="quiet">Show local API key</button><button id="api-hide-key" type="button" class="quiet" hidden>Hide key</button></div><label id="api-key-label" hidden>Local API key<input id="api-key" type="password" readonly autocomplete="off" spellcheck="false"></label><p class="muted">Use the address above as your base URL and this private key as the bearer token. Restart the local API after adding Codex accounts</p>
+          <div class="actions"><button id="api-start" type="button">Start local API</button><button id="api-stop" type="button" class="quiet">Stop local API</button><button id="api-show-key" type="button" class="quiet">Show local API key</button><button id="api-hide-key" type="button" class="quiet" hidden>Hide key</button></div><label id="api-key-label" hidden>Local API key<input id="api-key" type="password" readonly autocomplete="off" spellcheck="false"></label><p class="muted">Use the address above as your base URL and this private key as the bearer token</p>
         </div>
       </details>
     </section>
@@ -151,10 +151,6 @@ export const layout = `
             </form>
             <form id="x-challenge-form" hidden><h3>Verify your X login</h3><label>Verification code<input id="x-login-code" type="password" autocomplete="one-time-code" maxlength="128" required></label><button id="x-login-continue" type="submit">Continue login</button></form>
           </div>
-        </details>
-        <details id="codex-panel" class="connection" hidden>
-          <summary aria-label="Connect Codex"><span class="provider-mark" aria-hidden="true">C</span><span>Connect Codex<span class="method-note">Sign in with your ChatGPT account</span></span></summary>
-          <form id="codex-form" class="connection-body"><p>Scarlett creates a private profile on this device for each account</p><div class="actions"><button type="submit">Connect Codex</button><button id="cancel-login" type="button" class="quiet" hidden>Cancel login</button></div><p id="codex-note" class="muted"></p></form>
         </details>
         <details id="x-import-panel" class="connection">
           <summary aria-label="Import an X session"><span class="provider-mark" aria-hidden="true">${logo("x")}</span><span>Import an X session<span class="method-note">Use an existing browser profile or cookies</span></span></summary>
@@ -259,7 +255,6 @@ export const layout = `
 </dialog>
 <dialog id="remove-account-dialog" aria-labelledby="remove-account-heading" aria-describedby="remove-account-detail"><h2 id="remove-account-heading"></h2><p id="remove-account-detail">This account will stop receiving new work when the node picks up the change. Accepted jobs keep their original account and finish. Saved credentials remain on this device.</p><div class="actions"><button id="remove-account-cancel" type="button" class="secondary">Keep account</button><button id="remove-account-confirm" type="button">Remove account</button></div></dialog>`;
 
-// Reveal controls before a recovery flow moves keyboard focus inside them.
 export function revealControl(element: HTMLElement): void {
   for (let parent = element.parentElement; parent; parent = parent.parentElement) {
     if (parent instanceof HTMLDetailsElement) parent.open = true;

@@ -9,7 +9,6 @@ import (
 const QuoteSize = 273
 const QuoteDomain = "scarlett/quote/v2"
 
-// Trust comes only from reviewed local configuration, never a lease.
 type Trust struct {
 	Program, Config, Publisher, Genesis, USDCMint, Treasury Key
 }
@@ -62,9 +61,6 @@ func (t Trust) Validate() error {
 	return nil
 }
 
-// VerifyQuote binds the signature and quoted terms. Funding must still be
-// independently read at finalized commitment; a signature is not a payment.
-// QuoteExpiry can precede execution once the exact job was funded in time.
 func VerifyQuote(t Trust, raw, signature []byte, expected Expected, now time.Time) (Quote, error) {
 	if t.Validate() != nil || len(signature) != ed25519.SignatureSize {
 		return Quote{}, ErrInvalid

@@ -87,8 +87,7 @@ func TestXRuntimeSnapshotMatchesReviewedSource(t *testing.T) {
 	if metadata.Module != "github.com/teslashibe/x-go" || !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(metadata.SourceRevision) {
 		t.Fatal("runtime snapshot requires an exact reviewed upstream commit")
 	}
-	// Original upstream hashes remain intact; local changes must be explicitly
-	// inventoried against the same pinned revision rather than posing as upstream.
+
 	expected := make(map[string]string, len(metadata.SHA256))
 	for name, sum := range metadata.SHA256 {
 		expected[name] = sum

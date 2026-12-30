@@ -416,7 +416,6 @@ class SelfSignedMacSigningTests(AppFixture):
     @unittest.skipUnless(shutil.which('openssl'), 'openssl creates the ephemeral rehearsal certificate')
     def test_rehearsal_identity_marks_every_record(self):
         folder = Path(self.temporary.name)
-        # The release extensions make a v3 certificate with LibreSSL (/usr/bin/openssl) as well as OpenSSL 3.
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(folder / 'key.pem'),
                         '-out', str(folder / 'cert.pem'), '-subj', '/O=Scarlett Rehearsal/CN=Fixture', '-days', '1',
                         '-addext', 'basicConstraints=critical,CA:FALSE', '-addext', 'keyUsage=critical,digitalSignature',

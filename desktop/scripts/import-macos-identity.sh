@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Import one PKCS#12 code-signing identity into a new temporary keychain for
-# sign-macos-bundle.py. The release workflow (the real key, decoded from its
-# environment secret) and the PR rehearsal (an ephemeral key) both use this, so
-# a rehearsal exercises the release commands. The PKCS#12 file is deleted after
-# import and the key is not extractable. The user keychain search list is not
-# changed here: the signer adds this keychain only while signing, then restores
-# the original list. Requires SCARLETT_MAC_P12_PASSWORD; prints no secret.
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -40,7 +33,6 @@ if [[ $status -ne 0 ]]; then
   echo 'The signing identity could not be imported' >&2; exit 1
 fi
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
-# Without -v: a self-signed identity is listed although macOS does not trust it.
 pin=$(printf '%s' "$sha1" | tr 'a-f' 'A-F')
 if ! security find-identity -p codesigning "$keychain" | grep -Eq "^[[:space:]]*[0-9]+\) $pin \""; then
   echo 'The imported identity does not match the pinned SHA-1' >&2; exit 1

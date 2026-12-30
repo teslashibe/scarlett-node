@@ -16,7 +16,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// limitTestHost is a host whose load the test sets.
 type limitTestHost struct {
 	mu   sync.Mutex
 	load worker.HostLoad
@@ -34,7 +33,6 @@ func (h *limitTestHost) set(load worker.HostLoad) {
 	h.load = load
 }
 
-// limitTestClock is the limiter's clock in these tests.
 type limitTestClock struct {
 	mu sync.Mutex
 	at time.Time
@@ -52,9 +50,6 @@ func (c *limitTestClock) advance(d time.Duration) {
 	c.at = c.at.Add(d)
 }
 
-// autoWebPool is a pool with SCARLETT_WEB_CONCURRENCY=auto whose limiter
-// starts at start and reads a test host and clock, with its availability
-// signal.
 func autoWebPool(t *testing.T, start int, selected ...string) (*servicePool, *limitTestHost, chan struct{}, *limitTestClock) {
 	t.Helper()
 	worker.ResetRelayHaltForTests()
@@ -72,8 +67,6 @@ func autoWebPool(t *testing.T, start int, selected ...string) (*servicePool, *li
 	return p, host, changes, clock
 }
 
-// runWebPage runs one page through the pool as the worker would: admitted,
-// one proven relay hop of wall, finished.
 func runWebPage(t *testing.T, p *servicePool, wall time.Duration) {
 	t.Helper()
 	lease, ok := p.acquireAccount("web")
@@ -85,8 +78,6 @@ func runWebPage(t *testing.T, p *servicePool, wall time.Duration) {
 	p.finishAccount(lease, "")
 }
 
-// webWire applies the coordinator's checks on a web report: in_flight within
-// capacity, capacity at most 32, and a browser inside both.
 func webWire(t *testing.T, p *servicePool) coordinator.ServiceHealth {
 	t.Helper()
 	h := healthKind(t, p, "web")
@@ -113,7 +104,7 @@ func TestWebAutoLimitStartsAtFourUnderItsCeiling(t *testing.T) {
 	if h := webWire(t, p); h.State != "configured" || h.Capacity != 4 || h.InFlight != 0 {
 		t.Fatalf("auto web entry %+v", h)
 	}
-	// The heartbeat loop's slots cover the ceiling the limit may reach.
+
 	if p.capacity() != config.WebAutoMax {
 		t.Fatal("static ceiling", p.capacity())
 	}
@@ -136,9 +127,6 @@ func TestWebAutoLimitStartsAtFourUnderItsCeiling(t *testing.T) {
 	}
 }
 
-// Twenty healthy pages with at least half the limit running raise it by one;
-// the pool admits the new count at once, health advertises it and the
-// heartbeat loop is told.
 func TestWebAutoLimitGrowsLiveAndIsAdvertised(t *testing.T) {
 	p, _, changes, clock := autoWebPool(t, config.WebAutoStart, "web")
 	before := serviceStates(p.health())
@@ -182,9 +170,6 @@ func TestWebAutoLimitGrowsLiveAndIsAdvertised(t *testing.T) {
 	}
 }
 
-// A halving never touches running pages: they keep their slots and finish,
-// health keeps capacity at in_flight while they drain, and admission returns
-// only below the new limit.
 func TestWebAutoLimitShrinksWithoutCancellingPages(t *testing.T) {
 	p, _, changes, _ := autoWebPool(t, 8, "web")
 	leases := []*accountLease{}
@@ -210,8 +195,7 @@ func TestWebAutoLimitShrinksWithoutCancellingPages(t *testing.T) {
 	if p.acquire("web") {
 		t.Fatal("admitted above the lowered limit")
 	}
-	// The pages admitted under eight finish as usual. Their timeouts are not
-	// new evidence against four.
+
 	for _, lease := range leases[3:6] {
 		lease.config.WebObserver.Hop("web_connect_failed", 25*time.Second, true)
 	}
@@ -233,7 +217,7 @@ func TestWebAutoLimitShrinksWithoutCancellingPages(t *testing.T) {
 			t.Fatalf("draining under four: %+v", h)
 		}
 	}
-	// Three running under four: one more is admitted, and no more.
+
 	if !p.acquire("web") {
 		t.Fatal("refused below the lowered limit")
 	}
@@ -249,8 +233,6 @@ func TestWebAutoLimitShrinksWithoutCancellingPages(t *testing.T) {
 	}
 }
 
-// Host memory pressure lowers the limit while no page finishes: the heartbeat
-// loop's own health read applies it.
 func TestWebAutoMemoryPressureLowersTheLimitWithoutPages(t *testing.T) {
 	p, host, changes, clock := autoWebPool(t, config.WebAutoMax, "web")
 	if h := webWire(t, p); h.Capacity != 16 {
@@ -269,7 +251,6 @@ func TestWebAutoMemoryPressureLowersTheLimitWithoutPages(t *testing.T) {
 	}
 }
 
-// The browser tier stays memory-gated and inside the live web limit.
 func TestWebAutoBrowserSlotsStayInsideTheWebLimit(t *testing.T) {
 	p, host, _, clock := autoWebPool(t, config.WebAutoStart, "web")
 	p.config.WebBrowser = true
@@ -297,7 +278,7 @@ func TestWebAutoBrowserSlotsStayInsideTheWebLimit(t *testing.T) {
 	}
 	p.finishAccount(first, "")
 	p.finishAccount(second, "")
-	// Memory-gated: the tier's own capacity still caps it under a higher limit.
+
 	tier.set(readyBrowser(1))
 	host.set(worker.HostLoad{})
 	clock.advance(time.Second)
@@ -306,8 +287,6 @@ func TestWebAutoBrowserSlotsStayInsideTheWebLimit(t *testing.T) {
 	}
 }
 
-// A fixed SCARLETT_WEB_CONCURRENCY keeps today's behaviour: no limiter, no
-// observer on leases, the configured capacity whatever pages report.
 func TestWebFixedLimitKeepsTodaysBehaviour(t *testing.T) {
 	worker.ResetRelayHaltForTests()
 	t.Cleanup(worker.ResetRelayHaltForTests)
@@ -340,11 +319,10 @@ func TestWebFixedLimitKeepsTodaysBehaviour(t *testing.T) {
 	if s := poolFixture(t, "web").webLimitStatus(); s == nil || *s != (webLimitStatus{Mode: "fixed", Limit: 4}) {
 		t.Fatalf("default status %+v", s)
 	}
-	if s := poolFixture(t, "codex").webLimitStatus(); s != nil {
+	if s := poolFixture(t, "x_read").webLimitStatus(); s != nil {
 		t.Fatalf("web off: %+v", s)
 	}
-	// auto without web has no limiter either.
-	c = poolFixture(t, "codex").config
+	c = poolFixture(t, "x_read").config
 	c.WebConcurrencyAuto, c.WebConcurrency = true, config.WebAutoMax
 	if p := newServicePool(c); p.webLimit != nil || p.webLimitStatus() != nil {
 		t.Fatal("limiter without web")
@@ -405,9 +383,6 @@ func TestWebLimitStatusRoundTrip(t *testing.T) {
 	}
 }
 
-// A node run with SCARLETT_WEB_CONCURRENCY=auto heartbeats its web service
-// at the starting limit and keeps the limit's mode and reason in local
-// status only.
 func TestRunLoopAdvertisesTheAdaptiveWebLimit(t *testing.T) {
 	worker.ResetRelayHaltForTests()
 	t.Cleanup(worker.ResetRelayHaltForTests)
@@ -437,7 +412,7 @@ func TestRunLoopAdvertisesTheAdaptiveWebLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.Executor, c.Services, c.LocalFixture, c.DiagnosticsDisabled = config.ExecutorServices, []string{"web"}, false, true
-		c.WebConcurrencyAuto, c.WebConcurrency, c.CodexConcurrency, c.XConcurrency = true, config.WebAutoMax, 1, 1
+		c.WebConcurrencyAuto, c.WebConcurrency, c.XConcurrency = true, config.WebAutoMax, 1
 		c.AccountsFile, c.AccountsRequired, c.Prover, c.MaxInputBytes = filepath.Join(c.StateDir, "accounts.json"), true, helper, 32768
 	})
 	defer stop()
@@ -451,7 +426,7 @@ func TestRunLoopAdvertisesTheAdaptiveWebLimit(t *testing.T) {
 	if err := json.Unmarshal(raw, &h); err != nil {
 		t.Fatal(err)
 	}
-	if len(h.Services) != 3 || h.Services[2].Kind != "web" || h.Services[2].State != "configured" || h.Services[2].Capacity != 4 || h.Capacity != 4 || h.State != "available" {
+	if len(h.Services) != 2 || h.Services[1].Kind != "web" || h.Services[1].State != "configured" || h.Services[1].Capacity != 4 || h.Capacity != 4 || h.State != "available" {
 		t.Fatalf("auto web heartbeat %s", raw)
 	}
 	if bytes.Contains(raw, []byte("limit_")) {

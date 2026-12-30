@@ -11,8 +11,6 @@ import (
 	"unicode"
 )
 
-// Paths remain in the local helper. Listing reads directory/file metadata only,
-// never a browser cookie, account identity, Local State or Keychain item.
 type Profile struct {
 	ID      string `json:"id"`
 	Browser string `json:"browser"`

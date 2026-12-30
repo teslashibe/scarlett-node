@@ -20,9 +20,8 @@ docker build -f deploy/supplier/Dockerfile --platform linux/amd64 .
 ## Runtime layout
 
 - `/usr/local/lib/scarlett-node/`: `scarlett-node`, `scarlett-prover`,
-  `x-login-runtime/`, `web-runtime-linux-amd64.tar.gz`, `web-runtime.json`,
-  `codex_profile.json`, `codex_scaffold.json`. `/usr/local/bin/scarlett-node`
-  links to the binary.
+  `x-login-runtime/`, `web-runtime-linux-amd64.tar.gz`, `web-runtime.json`.
+  `/usr/local/bin/scarlett-node` links to the binary.
 - `/usr/local/bin/seed-managed-state`: the init container's seed.
 - User `node`, uid and gid 10001. The image never runs as root and has no gosu.
 - `HOME=/var/lib/scarlett-node` (the PVC) and

@@ -1,22 +1,19 @@
-// What the update notices say, from the native updater's status. Every string
-// here is inserted with textContent; links are built natively from a version.
 import { updateNotice, type Snapshot } from "./model.ts";
 
 export type UpdateNotes = { title: string; date?: string; highlights: string[] };
 export type UpdateStatus = {
   version: string;
-  mode: string; // "notify" or "automatic"
-  // idle, checking, available, downloading, verifying, ready, scheduled,
-  // draining, installing or error
+  mode: string;
+
   phase: string;
   latest?: string | null;
   required: boolean;
   notes?: UpdateNotes | null;
   progress?: number | null;
   in_flight?: number | null;
-  install_at?: number | null; // Unix ms
+  install_at?: number | null;
   error?: string | null;
-  checked_at?: number | null; // Unix ms
+  checked_at?: number | null;
   can_install: boolean;
   snoozed: boolean;
   stale: boolean;
@@ -32,7 +29,7 @@ export type UpdateToast = {
   detail: string;
   highlights: string[];
   buttons: UpdateButton[];
-  // The release a "What's new" link opens.
+
   version?: string;
 };
 
@@ -67,12 +64,6 @@ export function updateErrorText(code: string | null | undefined): string {
 const highlightsOf = (notes: UpdateNotes | null | undefined) =>
   (notes?.highlights ?? []).filter((h) => typeof h === "string").slice(0, 3);
 
-/**
- * The toast, or null. Required updates cannot be dismissed. In automatic
- * mode there is no "available" toast: only the countdown, progress and
- * problems appear. Without the native updater (older shells, previews), the
- * coordinator's release notice still shows a download link.
- */
 export function updateToast(u: UpdateStatus | undefined, s: Snapshot | undefined, dismissed: string, now = Date.now()): UpdateToast | null {
   if (!u) {
     const notice = s ? updateNotice(s) : null;
@@ -85,9 +76,7 @@ export function updateToast(u: UpdateStatus | undefined, s: Snapshot | undefined
   const install: UpdateButton = u.can_install ? { action: "install", label: "Update now" } : { action: "download", label: "Download ↗" };
   const whatsNew: UpdateButton[] = latest ? [{ action: "notes", label: "What's new ↗" }] : [];
   const base = { highlights: highlightsOf(notes), version: latest };
-  // The coordinator's minimum is authoritative for "required": the notice
-  // stays up from the first status poll, before the updater's first check
-  // and while the download manifest is unreachable.
+
   const coordinator = s ? updateNotice(s) : null;
   const required = u.required || coordinator?.level === "required";
   switch (u.phase) {
@@ -109,9 +98,7 @@ export function updateToast(u: UpdateStatus | undefined, s: Snapshot | undefined
         detail: `Starts in ${seconds} s`, buttons: [{ action: "later", label: "Install later" }, ...whatsNew] };
     }
   }
-  // Downloaded and checked, but waiting: a login or the local model API is
-  // in the way, or accepted jobs ran past the drain limit. Say so, rather
-  // than offering an "Update now" that seems to do nothing.
+
   if (u.phase === "ready" && latest && (u.error === "busy" || u.error === "drain_timeout")) {
     const automatic = u.mode === "automatic";
     const detail = u.error === "busy" ? updateErrorText("busy")
@@ -132,8 +119,7 @@ export function updateToast(u: UpdateStatus | undefined, s: Snapshot | undefined
       detail: `Scarlett Node ${u.version} no longer receives new jobs; jobs it already accepted still finish. ${automatic ? `Scarlett installs ${latest} as soon as it is ready` : `Install ${latest} to keep earning`}`,
       buttons: automatic ? whatsNew : [install, ...whatsNew] };
   }
-  // Required, but the updater has not (yet) found the release in the
-  // download manifest: keep the notice and offer the download page.
+
   if (required && coordinator) {
     return { level: "required", title: "Update required", highlights: [], version: coordinator.latest,
       detail: `Scarlett Node ${u.version} no longer receives new jobs; jobs it already accepted still finish. Install ${coordinator.latest} to keep earning`,
@@ -143,8 +129,7 @@ export function updateToast(u: UpdateStatus | undefined, s: Snapshot | undefined
     return { ...base, level: "info", title: `Scarlett Node ${latest} is available`, detail: notes?.title ?? "",
       buttons: [install, ...whatsNew, { action: "later", label: "Later" }] };
   }
-  // The coordinator announced a release the download manifest has not listed
-  // for an hour: offer the download page only.
+
   const announced = s?.observation?.latest_release;
   if (u.stale && validVersion(announced) && dismissed !== announced) {
     return { level: "info", title: `Scarlett Node ${announced} is available`, detail: "Download it from the network site", highlights: [],
@@ -167,8 +152,7 @@ export function failureNotice(u: UpdateStatus | undefined): { title: string; det
     return { title: `Scarlett Node ${f.version} could not start`, detail: `Scarlett restored ${u!.version}. ${updateErrorText(f.reason)}. Automatic updates will skip ${f.version}; you can download it manually`, retry: false };
   if (f.reason === "restore_failed")
     return { title: `Scarlett Node ${f.version} did not pass its start-up checks`, detail: `${updateErrorText(f.reason)}, so ${f.version} is still installed. If the node does not work, reinstall from the download page`, retry: false };
-  // Nothing was replaced. Automatic updates skip this version until the
-  // operator retries, for example after allowing App Management.
+
   return { title: `Scarlett Node ${f.version} was not installed`, detail: `${updateErrorText(f.reason)}. Automatic updates skip ${f.version} until you try again`, retry: true };
 }
 

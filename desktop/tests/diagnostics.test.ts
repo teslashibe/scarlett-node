@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { availableNetworkSlots, diagnosticsNote, duration, groupTitle, historyBytes, historyMayBeTruncated, localCapacity, MAX_ATTEMPT_BYTES, MAX_HISTORY_BYTES, MAX_RETAINED_ATTEMPTS, outcomeCounts, phase, recentAttempts, summaryCells, timelineAxes, webPagesServed, xDiagnostics, type Diagnostics, type DiagnosticsRecord, type DiagnosticsSpan } from "../src/diagnostics.ts";
+import { availableNetworkSlots, diagnosticsNote, duration, groupTitle, historyBytes, historyMayBeTruncated, localCapacity, MAX_ATTEMPT_BYTES, MAX_HISTORY_BYTES, MAX_RETAINED_ATTEMPTS, outcomeCounts, phase, recentAttempts, summaryCells, timelineAxes, webPagesServed, type Diagnostics, type DiagnosticsRecord, type DiagnosticsSpan } from "../src/diagnostics.ts";
 import type { AccountHealth, Snapshot } from "../src/model.ts";
 
 const record: DiagnosticsRecord = {
@@ -13,19 +13,6 @@ const record: DiagnosticsRecord = {
     {phase:"helper_total",source:"helper",exchange:2,start_ms:0,duration_ms:800,outcome:"success"},
   ],
 };
-test("X-only display excludes model history without modifying retained measurements", () => {
-  const value: Diagnostics = {available: true, snapshot: {version: 1,
-    load_error: "partial", attempts: [record, {...record, operation: "codex"}],
-    summaries: [{...record, samples: 1, newest_at: record.started_at}, {...record, operation: "codex", samples: 1, newest_at: record.started_at}],
-  }};
-  const before = structuredClone(value);
-  const visible = xDiagnostics(value);
-  assert.deepEqual(visible.snapshot?.attempts, [record]);
-  assert.equal(visible.snapshot?.summaries.length, 1);
-  assert.equal(visible.snapshot?.load_error, "partial");
-  assert.deepEqual(value, before);
-  assert.deepEqual(xDiagnostics({available: false}), {available: false});
-});
 test("Go-emitted pacing history keeps readable timelines across legacy and new attempts", () => {
   const snapshot = JSON.parse(readFileSync(new URL("./fixtures/pacing-diagnostics-v1.json", import.meta.url), "utf8")) as NonNullable<Diagnostics["snapshot"]>;
   assert.equal(snapshot.attempts.length, 31);
@@ -76,19 +63,17 @@ test("Optional missing diagnostics and a damaged history explain availability wi
   assert.doesNotMatch(damaged, /corrupt/);
 });
 test("Current capacity does not count duplicate names as independent X accounts and absent measurements stay unknown", () => {
-  const base: Snapshot = {runtime_available:true,accounts_available:true,helper_available:true,codex_login_available:false,paired:true,supervised:true,login_pending:false,accounts:[]};
+  const base: Snapshot = {runtime_available:true,accounts_available:true,helper_available:true,paired:true,supervised:true,accounts:[]};
   assert.match(localCapacity(base), /Unknown verified X accounts · Unknown available X slots · Unknown jobs/);
   const s:Snapshot={...base,accounts:[{id:"one",service:"x_read",concurrency:1},{id:"two",service:"x_read",concurrency:1}],observation:{state:"running",in_flight:1,services:[{kind:"x_read",state:"ready",capacity:1,in_flight:1}],accounts:[{id:"one",service:"x_read",state:"ready",username:"same_user"},{id:"two",service:"x_read",state:"duplicate_account",username:"same_user"},{id:"old",service:"x_read",state:"draining",username:"removed_user"}]}};
   assert.match(localCapacity(s), /2 saved accounts · 1 verified X account · 0 available X slots · 1 job in flight/);
-  s.accounts.push({id: "model", service: "codex", concurrency: 1});
   assert.match(localCapacity(s), /^2 saved accounts ·/);
   assert.doesNotMatch(localCapacity(s), /Receipt journal/);
-  // Exhausted only because the journal is full: the line says why no slot is free.
   const full: Snapshot = {...s, observation: {...s.observation, in_flight: 0, journal_full: true, services: [{kind: "x_read", state: "exhausted", capacity: 1, in_flight: 0}]}};
   assert.match(localCapacity(full), /0 available X slots · 0 jobs in flight · Receipt journal full · waiting for receipts to clear/);
 });
 test("Network slots combine X and Reddit without confusing their health", () => {
-  const base: Snapshot = {runtime_available:true,accounts_available:true,helper_available:true,codex_login_available:false,paired:true,supervised:true,login_pending:false,accounts:[],observation:{state:"running",services:[{kind:"x_read",state:"ready",capacity:2,in_flight:1},{kind:"reddit_read",state:"ready",capacity:3,in_flight:1}]}};
+  const base: Snapshot = {runtime_available:true,accounts_available:true,helper_available:true,paired:true,supervised:true,accounts:[],observation:{state:"running",services:[{kind:"x_read",state:"ready",capacity:2,in_flight:1},{kind:"reddit_read",state:"ready",capacity:3,in_flight:1}]}};
   assert.equal(availableNetworkSlots(base), 3);
   const reddit: Snapshot = {...base, accounts:[{id:"r01",service:"reddit_read",concurrency:1}], observation:{state:"running",services:[{kind:"reddit_read",state:"ready",capacity:1,in_flight:0}],accounts:[{id:"r01",service:"reddit_read",state:"ready",username:"RedditUser01"}]}};
   assert.match(localCapacity(reddit), /1 saved Reddit account · 1 verified Reddit account · 1 available Reddit slot/);
@@ -103,8 +88,8 @@ test("Verified X account counts stay unknown when a countable account has no han
   const named: AccountHealth = {id: "named", service: "x_read", state: "ready", username: "same_user"};
   const snapshot = (accounts: AccountHealth[]): Snapshot => ({
     runtime_available: true, accounts_available: true, helper_available: true,
-    codex_login_available: false, paired: true, supervised: true,
-    login_pending: false, accounts: [], observation: {state:"running", accounts},
+    paired: true, supervised: true,
+    accounts: [], observation: {state:"running", accounts},
   });
   for (const state of ["ready", "configured"]) {
     for (const username of [undefined, ""]) {
@@ -152,8 +137,8 @@ test("Verified X account counts stay unknown when a countable account has no han
 test("Available X slots reflect whether the node can admit new work", async (t) => {
   const snapshot = (): Snapshot => ({
     runtime_available: true, accounts_available: true, helper_available: true,
-    codex_login_available: false, paired: true, supervised: true,
-    login_pending: false, accounts: [{id: "one", service: "x_read", concurrency: 1}],
+    paired: true, supervised: true,
+    accounts: [{id: "one", service: "x_read", concurrency: 1}],
     observation: {
       state: "running", in_flight: 0, drain_requested: false,
       services: [{kind: "x_read", state: "ready", capacity: 1, in_flight: 0}],
@@ -217,8 +202,8 @@ const web = (minutesAgo: number, proof_mode: "relay" | "browser" = "relay", outc
 const history = (attempts: DiagnosticsRecord[]): Diagnostics => ({available: true, snapshot: {version: 1, attempts, summaries: []}});
 test("Web pages served counts this node's successful web pages in the last 24 hours", () => {
   const served = webPagesServed(history([
-    web(1500), // older than a day
-    {...record, started_at: new Date(NOW - 60_000).toISOString()}, // an X read
+    web(1500),
+    {...record, started_at: new Date(NOW - 60_000).toISOString()},
     web(300, "browser"), web(120), web(90, "relay", "web_fetch_failed"), web(60, "browser", "web_browser_failed"),
     web(30), web(5, "relay", "running"),
   ]), NOW);
@@ -227,37 +212,31 @@ test("Web pages served counts this node's successful web pages in the last 24 ho
   assert.deepEqual(webPagesServed(history([]), NOW), {value: "0", note: "Last 24 hours"});
 });
 test("A full local history says which window the web page count covers", () => {
-  // The node keeps at most 200 attempts, so a full history has dropped older
-  // ones; X and model attempts count toward that limit too.
   const attempts = Array.from({length: MAX_RETAINED_ATTEMPTS}, (_, i) =>
-    i % 2 ? web(600 - i, i % 10 === 1 ? "browser" : "relay") : {...record, id: String(i).padEnd(64, "0"), operation: "codex" as const, started_at: new Date(NOW - (600 - i) * 60_000).toISOString()});
+    i % 2 ? web(600 - i, i % 10 === 1 ? "browser" : "relay") : {...record, id: String(i).padEnd(64, "0"), operation: "reddit_listing" as const, started_at: new Date(NOW - (600 - i) * 60_000).toISOString()});
   const served = webPagesServed(history(attempts), NOW);
   assert.equal(served.value, "100");
   const since = new Date(NOW - 600 * 60_000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
   assert.equal(served.note, `Since ${since} · 20 in the browser`);
-  // The count is taken before model attempts are hidden from the display.
-  assert.equal(webPagesServed(xDiagnostics(history(attempts)), NOW).note.startsWith("Last 24 hours"), true);
 });
-// A relay page on a busy node records about 37 spans (journal, accept, helper
-// and report), so the node's size bound fills before its attempt limit.
+
 const spans = (count: number): DiagnosticsSpan[] =>
   Array.from({length: count}, (_, i) => ({phase: "journal_write", source: "node" as const, exchange: 0, start_ms: i, duration_ms: 1, outcome: "success"}));
 const busy = (count: number, everyMinutes: number) =>
   Array.from({length: count}, (_, i) => ({...web((count - i) * everyMinutes, i % 9 ? "relay" : "browser"), id: `busy-${i}`.padEnd(64, "0"), spans: spans(37)}));
 test("A busy web node's history counts from the oldest page kept", () => {
-  // The Go store keeps 174 such pages (1,048,440 of 1,048,576 estimated
-  // bytes) and drops older ones (TestDesktopSeesWhenHistoryWasTrimmedForSize).
+
   const attempts = busy(174, 3.5);
   assert.ok(attempts.length < MAX_RETAINED_ATTEMPTS && historyMayBeTruncated(attempts));
   const served = webPagesServed(history(attempts), NOW);
   assert.equal(served.value, "174");
   const since = new Date(NOW - 174 * 3.5 * 60_000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
   assert.equal(served.note, `Since ${since} · 20 in the browser`);
-  // A history with room left has dropped nothing in the last day.
+
   assert.equal(webPagesServed(history(busy(120, 3.5)), NOW).note, "Last 24 hours · 14 in the browser");
-  // X attempts can hold quota snapshots this app never sees: one per page.
+
   const x = (i: number): DiagnosticsRecord => ({...record, id: `x-${i}`.padEnd(64, "0"), pages: 3, spans: spans(37), started_at: new Date(NOW - i * 60_000).toISOString()});
-  // Without those snapshots these 165 attempts would sit under the bound.
+
   const mixed = [...busy(150, 3.5), ...Array.from({length: 15}, (_, i) => x(i))];
   assert.equal(historyBytes(mixed), 165 * (700 + 37 * 144) + 15 * 3 * 512);
   assert.ok(165 * (700 + 37 * 144) < MAX_HISTORY_BYTES - MAX_ATTEMPT_BYTES);
@@ -289,15 +268,15 @@ test("Web pages read as web pages in local measurements", () => {
   assert.equal(phase("browser_fetch"), "Hidden browser render");
   assert.equal(phase("browser_upload"), "Upload browser copy");
   assert.equal(phase("verifier_busy_wait"), "Verifier busy wait");
-  // Redirect hops 1-6 each keep their own helper clock.
+
   const hops = {...web(1), spans: [1, 2, 6].map((exchange) => ({phase: "helper_total", source: "helper" as const, exchange, start_ms: 0, duration_ms: 100, outcome: "success"}))};
   assert.deepEqual(timelineAxes(hops).slice(1).map((a) => a.label), [1, 2, 6].map((n) => `Helper clock · hop ${n} · time since helper started`));
-  // X pages keep their wording.
+
   assert.match(timelineAxes(record)[1].label, /^Helper clock · page 1 /);
-  // Reddit operations keep provider-specific labels and carry no X quota snapshots.
-  const redditListing: DiagnosticsRecord = {...record, operation: "reddit_listing", pages: 1, proof_mode: "mpc", spans: spans(2)};
+
+  const redditListing: DiagnosticsRecord = {...record, operation: "reddit_listing", pages: 1, proof_mode: "relay", spans: spans(2)};
   const redditComments: DiagnosticsRecord = {...record, operation: "reddit_comments", pages: 1, proof_mode: "relay", spans: spans(2)};
-  assert.equal(groupTitle(redditListing), "Reddit listing · 1 page · MPC");
+  assert.equal(groupTitle(redditListing), "Reddit listing · 1 page · Relay");
   assert.equal(groupTitle(redditComments), "Reddit comments · 1 page · Relay");
   assert.equal(historyBytes([redditListing]), 700 + 2 * 144);
   assert.equal(phase("client_acquire"), "Get provider client");

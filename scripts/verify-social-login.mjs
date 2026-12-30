@@ -1,4 +1,3 @@
-// Verify tracked source bytes and the exact upstream/patch provenance.
 import {readFileSync,readdirSync,lstatSync} from 'node:fs';
 import {join,resolve,dirname,relative} from 'node:path';
 import {fileURLToPath} from 'node:url';

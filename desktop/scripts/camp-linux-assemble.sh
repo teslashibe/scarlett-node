@@ -1,22 +1,4 @@
 #!/usr/bin/env bash
-# Camp Linux release assembler (and optional headless-linux-amd64 builder + updater signer).
-#
-# Resolves the pinned open-agent-api v0.1.32 commit, optionally builds and tests
-# the headless-linux-amd64 bundle, optionally signs installers and headless
-# bundles with Tauri's minisign updater key, and runs release-manifest.py assemble.
-#
-# Required environment:
-#   RELEASE_VERSION    Desktop version matching tauri.conf.json
-#   NODE_COMMIT        40-hex commit SHA of scarlett-node
-#   PROVENANCE_URI     Camp delivery provenance URI (camp://capybara-delivery/... or https://camp*.makesmores.com/...)
-#   INPUTS_DIR         Directory containing signed-{darwin-arm64,darwin-amd64,windows-amd64}/ and headless-*/
-#   OUTPUT_DIR         New absolute output directory for release-manifest.py assemble
-#
-# Optional environment:
-#   CHANNEL                              Release channel (default: stable)
-#   BUILD_HEADLESS_LINUX                 Set to 1 to build & test headless-linux-amd64 into $INPUTS_DIR/headless-linux-amd64
-#   TAURI_SIGNING_PRIVATE_KEY            Minisign private key for updater signatures (optional)
-#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD   Password for TAURI_SIGNING_PRIVATE_KEY
 set -euo pipefail
 
 : "${RELEASE_VERSION:?RELEASE_VERSION is required}"

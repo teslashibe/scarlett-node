@@ -35,12 +35,12 @@ func TestRestartAndExactReportRetention(t *testing.T) {
 	if e := j.Begin(r); e != nil {
 		t.Fatal(e)
 	}
-	body := []byte("{\n  \"output\": \"synthetic private answer\"\n}")
-	ready, e := j.Ready(r, "result", body)
+	body := []byte("{\n  \"version\": \"node-v2\"\n}")
+	ready, e := j.Ready(r, "proven", body)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = j.Ready(r, "result", []byte(`{"output":"changed"}`)); !errors.Is(e, ErrConflict) {
+	if _, e = j.Ready(r, "proven", []byte(`{"version":"changed"}`)); !errors.Is(e, ErrConflict) {
 		t.Fatal(e)
 	}
 	j.Close()
@@ -173,13 +173,12 @@ func TestWriteFailureAndBoundsFailClosed(t *testing.T) {
 	if e := j.Begin(r); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := j.Ready(r, "result", bytes.Repeat([]byte("x"), 131073)); e == nil {
+	if _, e := j.Ready(r, "proven", bytes.Repeat([]byte("x"), 131073)); e == nil {
 		t.Fatal("accepted oversized report")
 	}
 	moved := dir + "-moved"
 	if runtime.GOOS == "windows" {
-		// A live lock forbids namespace replacement on Windows. Simulate a vanished
-		// journal destination without weakening that ownership protection.
+
 		if e := os.Rename(dir, moved); e == nil {
 			t.Fatal("moved live Windows lock")
 		}
@@ -258,8 +257,7 @@ func TestByteReservationStopsAdmissionAndKeepsRecovery(t *testing.T) {
 	if err = j.Terminal(r); err != nil {
 		t.Fatal(err)
 	}
-	// One terminal receipt still consumes its actual bytes. The full-size
-	// reservation for the second attempt remains intact.
+
 	capacity, err = j.Capacity()
 	if err != nil || capacity.ReservedBytes >= limits.MaxTotalBytes {
 		t.Fatal(capacity, err)
@@ -304,8 +302,7 @@ func TestJournalLimitsFailClosed(t *testing.T) {
 }
 
 func BenchmarkJournalSyntheticCommit(b *testing.B) {
-	// Includes JSON serialization, private atomic writes and file/directory
-	// fsync on this machine. It does not measure proof or provider throughput.
+
 	j, err := OpenWithLimits(filepath.Join(b.TempDir(), "attempts"), Limits{MaxRecords: 1000000, MaxRecordBytes: maxRecordBytes, MaxTotalBytes: 16 << 30})
 	if err != nil {
 		b.Fatal(err)
@@ -333,14 +330,14 @@ func TestProviderAccountBindingSurvivesRestartAndCannotBeReassigned(t *testing.T
 	j := open(t, dir)
 	r := fixture()
 	r.ProviderAccountID = "local-one"
-	r.ProviderService = "codex"
+	r.ProviderService = "x_read"
 	if e := j.Begin(r); e != nil {
 		t.Fatal(e)
 	}
 	j.Close()
 	j = open(t, dir)
 	pending, e := j.Pending()
-	if e != nil || len(pending) != 1 || pending[0].ProviderAccountID != "local-one" || pending[0].ProviderService != "codex" {
+	if e != nil || len(pending) != 1 || pending[0].ProviderAccountID != "local-one" || pending[0].ProviderService != "x_read" {
 		t.Fatal("account binding lost", e)
 	}
 	switched := r
@@ -370,7 +367,7 @@ func TestNoProviderBindingIsExplicitDurableAndExclusive(t *testing.T) {
 	r := fixture()
 	r.NoProvider = true
 	bound := r
-	bound.ProviderAccountID, bound.ProviderService = "one", "codex"
+	bound.ProviderAccountID, bound.ProviderService = "one", "x_read"
 	if e := j.Begin(bound); e == nil {
 		t.Fatal("a no-provider record accepted a provider binding")
 	}

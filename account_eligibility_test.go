@@ -42,13 +42,15 @@ func eligibilityOperation(t *testing.T, h coordinator.ServiceHealth, operation s
 func eligibilityOffer() coordinator.Lease {
 	l := testLease()
 	l.ServiceType, l.AcceptanceRequired = "x_read", true
+	l.VerifierToken = ""
+	l.RedditRequest, l.RedditPayload = nil, nil
 	l.JobID = "00000000-0000-4000-8000-000000000001"
 	l.Attempt = "00000000-0000-4000-8000-000000000002"
 	l.Fence = "00000000-0000-4000-8000-000000000003"
 	l.SettlementDeadline = l.LeaseDeadline
 	l.SignedJobID, l.RequestSHA256 = strings.Repeat("a", 64), strings.Repeat("b", 64)
-	l.ModelID, l.Prompt, l.MaxInputTokens, l.MaxOutputTokens = "", "", 0, 0
 	l.XRequest = &coordinator.XRequest{Operation: "search", Query: "synthetic", Count: 1, Pages: 1}
+	l.XPayload = json.RawMessage(`{"type":"x.read","proof_mode":"relay","proof_policy":"x-relay-v1","exchanges":[],"max_attempts":1}`)
 	return l
 }
 
@@ -161,7 +163,7 @@ func TestAccountEligibilityHealthDoesNotReserveOrRewriteState(t *testing.T) {
 		}
 		return now
 	}
-	_ = p.health() // Initialize the private fixture's pool before the comparison.
+	_ = p.health()
 	beforeRegistry, err := os.ReadFile(p.config.AccountsFile)
 	if err != nil {
 		t.Fatal(err)
@@ -336,7 +338,7 @@ func TestAccountEligibilityFinalCheckPreservesSelectedFence(t *testing.T) {
 			}
 			var requests, rejects atomic.Int32
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				// The node rejects the offer its account can no longer take.
+
 				var body coordinator.Rejection
 				if r.URL.Path == "/api/node/v1/jobs/"+offer.JobID+"/reject" && json.NewDecoder(r.Body).Decode(&body) == nil && body.Reason == coordinator.RejectNoAccount {
 					rejects.Add(1)
@@ -352,7 +354,7 @@ func TestAccountEligibilityFinalCheckPreservesSelectedFence(t *testing.T) {
 			selected := lease.config
 			selected.Executor = config.ExecutorServices
 			journal := testJournal(t, filepath.Join(privateTestDir(t), "attempts"))
-			code, err := submitLease(context.Background(), client, selected, offer, nil, journal)
+			code, err := submitLease(context.Background(), client, selected, offer, journal)
 			if code != "service_unavailable" || err == nil || requests.Load() != 0 || rejects.Load() != 1 {
 				t.Fatal("changed readiness reached funded acceptance or provider execution, or was not rejected", code, err, requests.Load(), rejects.Load())
 			}
@@ -385,11 +387,11 @@ func TestAccountEligibilityInheritedJournalBlocksUntilReconciled(t *testing.T) {
 	if _, ok := p.acquireAccount("x_read", "search"); ok {
 		t.Fatal("unresolved inherited X work allowed a fresh identity claim")
 	}
-	codex, ok := p.acquireAccount("codex")
+	reddit, ok := p.acquireAccount("reddit_read")
 	if !ok {
-		t.Fatal("X recovery blocked independent Codex admission")
+		t.Fatal("X recovery blocked independent Reddit admission")
 	}
-	p.finishAccount(codex, "")
+	p.finishAccount(reddit, "")
 	if err := journal.Terminal(inherited); err != nil {
 		t.Fatal(err)
 	}
@@ -418,8 +420,7 @@ func TestAccountEligibilityDeadlinePostsAvailabilityBeforePeriodicTick(t *testin
 	f := xOnlyRegistry(t, p)
 	f.Accounts = f.Accounts[:1]
 	saveAccountFixture(t, p, f)
-	// Two seconds out, so a slow runner still reads the deadline as ahead
-	// while it builds the advertisement; the hold starts just before it.
+
 	readyAt := time.Now().Add(2 * time.Second)
 	later := readyAt.Add(2 * time.Second)
 	p.xEligibility = func(id, operation string, now time.Time) time.Time {
@@ -448,18 +449,13 @@ func TestAccountEligibilityDeadlinePostsAvailabilityBeforePeriodicTick(t *testin
 	current := func() availability { return availability{services: serviceStates(p.health())} }
 	posted := make(chan time.Time, 4)
 	watched := make(chan watchResult, 1)
-	// The hold starts a quarter second before the deadline, however long the
-	// setup took, so the deadline falls well before the first periodic tick.
-	// The start is taken before the watch, whose ticks all come later.
+
 	lead := time.Until(readyAt) - 250*time.Millisecond
 	if lead <= 0 {
 		t.Fatalf("setup left %v before the deadline", time.Until(readyAt))
 	}
 	time.Sleep(lead)
-	// The node times the advertised deadline by the wall clock, which on
-	// macOS drifts from the monotonic one over the setup, so the deadline is
-	// re-read from its wall time here: the node's wake and the operation's
-	// eligibility are then the same instant.
+
 	started := time.Now()
 	readyAt = started.Add(readyAt.Round(0).Sub(started.Round(0)))
 	go func() {
@@ -486,7 +482,7 @@ func TestAccountEligibilityDeadlinePostsAvailabilityBeforePeriodicTick(t *testin
 	case <-time.After(800 * time.Millisecond):
 		t.Fatal("readiness refresh waited for the periodic tick or full hold")
 	}
-	// The hold goes on: the coordinator learns the readiness from the post.
+
 	select {
 	case err := <-polled:
 		t.Fatal("readiness ended the held heartbeat", err)

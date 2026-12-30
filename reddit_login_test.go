@@ -87,8 +87,7 @@ func setupRedditLoginState(t *testing.T) string {
 	dir := filepath.Join(t.TempDir(), "state")
 	t.Setenv("SCARLETT_STATE_DIR", dir)
 	t.Setenv("SCARLETT_ACCOUNTS_FILE", filepath.Join(dir, "accounts.json"))
-	// The password sign-in goes through the route book: give each rNN its own
-	// numbered Webshare session (r01 -> 201, r02 -> 202).
+
 	for _, s := range []string{"X", "REDDIT", "WEB"} {
 		t.Setenv("SCARLETT_"+s+"_EGRESS_PROXY", "")
 		t.Setenv("SCARLETT_"+s+"_EGRESS_PROXY_SECOND", "")
@@ -157,8 +156,7 @@ func TestRedditLoginSuccessVerifiesProxyAndRegistersPrivateSession(t *testing.T)
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("session file permissions not 0600: %v %v", info, err)
 	}
-	// A default route is verified through but not saved as an override, so
-	// reads follow later route changes as the window sign-in's do.
+
 	saved, err := worker.ReadRedditSession(reg.Accounts[0].Path)
 	if err != nil || saved.Proxy != "" {
 		t.Fatalf("new login saved its default route as an override: %v", err)
@@ -198,7 +196,7 @@ func TestRedditLoginChallengeContinuationAndHarvestInSameProfile(t *testing.T) {
 	if st.Status != "pending" || st.ChallengeID != "ch-123" || st.Method != "browser_challenge" {
 		t.Fatalf("expected pending challenge, got %+v", st)
 	}
-	// Empty code is allowed for interactive browser CAPTCHA continuation.
+
 	st = op.handle(context.Background(), redditLoginMessage{Action: "continue", ID: "r02", ChallengeID: "ch-123"})
 	if st.Status != "updated" || st.ID != "r02" {
 		t.Fatalf("expected updated after challenge continue, got %+v", st)
@@ -210,7 +208,7 @@ func TestRedditLoginChallengeContinuationAndHarvestInSameProfile(t *testing.T) {
 
 func TestRedditLoginRejectsMissingCookiesWrongIdentityDuplicateBrowserClosedAndCancel(t *testing.T) {
 	dir := setupRedditLoginState(t)
-	// Pre-register r01 so we can verify existing-session preservation across all failure modes.
+
 	seedBackend := &fakeRedditBackend{
 		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 			return validFakeRedditResult("r01"), nil
@@ -227,7 +225,6 @@ func TestRedditLoginRejectsMissingCookiesWrongIdentityDuplicateBrowserClosedAndC
 	r01Path := reg.Accounts[0].Path
 	r01Before, _ := readLocalFile(r01Path, 65536)
 
-	// 1. Missing csrf_token rejected.
 	missingCSRF := &fakeRedditBackend{
 		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 			r := validFakeRedditResult("r02")
@@ -242,7 +239,6 @@ func TestRedditLoginRejectsMissingCookiesWrongIdentityDuplicateBrowserClosedAndC
 		t.Fatalf("missing csrf_token not rejected: %+v", st)
 	}
 
-	// 2. Wrong identity (username mismatch) rejected.
 	wrongID := &fakeRedditBackend{
 		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 			return validFakeRedditResult("r02"), nil
@@ -256,7 +252,6 @@ func TestRedditLoginRejectsMissingCookiesWrongIdentityDuplicateBrowserClosedAndC
 		t.Fatalf("wrong identity not rejected: %+v", st)
 	}
 
-	// 3. Duplicate identity rejected without altering r01.
 	dupBackend := &fakeRedditBackend{
 		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 			return validFakeRedditResult("rdup"), nil
@@ -270,7 +265,6 @@ func TestRedditLoginRejectsMissingCookiesWrongIdentityDuplicateBrowserClosedAndC
 		t.Fatalf("duplicate identity not rejected: %+v", st)
 	}
 
-	// 4. Browser closure during challenge continuation preserves existing r01 on reconnect.
 	now := time.Now()
 	closedBackend := &fakeRedditBackend{
 		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
@@ -294,7 +288,6 @@ func TestRedditLoginRejectsMissingCookiesWrongIdentityDuplicateBrowserClosedAndC
 		t.Fatalf("expected browser_closed error, got %+v", st)
 	}
 
-	// 5. Cancellation disposes active hold and preserves r01.
 	cancelBackend := &fakeRedditBackend{
 		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 			return &redditBrowserLoginResult{
@@ -312,7 +305,6 @@ func TestRedditLoginRejectsMissingCookiesWrongIdentityDuplicateBrowserClosedAndC
 		t.Fatalf("expected cancelled with backend Cancel call, got %+v calls=%d", st, cancelBackend.cancelCalls)
 	}
 
-	// Verify existing r01 session is completely untouched.
 	r01After, _ := readLocalFile(r01Path, 65536)
 	if !bytes.Equal(r01Before, r01After) {
 		t.Fatal("existing r01 session was modified after failed/cancelled attempts")
@@ -345,7 +337,7 @@ func TestRedditLoginPipeCloseMidRequestCancelsAndDisposesBrowser(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("backend Start was not entered")
 	}
-	// Close stdin mid-request: must cancel ctx and dispose browser hold.
+
 	_ = inW.Close()
 	select {
 	case <-cancelled:
@@ -363,7 +355,7 @@ func TestRedditLoginPipeCloseMidRequestCancelsAndDisposesBrowser(t *testing.T) {
 	if backend.cancelCalls < 1 {
 		t.Fatalf("expected browser hold Cancel on mid-request EOF, got %d", backend.cancelCalls)
 	}
-	// Lock must be released after exit.
+
 	op := newRedditLoginOperation(dir, &fakeRedditBackend{
 		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 			return validFakeRedditResult("r01"), nil
@@ -393,12 +385,12 @@ func TestRedditLoginSingleLockBlocksSecondAccountAndBatch(t *testing.T) {
 	if st := op1.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r01", Username: "User01", Password: "pw"}); st.Status != "pending" {
 		t.Fatalf("expected r01 pending, got %+v", st)
 	}
-	// Second single login for a different account ID must be rejected as login_busy.
+
 	op2 := newRedditLoginOperation(dir, &fakeRedditBackend{})
 	if st := op2.handle(context.Background(), redditLoginMessage{Action: "start", ID: "r02", Username: "User02", Password: "pw"}); st.Status != "error" || st.Code != "login_busy" {
 		t.Fatalf("expected login_busy for second single Reddit login, got %+v", st)
 	}
-	// Batch step for a different account ID must also be rejected as login_busy.
+
 	ctrl := newRedditLoginBatchController(dir, &fakeRedditBackend{}, nil)
 	ctrl.handle(context.Background(), redditBatchMessage{Action: "start", IDs: []string{"r02"}})
 	resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r02", Username: "User02", Password: "pw"})
@@ -473,9 +465,6 @@ func TestRedditLoginRejectsEmptyNormalizedUsernamesInSingleBatchAndHarvest(t *te
 		}
 	}
 
-	// Batch resume/continue after restart on a challenge account with NO stored
-	// username must never harvest: resume resets to pending with no error so the
-	// step form shows, and continue resets to pending with restart_login.
 	challengeState := redditLoginBatchState{
 		Version:   1,
 		IDs:       []string{"r11"},
@@ -511,9 +500,6 @@ func TestRedditLoginRejectsEmptyNormalizedUsernamesInSingleBatchAndHarvest(t *te
 	}
 }
 
-// The password sign-in uses the same route book as the window sign-in: no
-// route or a route another account holds refuses a new login before any
-// browser starts, and a reconnect keeps the saved session's exact override.
 func TestRedditPasswordLoginRefusesUnavailableAndConflictingRoutes(t *testing.T) {
 	dir := connectionsFixture(t)
 	refused := &fakeRedditBackend{}
@@ -532,7 +518,7 @@ func TestRedditPasswordLoginRefusesUnavailableAndConflictingRoutes(t *testing.T)
 	if err := fixtureRedditAccountsCommand([]string{"connect", "reddit_read", "r01", "1"}, strings.NewReader(raw), io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	// r02's numbered session (200 + 1) is r01's saved override.
+
 	setBrowserRoute(t, dir, strings.Replace(own, "201", "200", 1))
 	if st := start("r02", "OtherUser", false, refused); st.Status != "error" || st.Code != "route_conflict" {
 		t.Fatalf("conflicting route: %+v", st)
@@ -568,8 +554,6 @@ func TestRedditPasswordLoginRefusesUnavailableAndConflictingRoutes(t *testing.T)
 	}
 }
 
-// A new password sign-in with every Reddit slot taken says full, as the
-// window sign-in does, before any browser starts.
 func TestRedditPasswordLoginRefusesANewAccountWhenFull(t *testing.T) {
 	dir := setupRedditLoginState(t)
 	reg := accountFile{Version: 1, Accounts: []providerAccount{}}
@@ -598,15 +582,13 @@ func TestRedditPasswordLoginRefusesANewAccountWhenFull(t *testing.T) {
 	if backend.startCalls != 0 || backend.harvestCalls != 0 {
 		t.Fatal("a full registry reached the browser")
 	}
-	// An ID already in the registry is not a new account: it stays invalid_input.
+
 	st = newRedditLoginOperation(dir, backend).handle(context.Background(), redditLoginMessage{Action: "start", ID: "r05", Username: "FixtureUser", Password: "pw"})
 	if st.Status != "error" || st.Code != "invalid_input" {
 		t.Fatalf("existing ID without reconnect: %+v", st)
 	}
 }
 
-// The window and password sign-ins share one lock, so two browsers never
-// drive Reddit sign-in on this node at once.
 func TestRedditWindowAndPasswordSignInShareOneLock(t *testing.T) {
 	dir := connectionsFixture(t)
 	setBrowserRoute(t, dir, browserRoute)
@@ -635,9 +617,6 @@ func TestRedditWindowAndPasswordSignInShareOneLock(t *testing.T) {
 	}
 }
 
-// A sign-in process killed while it drives the browser can't leave
-// reddit-login.lock held: the lock is the kernel's (flock, LockFileEx) and goes
-// with the process, so the next password sign-in starts.
 func TestRedditSignInKilledPartwayLeavesNoLockHeld(t *testing.T) {
 	if dir := os.Getenv("SN_TEST_REDDIT_KILLED_SIGN_IN"); dir != "" {
 		backend := &fakeRedditBackend{startFn: func(context.Context, redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
@@ -691,7 +670,7 @@ func TestRedditSignInKilledPartwayLeavesNoLockHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = child.Wait()
-	// The killed account itself signs in again.
+
 	now := time.Now().UTC()
 	next := newRedditLoginOperation(dir, &fakeRedditBackend{startFn: func(context.Context, redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 		return &redditBrowserLoginResult{Challenge: &redditBrowserLoginChallenge{ID: "c2", Method: "totp", ExpiresAt: now.Add(time.Minute)}}, nil

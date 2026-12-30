@@ -43,7 +43,7 @@ func TestCreateDirRequiresPrivateParentAndSkipsLinks(t *testing.T) {
 	if err := EnsureDir(parent); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(parent, "codex-1")
+	link := filepath.Join(parent, "profile-1")
 	if err := os.Symlink(filepath.Join(parent, "missing-target"), link); err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestCreateDirRequiresPrivateParentAndSkipsLinks(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(parent, "missing-target")); !os.IsNotExist(err) {
 		t.Fatal("link target was created")
 	}
-	path := filepath.Join(parent, "codex-2")
+	path := filepath.Join(parent, "profile-2")
 	if err := CreateDir(path); err != nil {
 		t.Fatal(err)
 	}
@@ -63,12 +63,11 @@ func TestCreateDirRequiresPrivateParentAndSkipsLinks(t *testing.T) {
 	if err := os.Chmod(parent, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := CreateDir(filepath.Join(parent, "codex-3")); err == nil || errors.Is(err, fs.ErrExist) {
+	if err := CreateDir(filepath.Join(parent, "profile-3")); err == nil || errors.Is(err, fs.ErrExist) {
 		t.Fatal("directory claimed below a shared parent", err)
 	}
 }
 
-// Unix has no inherited ACLs: the credential read keeps every OpenPrivate check.
 func TestPrivateInheritedOpenKeepsUnixChecks(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "auth.json")

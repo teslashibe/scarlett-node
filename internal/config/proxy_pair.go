@@ -17,8 +17,6 @@ import (
 
 var errPair = errors.New("invalid private proxy settings")
 
-// The primary URL stays readable by the previous release. Bind a second
-// endpoint to the primary so an interrupted update can't silently mix pairs.
 func ReadProxyPair(dir, name string) (string, string, error) {
 	first, err := readPrivateProxy(dir, name)
 	if err != nil {
@@ -38,8 +36,6 @@ func ReadProxyPair(dir, name string) (string, string, error) {
 	return first, second, nil
 }
 
-// WriteProxyPair is called under the account registry and stopped-worker locks.
-// A single URL remains byte-for-byte compatible with the original file.
 func WriteProxyPair(dir, name, first, second string) error {
 	path := filepath.Join(dir, name)
 	prior, err := readPrivateProxy(dir, name+".second")
@@ -70,8 +66,6 @@ func WriteProxyPair(dir, name, first, second string) error {
 	return nil
 }
 
-// ProxyPair keeps routing choices local. One provider per source is still
-// the default. The second, when present, must be the other known provider.
 func ProxyPair(service, first, second string) (*WebProxy, error) {
 	if first == "" && second == "" {
 		return nil, nil
@@ -120,8 +114,6 @@ func loadProxyPair(dir, service, env, name string) (*WebProxy, error) {
 	return ProxyPair(service, first, second)
 }
 
-// AccountProxyURL is shared by login and verification. Refuse unusable local
-// configuration before opening a browser or making an authenticated request.
 func AccountProxyURL(dir, service, id string) (string, error) {
 	switch service {
 	case "x_read":
@@ -145,7 +137,7 @@ func (p *WebProxy) accountRoute(id string, prefix byte) *WebProxy {
 		return nil
 	}
 	if p.Second != nil {
-		// Numbered accounts alternate. Other IDs are assigned deterministically.
+
 		alternate := sha256.Sum256([]byte(id))[0]&1 != 0
 		if len(id) > 1 && id[0] == prefix {
 			if n, err := strconv.Atoi(id[1:]); err == nil && n > 0 {
@@ -164,8 +156,7 @@ func (p *WebProxy) accountRoute(id string, prefix byte) *WebProxy {
 		return p
 	}
 	user := u.User.Username()
-	// Existing explicit sessions are always preserved. New desktop defaults
-	// use a base username and a stable, opaque, service-specific session ID.
+
 	if strings.Contains(strings.ToLower(user), "-session-") {
 		return p
 	}

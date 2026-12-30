@@ -1,9 +1,38 @@
 package main
 
-// refreshXRecovery consults only attempts inherited at startup. This process's
-// own selected attempts hold their identity lane until report completion.
-// A journal's local account name cannot prove a changed session's old identity;
-// unresolved or missing bindings therefore block X conservatively.
+import (
+	"maps"
+	"sync"
+
+	"github.com/teslashibe/scarlett-node/internal/attempts"
+)
+
+func inheritedPending(pending func() ([]attempts.Record, error), inherited map[string]bool) func() ([]attempts.Record, error) {
+	var mu sync.Mutex
+	remaining := maps.Clone(inherited)
+	return func() ([]attempts.Record, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(remaining) == 0 {
+			return nil, nil
+		}
+		records, err := pending()
+		if err != nil {
+			return nil, err
+		}
+		out := []attempts.Record{}
+		still := map[string]bool{}
+		for _, record := range records {
+			if remaining[record.Key()] {
+				out = append(out, record)
+				still[record.Key()] = true
+			}
+		}
+		remaining = still
+		return out, nil
+	}
+}
+
 func (p *servicePool) refreshXRecovery() {
 	p.xRecoveryIdentities = map[string]bool{}
 	p.xRecoveryUnknown = false
@@ -19,7 +48,7 @@ func (p *servicePool) refreshXRecovery() {
 		if record.NoProvider {
 			continue
 		}
-		if record.ProviderService == "codex" || record.ProviderService == "reddit_read" || record.ProviderService == "web" {
+		if record.ProviderService == "reddit_read" || record.ProviderService == "web" {
 			continue
 		}
 		if record.ProviderService != "x_read" || record.ProviderAccountID == "" {
@@ -31,8 +60,7 @@ func (p *servicePool) refreshXRecovery() {
 			p.xRecoveryUnknown = true
 			continue
 		}
-		// Recovery records intentionally lack private provider identity stamps.
-		// Even a reused local name cannot establish independent replacement quota.
+
 		p.xRecoveryUnknown = true
 		p.xRecoveryIdentities[a.identity.ID] = true
 	}

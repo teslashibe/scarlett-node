@@ -8,17 +8,12 @@ import (
 	x "github.com/teslashibe/x-go"
 )
 
-// VerifiedXIdentity is the user returned by authenticated Viewer validation.
-// Stamp binds a warm client's identity to exact private session file content;
-// direct in-memory verification leaves it empty. Never log the Stamp.
 type VerifiedXIdentity struct {
 	ID       string `json:"id"`
 	Username string `json:"username,omitempty"`
 	Stamp    string `json:"stamp,omitempty"`
 }
 
-// VerifyXSession validates this session's own credentials with Viewer. It
-// never substitutes another session's cached client or cookie-supplied user ID.
 func VerifyXSession(ctx context.Context, session x.Session, opts ...x.Option) (VerifiedXIdentity, error) {
 	opts = append(opts, x.WithRetry(1, time.Second))
 	client, err := session.NewClient(ctx, opts...)
@@ -48,8 +43,6 @@ func validXUserID(id string) bool {
 	return true
 }
 
-// A partial profile may omit a handle; the authenticated stable ID is enough
-// for grouping. Any displayed handle must be an X handle rather than prose.
 func validXUsername(name string) bool {
 	if len(name) > 15 {
 		return false
@@ -62,17 +55,12 @@ func validXUsername(name string) bool {
 	return true
 }
 
-// ObserveIdentity receives a session-fenced identity before its successful
-// build is reported by Observe. The callback runs without cache locks and
-// must compare Stamp again while persisting or applying its result.
 func (c *XClients) ObserveIdentity(f func(path string, identity VerifiedXIdentity)) {
 	c.mu.Lock()
 	c.observeIdentity = f
 	c.mu.Unlock()
 }
 
-// VerifiedIdentity returns an installed authenticated identity only while
-// the session file still contains the exact content used to build the client.
 func (c *XClients) VerifiedIdentity(path string) (VerifiedXIdentity, bool) {
 	c.mu.Lock()
 	a := c.accounts[path]
@@ -109,14 +97,10 @@ type xIdentityDomain struct {
 	pacing   *x.RequestPacing
 	accounts map[*xAccount]bool
 	jobs     int
-	// refusal holds the rests X's refusals of this identity started; see
-	// xrefusal.go.
+
 	refusal xRefusal
 }
 
-// pacingFor binds only the pacing state of authenticated identities. Retired
-// domains stay until their quota and reserved slots expire; capacity is bounded
-// and a full cache refuses new identities rather than resetting active limits.
 func (a *xAccount) pacingFor(id string) (*x.RequestPacing, error) {
 	if !validXUserID(id) {
 		return nil, errors.New("invalid authenticated X identity")
@@ -166,8 +150,6 @@ func (c *XClients) holdIdentity(id string) func() {
 	}
 }
 
-// acquireJob reserves its domain before removal can detach this account's
-// final client reference. Plain warm-up acquisition need not keep a job pin.
 func (a *xAccount) acquireJob(ctx context.Context, ids map[string]string, strict bool) (*xWarm, func(), error) {
 	a.mu.Lock()
 	if a.stopped {
@@ -193,7 +175,6 @@ func (a *xAccount) acquireJob(ctx context.Context, ids map[string]string, strict
 	return warm, release, err
 }
 
-// Caller holds a.mu. Jobs retain their own references while removal drains.
 func (a *xAccount) detachIdentityDomains() {
 	c := a.clients
 	c.mu.Lock()
@@ -203,9 +184,6 @@ func (a *xAccount) detachIdentityDomains() {
 	}
 }
 
-// A completed construction no longer pins another identity's domain. Jobs
-// hold independent references and expired observations can then be reclaimed.
-// Caller holds a.mu and no construction remains in progress.
 func (a *xAccount) syncIdentityDomains() {
 	c := a.clients
 	c.mu.Lock()

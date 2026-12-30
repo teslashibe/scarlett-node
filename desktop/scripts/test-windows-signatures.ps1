@@ -233,7 +233,7 @@ try {
     foreach ($relative in @('target/release/nsis/x64/Plugins/x86-unicode/unexpected.dll',
         'target/release/nsis/x64/Plugins/x86-unicode/nested/System.dll',
         'target/release/nsis/arm64/Plugins/x86-unicode/System.dll',
-        'target/release/nsis/x64/System.dll', 'runtime/codex/System.dll',
+        'target/release/nsis/x64/System.dll', 'runtime/other/System.dll',
         'cache/Plugins/x86-unicode/System.dll')) {
         $target = Join-Path $signingRoot $relative
         New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($target)) -Force | Out-Null
@@ -294,17 +294,15 @@ try {
     Write-NSISPEFixture $target $true
     Require-Rejection { Resolve-WindowsSigningTarget $target } # Plugin DLL is not an uninstaller
 
-    # Tauri may callback for unsigned resources. Exact finalized vendor bytes
-    # return successfully without opening a key or adding a publisher signature.
-    $provider = Join-Path $signingRoot 'runtime/codex/bin/codex.exe'
+    $provider = Join-Path $signingRoot 'runtime/claude/bin/claude.exe'
     New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($provider)) -Force | Out-Null
     Copy-Item -LiteralPath $binary -Destination $provider
     $providerHash = (Get-FileHash -LiteralPath $provider -Algorithm SHA256).Hash
-    $metadata = @{ schemaVersion = 1; target = 'x86_64-pc-windows-msvc'; codexVersion = '0.159.2'
+    $metadata = @{ schemaVersion = 1; target = 'x86_64-pc-windows-msvc'
         claudeVersion = '2.1.286'; modelApiVersion = '0.1.32'
         releaseSigning = @{ scheme = 'self-signed-stable'; publisherThumbprint = $publisher; certificateSha256 = $rawSha256
             vendorBytesPreserved = $true }
-        files = @(@{ path = 'codex/bin/codex.exe'; bytes = (Get-Item -LiteralPath $provider).Length; sha256 = $providerHash }) }
+        files = @(@{ path = 'claude/bin/claude.exe'; bytes = (Get-Item -LiteralPath $provider).Length; sha256 = $providerHash }) }
     $providerDLL = Join-Path $signingRoot 'runtime/claude/provider.dll'
     New-Item -ItemType Directory -Path ([System.IO.Path]::GetDirectoryName($providerDLL)) -Force | Out-Null
     Write-NSISPEFixture $providerDLL $true
@@ -344,7 +342,7 @@ try {
     Require-Rejection { Sign-WindowsReleaseFile $provider }
     $env:SCARLETT_SIGNING_SCHEME = 'self-signed-stable'
     Resolve-WindowsSigningTarget $provider | Out-Null
-    $unknown = Join-Path $signingRoot 'runtime/codex/bin/unknown.exe'
+    $unknown = Join-Path $signingRoot 'runtime/claude/bin/unknown.exe'
     Copy-Item -LiteralPath $binary -Destination $unknown
     Require-Rejection { Resolve-WindowsSigningTarget $unknown }
     [System.IO.File]::WriteAllText($provider, 'changed vendor')

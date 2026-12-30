@@ -22,9 +22,6 @@ import (
 
 const darwinUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
 
-// fakeBrowser stands in for the browser tier: a fixed status and one answer.
-// An ok answer comes with its DOM (html) in a new file in dir, as the runtime
-// hands it over; the worker must delete it.
 type fakeBrowser struct {
 	mu       sync.Mutex
 	status   BrowserStatus
@@ -67,8 +64,6 @@ func (f *fakeBrowser) Fetch(ctx context.Context, req BrowserFetchRequest) (Brows
 	return res, f.err
 }
 
-// leftovers lists the DOM directory: the worker deletes every DOM file and
-// gzip stream it was handed.
 func (f *fakeBrowser) leftovers() []string {
 	if f == nil || f.dir == "" {
 		return nil
@@ -93,7 +88,6 @@ func readyStatus() BrowserStatus {
 
 const secretCookie = "synthetic-clearance-value"
 
-// renderedHTML is the fake browser's DOM.
 const renderedHTML = "<!doctype html><title>Example</title><p>rendered é</p>"
 
 func renderedPage() BrowserFetchResult {
@@ -131,8 +125,6 @@ func browserConfig() config.Config {
 	return c
 }
 
-// browserWebLease rebuilds a browser lease around a changed request and
-// payload, keeping its digests consistent.
 func browserWebLease(t *testing.T, request func(*coordinator.WebRequest), payload func(*webPlan)) coordinator.Lease {
 	t.Helper()
 	l := webBrowserFixtureLease(t)
@@ -297,8 +289,7 @@ func TestWebOfferServableBrowser(t *testing.T) {
 	if WebOfferServable(c, hinted, ready) {
 		t.Fatal("browser offer with the pre-warm hint servable")
 	}
-	// A relay offer is servable whatever the browser does; the hint only
-	// starts a ready browser.
+
 	relay := webFixtureLease(t)
 	relay.WebPrewarmBrowser = true
 	hint := &fakeBrowser{status: readyStatus()}
@@ -329,11 +320,10 @@ type uploadCall struct {
 	jobID  string
 	body   BrowserUploadBody
 	raw    []byte
-	html   []byte // the DOM the gzip stream decompresses to (dom ok)
+	html   []byte
 	report time.Time
 }
 
-// BrowserUploadBody is the manifest, decoded strictly.
 type BrowserUploadBody = coordinator.BrowserResult
 
 type fakeUpload struct {
@@ -342,9 +332,6 @@ type fakeUpload struct {
 	fn    func(ctx context.Context) error
 }
 
-// upload checks what the coordinator would: the manifest's JSON decodes
-// strictly and passes the node's own checks, and with dom ok the gzip stream
-// matches its parts and decompresses to html_bytes of html_sha256.
 func (u *fakeUpload) upload(ctx context.Context, jobID string, m coordinator.BrowserResult, gzipPath string, report time.Time) error {
 	_, raw, err := coordinator.EncodeBrowserResult(m)
 	if err != nil {
@@ -395,8 +382,6 @@ type browserRun struct {
 	took    time.Duration
 }
 
-// runBrowserJob runs one browser lease with the fake prover in mode, the fake
-// browser and the fake upload, capturing everything the process printed.
 func runBrowserJob(t *testing.T, mode string, l coordinator.Lease, browser *fakeBrowser, upload *fakeUpload, answers map[string][]netip.Addr) browserRun {
 	t.Helper()
 	log := filepath.Join(t.TempDir(), "relay-web.log")
@@ -431,8 +416,6 @@ func runBrowserJob(t *testing.T, mode string, l coordinator.Lease, browser *fake
 	return run
 }
 
-// captureOutput runs f with this process's stdout and stderr sent to a file
-// and returns what was written.
 func captureOutput(t *testing.T, f func()) string {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "output")
@@ -468,8 +451,7 @@ func TestRunBrowserUploadsAndRefetches(t *testing.T) {
 	t.Cleanup(ResetRelayHaltForTests)
 	l := webBrowserFixtureLease(t)
 	log := ""
-	// The upload waits until the re-fetch's helper has started and then takes
-	// a while more: both run at once, and the report waits for both.
+
 	upload := &fakeUpload{}
 	upload.fn = func(ctx context.Context) error {
 		for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
@@ -497,12 +479,11 @@ func TestRunBrowserUploadsAndRefetches(t *testing.T) {
 	if code != "" || upload.count() != 1 || took < 300*time.Millisecond {
 		t.Fatal("concurrent upload and re-fetch", code, upload.count(), took)
 	}
-	// The browser got the job's options, bounded by the time left.
+
 	if len(browser.requests) != 1 || browser.requests[0] != (BrowserFetchRequest{URL: "https://example.com/", Wait: "networkidle", TimeoutMS: 30000, SolveChallenge: true}) {
 		t.Fatalf("browser request %+v", browser.requests)
 	}
-	// Each re-fetch hop carried the pinned User-Agent and only the clearance
-	// cookies that match that hop.
+
 	raw, err := os.ReadFile(log)
 	if err != nil {
 		t.Fatal(err)
@@ -528,12 +509,11 @@ func TestRunBrowserUploadsAndRefetches(t *testing.T) {
 			t.Fatalf("hop %d input %s", i, in.URL)
 		}
 	}
-	// Without a matching cookie the hop sends no cookie key at all.
+
 	if lines := bytes.Split(bytes.TrimSpace(raw), []byte("\n")); !bytes.Contains(lines[0], []byte(`"node_headers":{"user_agent":"`)) || bytes.Contains(lines[2], []byte(`"cookie":"`)) {
 		t.Fatal("node_headers shape on stdin")
 	}
-	// The upload is the browser's copy, bound to this attempt, with header
-	// names lowercased and cookies, set-cookie and bad values dropped.
+
 	call := upload.calls[0]
 	body := call.body
 	if call.jobID != l.JobID || !call.report.Equal(l.LeaseDeadline.Add(-webReportMargin)) || body.Version != coordinator.Version || body.Attempt != l.Attempt || body.Fence != l.Fence || body.RequestSHA256 != l.RequestSHA256 || body.URL != l.WebRequest.URL || body.FinalURL != "https://example.com/" || body.StatusCode != 200 ||
@@ -546,7 +526,7 @@ func TestRunBrowserUploadsAndRefetches(t *testing.T) {
 	if body.Browser != (coordinator.BrowserInfo{Engine: "scrapling/0.4.15+scarlett.2", Version: "155.0.8059.39", UserAgent: darwinUA}) || body.StartedAtMS < started.UnixMilli() || body.StartedAtMS > time.Now().UnixMilli() || body.DurationMS < 0 || body.DurationMS > took.Milliseconds() {
 		t.Fatalf("upload browser %+v %d %d", body.Browser, body.StartedAtMS, body.DurationMS)
 	}
-	// No cookie value is ever uploaded or printed.
+
 	for _, secret := range []string{secretCookie, "synthetic-session-value", "synthetic-bm-value"} {
 		if strings.Contains(string(call.raw), secret) || strings.Contains(output, secret) {
 			t.Fatal("cookie value leaked:", secret)
@@ -582,8 +562,7 @@ func TestRunBrowserOutcomes(t *testing.T) {
 		{name: "later re-fetch hop fails", mode: "web-later-fails", upload: failUpload, code: "", uploads: 1, hops: 2},
 		{name: "unsolved challenge: no re-fetch", mode: "web-final", browser: func(f *fakeBrowser) { f.result.Challenge = "unsolved" }, code: "", uploads: 1, hops: 0},
 		{name: "unsolved challenge, upload failed", mode: "web-final", browser: func(f *fakeBrowser) { f.result.Challenge = "unsolved" }, upload: failUpload, code: "web_browser_failed", uploads: 1, hops: 0},
-		// A site that answers the browser 429 is limiting this address: the
-		// copy is still uploaded, and no re-fetch asks the same site again.
+
 		{name: "site rate limit: no re-fetch", mode: "web-final", browser: func(f *fakeBrowser) { f.result.StatusCode = http.StatusTooManyRequests }, code: "", uploads: 1, hops: 0},
 		{name: "site rate limit, upload failed", mode: "web-final", browser: func(f *fakeBrowser) { f.result.StatusCode = http.StatusTooManyRequests }, upload: failUpload, code: "web_browser_failed", uploads: 1, hops: 0},
 		{name: "site error 503: re-fetch", mode: "web-final", browser: func(f *fakeBrowser) { f.result.StatusCode = http.StatusServiceUnavailable }, upload: failUpload, code: "", uploads: 1, hops: 1},
@@ -629,7 +608,7 @@ func TestRunBrowserOutcomes(t *testing.T) {
 func TestRunBrowserBudget(t *testing.T) {
 	ResetRelayHaltForTests()
 	l := webBrowserFixtureLease(t)
-	// Under 5 s left for the browser once the re-fetch reserve is kept.
+
 	l.LeaseDeadline = time.Now().Add(webReportMargin + webRefetchReserve + 4*time.Second)
 	l.SettlementDeadline = l.LeaseDeadline
 	browser := browserWith(nil)
@@ -637,7 +616,7 @@ func TestRunBrowserBudget(t *testing.T) {
 	if run.code != "expired" || len(browser.requests) != 0 || len(run.asked) != 0 || len(run.inputs) != 0 {
 		t.Fatal("browser phase started without its minimum budget", run.code)
 	}
-	// With little time left the browser gets what remains, not timeout_ms.
+
 	l.LeaseDeadline = time.Now().Add(webReportMargin + webRefetchReserve + 8*time.Second)
 	l.SettlementDeadline = l.LeaseDeadline
 	browser = browserWith(nil)
@@ -646,8 +625,6 @@ func TestRunBrowserBudget(t *testing.T) {
 	}
 }
 
-// The upload and the re-fetch end with the report deadline: an upload that
-// never answers does not hold the report back.
 func TestRunBrowserReportsAtTheDeadline(t *testing.T) {
 	t.Parallel()
 	l := webBrowserFixtureLease(t)
@@ -663,8 +640,6 @@ func TestRunBrowserReportsAtTheDeadline(t *testing.T) {
 	}
 }
 
-// The upload keeps only what the coordinator's D.1 validation accepts, so one
-// odd redirect or content type never costs the whole browser copy.
 func TestBrowserUploadSanitizersMatchTheCoordinator(t *testing.T) {
 	for raw, want := range map[string]bool{
 		"https://example.com/a?b=c":                      true,
@@ -701,8 +676,6 @@ func TestBrowserUploadSanitizersMatchTheCoordinator(t *testing.T) {
 	}
 }
 
-// The upload says whether the operator's captcha solver cleared the page or
-// would have been needed; nothing else, and nothing when neither.
 func TestRunBrowserUploadNamesTheSolver(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)

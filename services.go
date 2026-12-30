@@ -26,7 +26,6 @@ type serviceEntry struct {
 }
 type servicePool struct {
 	mu                                      sync.Mutex
-	renewal                                 *codexRenewal
 	config                                  config.Config
 	entries                                 map[string]*serviceEntry
 	accounts                                map[string]*pooledAccount
@@ -45,22 +44,14 @@ type servicePool struct {
 	xRecovery                               func() ([]attempts.Record, error)
 	xRecoveryIdentities                     map[string]bool
 	xRecoveryUnknown                        bool
-	// web is the account-free web service's slot holder. Its entry is
-	// entries["web"], which only the web paths below ever change.
-	web *pooledAccount
-	// browser is web's browser tier, nil when the node has none.
-	// browserInFlight counts web leases in browser mode; each is also one of
-	// web's in-flight leases, so browser capacity sits inside web capacity.
-	browser         worker.BrowserTier
-	browserInFlight int
-	// webLimit is the adaptive web limit (SCARLETT_WEB_CONCURRENCY=auto),
-	// nil when the limit is fixed or web is off. Web's slot count follows it
-	// below the configured ceiling, config.WebConcurrency.
-	webLimit *worker.WebLimiter
+	web                                     *pooledAccount
+	browser                                 worker.BrowserTier
+	browserInFlight                         int
+	webLimit                                *worker.WebLimiter
 }
 
 func newServicePool(c config.Config) *servicePool {
-	p := &servicePool{next: map[string]int{}, config: c, entries: map[string]*serviceEntry{"codex": {capacity: c.CodexConcurrency}, "x_read": {capacity: c.XConcurrency}, "reddit_read": {capacity: c.RedditConcurrency}, "web": {capacity: c.WebConcurrency}}}
+	p := &servicePool{next: map[string]int{}, config: c, entries: map[string]*serviceEntry{"x_read": {capacity: c.XConcurrency}, "reddit_read": {capacity: c.RedditConcurrency}, "web": {capacity: c.WebConcurrency}}}
 	if c.XAccountConcurrency > 0 {
 		p.entries["x_read"].capacity = min(c.XConcurrency, c.XAccountConcurrency)
 	}
@@ -75,18 +66,11 @@ func newServicePool(c config.Config) *servicePool {
 	return p
 }
 
-// webLimitChanged logs a change of the adaptive web limit and wakes the
-// heartbeat loop's availability check, so the next heartbeat or availability
-// post advertises the new capacity. It runs under p.mu (refreshWeb) or with
-// no pool lock (a finishing page), so it never takes p.mu.
 func (p *servicePool) webLimitChanged(change worker.WebLimitChange) {
 	fmt.Fprintf(os.Stderr, "web: pages at once %d -> %d (%s)\n", change.From, change.To, change.Reason)
 	p.notifyAvailability()
 }
 
-// webLimitStatus is status.json's web_limit: whether the web limit is fixed
-// (SCARLETT_WEB_CONCURRENCY=1-32 or unset) or adaptive (auto), the limit now,
-// and for an adaptive one why and when it last changed. Absent without web.
 type webLimitStatus struct {
 	Mode      string     `json:"limit_mode"`
 	Limit     int        `json:"limit"`
@@ -110,7 +94,6 @@ func (p *servicePool) webLimitStatus() *webLimitStatus {
 	return status
 }
 
-// validWebLimitStatus checks a web_limit read back from status.json.
 func validWebLimitStatus(s *webLimitStatus) bool {
 	switch {
 	case s == nil:
@@ -156,10 +139,11 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 	now := time.Now()
 	p.refresh(now)
 	out := []coordinator.ServiceHealth{}
-	kinds := []string{"codex", "x_read", "web"}
+	kinds := []string{"x_read", "web"}
 	if p.entries["reddit_read"].enabled {
 		kinds = append(kinds, "reddit_read")
 	}
+	halted := worker.RelayHalted()
 	for _, kind := range kinds {
 		s := p.entries[kind]
 		capacity := 0
@@ -168,11 +152,11 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 			if s.state != "configured" && s.state != "ready" {
 				capacity = s.inFlight
 			}
-			// A lowered adaptive web limit only stops admission: pages still
-			// running keep their slots, so capacity never reads below
-			// in_flight, and nothing is free until they drain under the limit.
 			if kind == "web" {
 				capacity = max(capacity, s.inFlight)
+			}
+			if (kind == "x_read" || kind == "reddit_read") && halted {
+				capacity = s.inFlight
 			}
 		}
 		if kind == "x_read" && s.enabled && !p.accountMode {
@@ -181,11 +165,12 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 			}
 		}
 		h := coordinator.ServiceHealth{Kind: kind, State: s.state, Capacity: capacity, InFlight: s.inFlight, LastErrorCode: s.lastError}
+		if (kind == "x_read" || kind == "reddit_read") && s.enabled && halted {
+			h.LastErrorCode = "relay_misuse"
+		}
 		if capacity == 0 && (h.State == "ready" || h.State == "configured") {
 			h.State = "exhausted"
 		}
-		// Legacy nodes also admit offers by operation. A search-only rest
-		// leaves generic reads ready, so the scheduler needs explicit lanes.
 		if kind == "x_read" && s.enabled && !p.accountMode {
 			if a := p.accounts["x_read:legacy"]; a != nil && a.identity.ID != "" {
 				configured := max(capacity, s.capacity)
@@ -210,7 +195,11 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 			h.RunnableCapacity = &runnable
 			for _, operation := range []string{"search", "profile", "post", "thread"} {
 				a := p.xAvailability(now, operation)
-				hint := coordinator.OperationAvailability{Operation: operation, RunnableCapacity: min(a.available, max(0, a.configured-s.inFlight))}
+				opRunnable := min(a.available, max(0, a.configured-s.inFlight))
+				if halted {
+					opRunnable = 0
+				}
+				hint := coordinator.OperationAvailability{Operation: operation, RunnableCapacity: opRunnable}
 				if a.cooling > 0 && !a.next.IsZero() && !a.next.After(now.Add(30*24*time.Hour)) {
 					next := a.next.UTC()
 					hint.NextReadyAt = &next
@@ -231,31 +220,21 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 			}
 		}
 		sort.Slice(h.ActiveLeases, func(i, j int) bool { return h.ActiveLeases[i].JobID < h.ActiveLeases[j].JobID })
-		// An unreadable local pool must never assert more identities than work.
 		if len(h.ActiveLeases) > min(32, h.InFlight) {
 			h.ActiveLeases = nil
 		}
 		if s.enabled {
 			h.MaxInputBytes = p.config.MaxInputBytes
-			if kind == "codex" {
-				h.MaxOutputTokens = p.config.MaxOutputTokens
-				h.Models = config.AvailableModelsAt(time.Now())
-			}
 			if kind == "web" {
 				h.Egress = p.config.WebEgress()
 				browser := p.browserHealthLocked(capacity)
 				h.Browser = &browser
 			}
-			// Only an opted-in node says so, and a node that has not opted
-			// in sends exactly the heartbeat it sent before the field existed.
-			// A node that has halted relay after catching its verifier, or
-			// rests it after unopened sessions, keeps advertising MPC so the
-			// coordinator keeps sending it that work.
-			if (kind == "x_read" || kind == "reddit_read") && p.config.XRelay {
+			if kind == "x_read" || kind == "reddit_read" {
 				if worker.RelayPaused() {
-					h.ProofModes = []string{"mpc"}
+					h.ProofModes = nil
 				} else {
-					h.ProofModes = []string{"mpc", "relay"}
+					h.ProofModes = []string{"relay"}
 				}
 			}
 		}
@@ -264,9 +243,6 @@ func (p *servicePool) health() []coordinator.ServiceHealth {
 	return out
 }
 
-// xAccounts lists the X accounts whose session files are usable right now,
-// for keeping their clients warm. An account that is resting or that X
-// refused is left out, so the background does not ask X about it either.
 func (p *servicePool) xAccounts() []worker.XAccount {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -290,8 +266,6 @@ func (p *servicePool) xAccounts() []worker.XAccount {
 	return out
 }
 
-// xRefreshAllowed applies the keeper's same availability rules to the cache's
-// autonomous timer, which otherwise retains clients while accounts rest.
 func (p *servicePool) xRefreshAllowed(path string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -329,11 +303,9 @@ func (p *servicePool) finish(kind, code string) {
 	}
 }
 
-// capacity is the static configured slot ceiling. It reads only immutable
-// configuration, never the advertised capacity that refresh and renewal adjust.
 func (p *servicePool) capacity() int {
 	total := 0
-	for kind, ceiling := range map[string]int{"codex": p.config.CodexConcurrency, "x_read": p.config.XConcurrency, "reddit_read": p.config.RedditConcurrency, "web": p.config.WebConcurrency} {
+	for kind, ceiling := range map[string]int{"x_read": p.config.XConcurrency, "reddit_read": p.config.RedditConcurrency, "web": p.config.WebConcurrency} {
 		if p.config.Enabled(kind) {
 			total += ceiling
 		}
@@ -341,14 +313,8 @@ func (p *servicePool) capacity() int {
 	return total
 }
 
-// webProxyRest is how long the web service reports unreachable after its
-// egress proxy failed, before it is offered work again.
 const webProxyRest = 60 * time.Second
 
-// refreshWeb derives the web state. Web has no accounts: it is configured
-// once enabled with the proof helper present, and only the helper, a relay
-// halt or rest, or a failed egress proxy make it unreachable. Caller holds
-// p.mu.
 func (p *servicePool) refreshWeb(now time.Time) {
 	s := p.entries["web"]
 	if !s.enabled {
@@ -356,8 +322,7 @@ func (p *servicePool) refreshWeb(now time.Time) {
 		return
 	}
 	if p.webLimit != nil {
-		// The adaptive limit moves as pages finish and with host memory;
-		// admission follows it at once.
+
 		p.webLimit.Tick()
 		s.capacity = p.webLimit.Limit()
 	}
@@ -366,11 +331,10 @@ func (p *servicePool) refreshWeb(now time.Time) {
 	case helperErr != nil:
 		s.state, s.lastError = "unreachable", "prover_error"
 	case worker.RelayHalted():
-		// Web is keyed relay only, through the one verifier that misbehaved.
+
 		s.state, s.lastError = "unreachable", "relay_misuse"
 	case !worker.RelayRestUntil().IsZero():
-		// Relay sessions kept ending before the verifier opened the request;
-		// web resumes when the rest ends.
+
 		s.state, s.lastError = "unreachable", "execution_uncertain"
 	case now.Before(s.restUntil):
 		s.state, s.lastError = "unreachable", "web_proxy_failed"
@@ -379,12 +343,6 @@ func (p *servicePool) refreshWeb(now time.Time) {
 	}
 }
 
-// acquireWebLocked takes a web slot, and for a browser-mode lease a browser
-// slot too, which needs the browser tier ready. The browser's slots are
-// min(the tier's, config.MaxWebBrowserConcurrency, web's), so browser leases
-// never outnumber either the browser's slots or web's. Account files, their
-// health and their errors never apply: a web-only node may have no accounts
-// at all.
 func (p *servicePool) acquireWebLocked(browser bool) (*accountLease, bool) {
 	s := p.entries["web"]
 	if !s.enabled || s.state != "configured" && s.state != "ready" || s.inFlight >= s.capacity {
@@ -400,26 +358,17 @@ func (p *servicePool) acquireWebLocked(browser bool) (*accountLease, bool) {
 	c := p.config
 	c.LocalAccountID = "web"
 	if p.webLimit != nil {
-		// The worker reports this page's relay outcomes to the limit.
+
 		c.WebObserver = p.webLimit.Admit(s.inFlight)
 	}
 	return &accountLease{id: "web", kind: "web", config: c, account: p.web, browser: browser}, true
 }
 
-// browserReasons is the closed set of reasons an unavailable browser tier
-// reports. A runtime reason outside it (such as a helper's launch_failed
-// marker, which counts toward helper_failed) is reported as helper_failed.
 var browserReasons = map[string]bool{
 	"disabled": true, "web_unavailable": true, "memory_low": true, "disk_low": true, "runtime_missing": true, "runtime_invalid": true,
 	"browser_downloading": true, "browser_download_failed": true, "browser_invalid": true, "deps_missing": true, "sandbox_unavailable": true, "helper_failed": true,
 }
 
-// browserHealthLocked is the browser entry inside web, whose advertised
-// capacity is webCapacity: off by configuration, unavailable while web itself
-// is not offerable (relay halted, helper missing, proxy rest), else what the
-// tier reports, with capacity at most config.MaxWebBrowserConcurrency (16)
-// and web's, and in-flight at most capacity.
-// Caller holds p.mu with web refreshed.
 func (p *servicePool) browserHealthLocked(webCapacity int) coordinator.BrowserHealth {
 	s := p.entries["web"]
 	unavailable := func(reason string) coordinator.BrowserHealth {
@@ -450,8 +399,6 @@ func (p *servicePool) browserHealthLocked(webCapacity int) coordinator.BrowserHe
 	return coordinator.BrowserHealth{State: "ready", Capacity: capacity, InFlight: min(p.browserInFlight, capacity), Version: status.Version, KillBytes: status.KillBytes, Solvers: browserSolvers(status.Solvers)}
 }
 
-// browserSolvers keeps the known solver provider names, once each, in the
-// canonical order; anything else is dropped.
 func browserSolvers(in []string) []string {
 	var out []string
 	for _, name := range []string{"capmonster", "capsolver", "2captcha"} {
@@ -462,9 +409,6 @@ func browserSolvers(in []string) []string {
 	return out
 }
 
-// settleWeb applies one finished web job. Only the node's own egress proxy
-// failing rests the service; a target that fails, refuses or does not resolve
-// says nothing about this node. Caller holds p.mu.
 func (p *servicePool) settleWeb(code string) {
 	s := p.entries["web"]
 	switch code {

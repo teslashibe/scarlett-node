@@ -10,24 +10,12 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/webproxy"
 )
 
-// A web job dials whatever host a buyer names, from the operator's own network.
-// The egress guard is what keeps that to the public internet: every address a
-// hop host resolves to must pass. Direct and custom-proxy connections pin
-// that address. For a supported remote gateway we also check and pin the
-// gateway itself, the only local socket. The provider must enforce public
-// destinations when it resolves the name remotely. The prover checks the input again.
-
 var deniedWebIPv4 = prefixes(
 	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
 	"192.0.0.0/24", "192.0.2.0/24", "192.31.196.0/24", "192.52.193.0/24", "192.88.99.0/24", "192.168.0.0/16", "192.175.48.0/24",
 	"198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
 )
 
-// Only global unicast IPv6 (2000::/3) is allowed, which already excludes
-// ::/128, ::1, ::/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, fc00::/7,
-// fe80::/10, fec0::/10 and ff00::/8. These are the special ranges inside it:
-// Teredo, ORCHID and benchmarking (2001::/23), documentation (2001:db8::/32
-// and 3fff::/20) and 6to4 (2002::/16).
 var (
 	allowedWebIPv6 = netip.MustParsePrefix("2000::/3")
 	deniedWebIPv6  = prefixes("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20")
@@ -55,9 +43,6 @@ const (
 	webLocalRefresh = time.Minute
 )
 
-// WebEgress decides which resolved addresses a web hop may dial. Its NAT64
-// prefixes (RFC 7050) and local networks are refreshed in the background by
-// Keep and loaded on first use otherwise.
 type WebEgress struct {
 	mu       sync.Mutex
 	nat64    []netip.Prefix
@@ -69,7 +54,6 @@ type WebEgress struct {
 	addrs    func() ([]net.Addr, error)
 }
 
-// NewWebEgress is a guard reading this host's resolver and interfaces.
 func NewWebEgress() *WebEgress {
 	return &WebEgress{
 		now: time.Now,
@@ -80,10 +64,6 @@ func NewWebEgress() *WebEgress {
 	}
 }
 
-// NewWebEgressWith is a guard over fixed /96 NAT64 prefixes and local
-// interface addresses, each with its on-link prefix (an address alone stands
-// for itself), that never consults this host's resolver or interfaces. Tests
-// and local fixtures use it.
 func NewWebEgressWith(nat64 []netip.Prefix, local []netip.Prefix) *WebEgress {
 	answers := []netip.Addr{}
 	for _, prefix := range nat64 {
@@ -107,17 +87,12 @@ func NewWebEgressWith(nat64 []netip.Prefix, local []netip.Prefix) *WebEgress {
 
 var defaultWebEgress = NewWebEgress()
 
-// DefaultWebEgress is the node-wide guard every web hop uses; the browser
-// tier's egress proxy checks its connections against the same one.
 func DefaultWebEgress() *WebEgress { return defaultWebEgress }
 
-// KeepWebEgressFresh refreshes the node-wide guard now and then on its own
-// schedule until ctx ends, so a hop never waits on NAT64 discovery.
 func KeepWebEgressFresh(ctx context.Context) {
 	defaultWebEgress.Keep(ctx)
 }
 
-// Keep refreshes g at once and then as its entries age, until ctx ends.
 func (g *WebEgress) Keep(ctx context.Context) {
 	tick := time.NewTicker(webLocalRefresh)
 	defer tick.Stop()
@@ -131,8 +106,6 @@ func (g *WebEgress) Keep(ctx context.Context) {
 	}
 }
 
-// refresh reloads what has aged out. A failed discovery keeps no prefix:
-// NAT64 then reads as absent, which only ever denies more.
 func (g *WebEgress) refresh(ctx context.Context) {
 	g.mu.Lock()
 	now := g.now()
@@ -169,18 +142,12 @@ func (g *WebEgress) refresh(ctx context.Context) {
 	}
 }
 
-// Local networks: an interface's own on-link prefix, widened for IPv6 global
-// addresses to at least the /56 around it (other subnets of a delegated
-// prefix are the same site), and never wider than these, so a misreported
-// mask cannot deny the whole internet.
 const (
 	localIPv6SiteBits = 56
 	localIPv4MinBits  = 16
 	localIPv6MinBits  = 32
 )
 
-// localNetwork is the network an interface address stands for: its on-link
-// prefix as above, or the address itself when the mask is unusable.
 func localNetwork(a net.Addr) (netip.Prefix, bool) {
 	var ip net.IP
 	bits := -1
@@ -209,7 +176,7 @@ func localNetwork(a net.Addr) (netip.Prefix, bool) {
 	}
 	addr = addr.Unmap().WithZone("")
 	if addr.Is4() && bits > 32 {
-		bits -= 96 // a 16-byte mask on an IPv4 address
+		bits -= 96
 	}
 	if bits < 0 || bits > addr.BitLen() {
 		bits = addr.BitLen()
@@ -225,7 +192,6 @@ func localNetwork(a net.Addr) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, bits).Masked(), true
 }
 
-// isLocal reports whether addr is on one of this host's local networks.
 func (g *WebEgress) isLocal(addr netip.Addr) bool {
 	for _, prefix := range g.local {
 		if prefix.Contains(addr) {
@@ -235,9 +201,6 @@ func (g *WebEgress) isLocal(addr netip.Addr) bool {
 	return false
 }
 
-// nat64Prefixes derives the /96 prefixes from the AAAA answers for
-// ipv4only.arpa: each answer whose low 32 bits are one of that name's two
-// well-known IPv4 addresses (192.0.0.170 and 192.0.0.171).
 func nat64Prefixes(answers []netip.Addr) []netip.Prefix {
 	out := []netip.Prefix{}
 	for _, a := range answers {
@@ -256,7 +219,6 @@ func nat64Prefixes(answers []netip.Addr) []netip.Prefix {
 	return out
 }
 
-// Allowed reports whether a web hop may dial addr.
 func (g *WebEgress) Allowed(ctx context.Context, addr netip.Addr) bool {
 	g.refresh(ctx)
 	g.mu.Lock()
@@ -281,9 +243,6 @@ func (g *WebEgress) Allowed(ctx context.Context, addr netip.Addr) bool {
 	return addr.Is4() && !inAny(addr, deniedWebIPv4)
 }
 
-// pickWebAddr checks every resolved address and returns the one to dial: the
-// first IPv4 address, else the first IPv6 address. Any denied address refuses
-// the hop, so a host cannot mix a public answer with a private one.
 func (g *WebEgress) pickWebAddr(ctx context.Context, addrs []netip.Addr) (netip.Addr, bool) {
 	return webproxy.Pick(ctx, g, addrs)
 }

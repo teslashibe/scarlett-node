@@ -18,10 +18,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// dayOfReceipts is the journal a desktop node keeps after a night of buyer X
-// reads: count finished receipts acknowledged over the last ten hours, all
-// within Retention, mostly proven, some failed and one refused before
-// acceptance.
 func dayOfReceipts(count int, now time.Time) []attempts.Record {
 	sent, received := uint64(106689), uint64(100322)
 	records := make([]attempts.Record, count)
@@ -30,7 +26,7 @@ func dayOfReceipts(count int, now time.Time) []attempts.Record {
 		r := attempts.Record{ProviderAccountID: "browser-firefox", ProviderService: "x_read", JobID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Attempt: fmt.Sprintf("00000000-0000-4000-9000-%012d", i), Fence: fmt.Sprintf("00000000-0000-4000-a000-%012d", i), State: "terminal", Kind: "proven", Deadline: at.Add(75 * time.Second).UTC(), UpdatedAt: at.UTC()}
 		r.Fingerprint = attempts.Hash([]byte("lease " + r.JobID))
 		if i == 0 {
-			// Refused before acceptance: no report and no traffic.
+
 			r.Kind = ""
 		} else {
 			if i%16 == 0 {
@@ -44,7 +40,6 @@ func dayOfReceipts(count int, now time.Time) []attempts.Record {
 	return records
 }
 
-// seedJournal writes records as an earlier node process left them.
 func seedJournal(t *testing.T, stateDir string, records ...attempts.Record) {
 	t.Helper()
 	dir := filepath.Join(stateDir, "attempts")
@@ -60,7 +55,7 @@ func seedJournal(t *testing.T, stateDir string, records ...attempts.Record) {
 			t.Fatal(err)
 		}
 		name := filepath.Join(dir, r.Key()+".json")
-		// Windows privacy needs the protected write; Unix only needs 0600.
+
 		if runtime.GOOS == "windows" {
 			err = writePrivateFixture(name, raw, 0600)
 		} else {
@@ -72,8 +67,6 @@ func seedJournal(t *testing.T, stateDir string, records ...attempts.Record) {
 	}
 }
 
-// heldHeartbeats records each heartbeat and holds it until the node hangs up.
-// Attempt reconciliation is unavailable, so unfinished attempts stay pending.
 func heldHeartbeats(t *testing.T, arrivals chan<- coordinator.Heartbeat) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/node/v1/heartbeat" {
@@ -117,9 +110,6 @@ func localStatus(t *testing.T, stateDir string) (runtimeStatus, string) {
 	return status, out.String()
 }
 
-// A node that finished as many attempts as the journal once allowed, and has
-// nothing running, must take work as soon as it starts. Every receipt stays
-// on disk for its retention.
 func TestRunLoopAdvertisesAvailableOverADayOfReceipts(t *testing.T) {
 	receipts := dayOfReceipts(attempts.DefaultLimits().MaxRecords, time.Now())
 	arrivals := make(chan coordinator.Heartbeat, 8)
@@ -142,8 +132,6 @@ func TestRunLoopAdvertisesAvailableOverADayOfReceipts(t *testing.T) {
 	}
 }
 
-// When unfinished attempts do fill the journal, the node stops advertising
-// work and its local status says the journal is why.
 func TestRunLoopReportsAFullJournal(t *testing.T) {
 	now := time.Now()
 	unresolved := attempts.Record{JobID: "00000000-0000-4000-8000-000000000001", Attempt: "00000000-0000-4000-9000-000000000001", Fence: "00000000-0000-4000-a000-000000000001", Fingerprint: attempts.Hash([]byte("synthetic lease")), Deadline: now.Add(time.Minute).UTC(), State: "started", UpdatedAt: now.UTC()}

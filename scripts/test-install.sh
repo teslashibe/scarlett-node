@@ -19,14 +19,10 @@ for archive in "$out"/*.tar.gz; do
   [ -x "$bin/scarlett-node" ] && [ -x "$bin/scarlett-prover" ] || exit 1
   SCARLETT_STATE_DIR="$testdir/node-state" "$bin/scarlett-node" status > "$testdir/status"
   grep '"state":"offline"' "$testdir/status" >/dev/null
-  # The installed binary reports its release for the updater's health check;
-  # outside an install.sh layout the updater refuses to change anything.
   "$bin/scarlett-node" update version | grep '"release":"' >/dev/null
   if "$bundle/scarlett-node" update check > "$testdir/update" 2>&1; then echo 'Updater ran outside an installation' >&2; exit 1; fi
   grep 'install.sh' "$testdir/update" >/dev/null
   [ -f "$root/current/scarlett-node-update.service" ] && [ -f "$root/current/scarlett-node-update.timer" ] || exit 1
-  # The installed web runtime extracts with every hash checked and passes its
-  # self-check and driver check here; no browser is downloaded.
   SCARLETT_STATE_DIR="$testdir/node-state" "$bin/scarlett-node" web-runtime check > "$testdir/web-runtime"
   grep '"webRuntime":"passed"' "$testdir/web-runtime" >/dev/null
   if "$bin/scarlett-prover" > "$testdir/helper" 2>&1; then echo 'Proof helper did not reject a missing command' >&2; exit 1; fi
@@ -44,15 +40,12 @@ for archive in "$out"/*.tar.gz; do
   "$bundle/install.sh" "$root" "$bin"
   [ "$(cat "$root/current/VERSION")" = "$original" ] || exit 1
   rm -rf "$testdir/upgrade"
-  # Reinstall must reject altered installed executables before invoking them.
   cp "$root/current/x-login-runtime/node" "$testdir/saved-node"
   printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$testdir/unsafe-runtime-executed" > "$root/current/x-login-runtime/node"
   if "$bundle/install.sh" "$root" "$bin" > /dev/null 2>&1; then echo 'Changed installed runtime accepted' >&2; exit 1; fi
   [ ! -e "$testdir/unsafe-runtime-executed" ] || { echo 'Changed runtime executed before checksum validation' >&2; exit 1; }
   cp "$testdir/saved-node" "$root/current/x-login-runtime/node"
   rm "$testdir/saved-node"
-  # Every native bundle supplies a pinned local helper; neither installation
-  # nor this fixture launches Chrome or contacts a provider.
   [ -x "$root/current/x-login-runtime/node" ] || exit 1
   "$root/current/x-login-runtime/node" "$root/current/verify-x-login-runtime.mjs" "$root/current/x-login-runtime" "$(cat "$bundle/PLATFORM")" > /dev/null
   cp -R "$bundle" "$testdir/runtime-tamper"
@@ -63,9 +56,6 @@ for archive in "$out"/*.tar.gz; do
   rm "$testdir/runtime-missing/x-login-runtime/social-login/node_modules/playwright/package.json"
   if "$testdir/runtime-missing/install.sh" "$root" "$bin" > /dev/null 2>&1; then echo 'Incomplete runtime installed' >&2; exit 1; fi
   rm -rf "$testdir/runtime-missing"
-  # A changed or missing web runtime never installs; with its checksums
-  # rewritten to match, a changed, missing or other-platform archive still
-  # fails the runtime check.
   platform=$(cat "$bundle/PLATFORM")
   rewrite_sums() {
     (cd "$1" && for file in $(awk '{print $2}' SHA256SUMS); do
@@ -94,12 +84,10 @@ for archive in "$out"/*.tar.gz; do
   mv "$testdir/web-platform/web-runtime.json.new" "$testdir/web-platform/web-runtime.json"
   web_check_fails "$testdir/web-platform" wrong-platform
   rm -rf "$testdir/web-platform" "$testdir"/web-state-*
-  # Reinstallation refuses changed bytes; the active version stays intact.
   printf 'corrupted\n' >> "$bundle/scarlett-node"
   if "$bundle/install.sh" "$root" "$bin" > /dev/null 2>&1; then echo 'Corrupt bundle installed' >&2; exit 1; fi
   [ "$(cat "$testdir/node-state/synthetic-preserve")" = 'Keep journal and identity' ] || exit 1
   SCARLETT_STATE_DIR="$testdir/node-state" "$bin/scarlett-node" status > /dev/null
-  # A valid bundle cannot overwrite another application in the chosen bin.
   rm -rf "$testdir/extracted"
   mkdir "$testdir/extracted"
   tar -xzf "$archive" -C "$testdir/extracted"

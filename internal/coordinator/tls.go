@@ -9,10 +9,6 @@ import (
 	"os"
 )
 
-// NewWithCA optionally adds an operator-configured CA bundle to the system
-// roots for this coordinator only. HTTPS and hostname verification remain
-// required; provider transports never inherit these added roots. The
-// transport keeps New's HTTP/2 health checks either way.
 func NewWithCA(origin, credential, path string) (*Client, error) {
 	if path == "" {
 		return New(origin, credential), nil

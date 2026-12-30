@@ -12,20 +12,6 @@ import (
 	"time"
 )
 
-// TestMeasurePages renders public pages with this checkout's helper and the
-// pinned Chrome for Testing, through the node's own Manager, sampler and
-// egress proxy, and reports each page's DOM size and the helper tree's peak
-// while it loaded (large pages, design §5.3). It reaches the public internet
-// and needs no download: the runtime comes from an existing archive and the
-// browser from an extracted, verified copy.
-//
-//	SCARLETT_MEASURE_RESOURCES  absolute dir with web-runtime.json and its archive
-//	                            (for example the desktop app's Contents/Resources/runtime)
-//	SCARLETT_MEASURE_BROWSER    absolute dir of an extracted Chrome for Testing for the pinned
-//	                            version (for example <state>/web-browser-bin/<digest>)
-//	SCARLETT_MEASURE_URLS       space-separated https URLs
-//
-//	go test -tags webbrowser_measure -run TestMeasurePages -v -timeout 30m ./internal/webruntime
 func TestMeasurePages(t *testing.T) {
 	resources, browserDir, urls := os.Getenv("SCARLETT_MEASURE_RESOURCES"), os.Getenv("SCARLETT_MEASURE_BROWSER"), strings.Fields(os.Getenv("SCARLETT_MEASURE_URLS"))
 	if resources == "" || browserDir == "" || len(urls) == 0 {
@@ -38,8 +24,7 @@ func TestMeasurePages(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state")
 	m := New(Config{ResourceDir: resources, StateDir: state, Guard: publicOnly{}, Capacity: 1, IdleTimeout: 10 * time.Minute,
 		Logf: func(format string, args ...any) { t.Logf(format, args...) }})
-	// The browser that is already there, and this checkout's helper on the
-	// archive's interpreter.
+
 	m.d.ensureBrowser = func(_ context.Context, _ Config, pin BrowserPin) (Browser, error) {
 		return Browser{Dir: browserDir, Executable: filepath.Join(browserDir, filepath.FromSlash(pin.Executable)), Version: pin.Version}, nil
 	}
@@ -77,8 +62,6 @@ func TestMeasurePages(t *testing.T) {
 	}
 }
 
-// publicOnly lets the browser reach public addresses only, as the node's
-// egress guard does.
 type publicOnly struct{}
 
 func (publicOnly) Allowed(_ context.Context, a netip.Addr) bool {

@@ -1,27 +1,3 @@
-//! Policy for proven web fetches (`web.fetch`, policies `web-relay-v1` and
-//! `web-browser-v1`).
-//!
-//! A web job names one public https URL. The verifier is the TLS client for
-//! each hop through the supplier's connection, as for keyed X reads, but a
-//! public page carries no secret: the request has no hidden bytes and the
-//! supplier never receives the page. The verifier authorizes exactly the
-//! request bytes `request` builds for the hop URL, and a later hop only for
-//! the canonical `Location` of the previous verified redirect.
-//!
-//! A `web-browser-v1` job is the proven re-fetch of a page the node's
-//! browser rendered. Its request also carries two headers the node chooses
-//! per hop, in public bytes the verifier sees: the browser's User-Agent,
-//! which must be one of the pinned strings `user_agent` builds, and
-//! optionally the anti-bot clearance cookies the browser earned, whose names
-//! must all be on the clearance allowlist. Hidden bytes are never used for
-//! them, because the verifier cannot check hidden content. The receipt keeps
-//! the User-Agent, the cookie names and a hash of the cookie value, never
-//! the value.
-//!
-//! The URL rules here are the "strict" rules every implementation shares
-//! (`api/web-vectors.json`). The response is framed incrementally and kept
-//! still content-encoded; decoding and rendering happen in the app.
-
 use std::{fmt, time::Duration};
 
 use anyhow::{Context, Result, bail};
@@ -34,58 +10,49 @@ pub const BROWSER_POLICY: &str = "web-browser-v1";
 pub const PAYLOAD_TYPE: &str = "web.fetch";
 pub const MAX_REDIRECTS: usize = 5;
 pub const MAX_URL: usize = 2048;
-/// The page ceiling: a hop's entity bytes (de-chunked, still
-/// content-encoded). Every web job's `max_response_bytes` must equal it.
+
 pub const PAGE_MAX: usize = 64 << 20;
-/// All response heads of one hop, interim 1xx heads included.
+
 pub const MAX_HEAD: usize = 64 << 10;
 const MAX_TRAILERS: usize = 8 << 10;
 const MAX_CHUNK_LINE: usize = 4 << 10;
-/// Longest a single hop's session may run on either side: a 64 MiB page at
-/// 1.92 Mbit/s.
+
 pub const HOP_LIMIT: Duration = Duration::from_secs(280);
 
-/// Every decrypted byte one hop may take for an entity of at most
-/// `max_entity` bytes: the entity, its heads (interim heads included),
-/// trailers and chunk framing. Chunks of 1 KiB or more always fit.
 pub const fn max_wire(max_entity: usize) -> usize {
     max_entity + MAX_HEAD + max_entity / 64
 }
-/// Payload header names in the only order they may appear, and their wire spelling.
+
 const HEADERS: [(&str, &str); 3] = [("user-agent", "User-Agent"), ("accept", "Accept"), ("accept-language", "Accept-Language")];
 const MAX_HEADER_VALUE: usize = 512;
-/// The only payload headers of a `web-browser-v1` job, in this order.
+
 const BROWSER_HEADERS: [(&str, &str); 2] = [("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"), ("accept-language", "en-US,en;q=0.9")];
-/// The headers a `web-browser-v1` job lets the node choose per hop.
+
 const NODE_HEADERS: [&str; 2] = ["user-agent", "cookie"];
-/// The Chrome majors whose User-Agent the verifier accepts. A Chrome for
-/// Testing pin bump changes these with the node's and the app's.
+
 pub const MIN_BROWSER_MAJOR: u32 = 155;
 pub const MAX_BROWSER_MAJOR: u32 = 155;
-/// The node platforms a browser User-Agent may name, and what it says for each.
+
 const UA_PLATFORMS: [(&str, &str); 3] = [("darwin", "Macintosh; Intel Mac OS X 10_15_7"), ("windows", "Windows NT 10.0; Win64; x64"), ("linux", "X11; Linux x86_64")];
 const UA_PREFIX: &str = "Mozilla/5.0 (";
 const UA_ENGINE: &str = ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/";
 const UA_SUFFIX: &str = ".0.0.0 Safari/537.36";
-/// Bytes of a node-supplied Cookie value, and its pairs.
+
 pub const MAX_COOKIE: usize = 4096;
 pub const MAX_COOKIE_PAIRS: usize = 50;
 const MAX_COOKIE_NAME: usize = 256;
-/// Anti-bot clearance cookies a re-fetch may carry: these names exactly
-/// (Cloudflare; DataDome; Akamai Bot Manager with its sensor and SEC-CPT
-/// cookies; HUMAN; Imperva; AWS WAF; Kasada's token mirror)...
+
 const CLEARANCE_COOKIES: [&str; 24] = [
     "cf_clearance", "__cf_bm", "_cfuvid", "datadome", "_abck", "bm_sz", "ak_bmsc", "bm_sv", "bm_s", "bm_so", "bm_sc", "bm_lso", "bm_mi", "sbsd", "sbsd_o", "sec_cpt", "pxcts", "reese84",
     "___utmvc", "aws-waf-token", "KP_UIDz", "KP_UIDz-ssn", "tkrm_alpekz_s1.3", "tkrm_alpekz_s1.3-ssn",
 ];
-/// ...and these prefixes, each followed by at least one more byte.
+
 const CLEARANCE_PREFIXES: [&str; 5] = ["_px", "incap_ses_", "visid_incap_", "nlbi_", "incap_sh_"];
 const X_HOSTS: [&str; 2] = ["x.com", "twitter.com"];
 const RESERVED: [&str; 9] = ["localhost", "local", "internal", "home.arpa", "lan", "localdomain", "onion", "invalid", "test"];
-/// Statuses whose `Location` the verifier follows.
+
 pub const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
 
-/// Why a URL is not a fetchable canonical https URL, or a redirect not followable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UrlError {
     Scheme,
@@ -96,9 +63,9 @@ pub enum UrlError {
     XHost,
     TooLong,
     Invalid,
-    /// Redirects only: an empty `Location`.
+
     Empty,
-    /// Redirects only: a `Location` that leaves https.
+
     Insecure,
 }
 
@@ -129,7 +96,6 @@ impl fmt::Display for UrlError {
 
 impl std::error::Error for UrlError {}
 
-/// Whether `host` is X's, which web jobs never fetch.
 pub fn x_host(host: &str) -> bool {
     X_HOSTS.iter().any(|x| host == *x || host.strip_suffix(x).is_some_and(|rest| rest.ends_with('.')))
 }
@@ -138,7 +104,6 @@ fn reserved(host: &str) -> bool {
     RESERVED.iter().any(|r| host == *r || host.strip_suffix(r).is_some_and(|rest| rest.ends_with('.')))
 }
 
-/// Splits `scheme://authority<tail>`; the scheme comes back lowercased.
 fn split(url: &str) -> Result<(String, &str, &str), UrlError> {
     let colon = url.find(':').ok_or(UrlError::Invalid)?;
     let scheme = &url[..colon];
@@ -155,7 +120,6 @@ fn scheme_like(scheme: &str) -> bool {
     bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
 }
 
-/// A canonical host name, or why the authority's host is not one.
 fn host(raw: &str) -> Result<String, UrlError> {
     if raw.starts_with('[') {
         return Err(UrlError::IpLiteral);
@@ -190,8 +154,6 @@ fn host(raw: &str) -> Result<String, UrlError> {
     Ok(host)
 }
 
-/// Percent-encodes every byte outside the allowed set. A `%` stays only in
-/// front of two hex digits, which keep their case.
 fn encode(raw: &str, query: bool) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(bytes.len());
@@ -213,7 +175,6 @@ fn encode(raw: &str, query: bool) -> String {
     out
 }
 
-/// RFC 3986 section 5.2.4.
 fn remove_dot_segments(path: &str) -> String {
     let mut input = path;
     let mut out = String::with_capacity(path.len());
@@ -244,8 +205,6 @@ fn remove_dot_segments(path: &str) -> String {
     out
 }
 
-/// The strict canonical form of an absolute https URL. A URL is canonical
-/// exactly when this returns it unchanged.
 pub fn canonical_url(input: &str) -> Result<String, UrlError> {
     if input.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(UrlError::Invalid);
@@ -288,14 +247,11 @@ pub fn canonical_url(input: &str) -> Result<String, UrlError> {
     Ok(out)
 }
 
-/// The host of a canonical URL.
 pub fn url_host(url: &str) -> &str {
     let rest = url.strip_prefix("https://").unwrap_or(url);
     &rest[..rest.find('/').unwrap_or(rest.len())]
 }
 
-/// Resolves a redirect's `Location` against the canonical URL of the hop
-/// that returned it, and returns the canonical URL to fetch next.
 pub fn resolve_location(base: &str, location: &str) -> Result<String, UrlError> {
     let location = location.trim_matches([' ', '\t']);
     if location.is_empty() {
@@ -337,13 +293,11 @@ pub struct Header {
     pub value: String,
 }
 
-/// How a web job's hops are authorized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
-    /// `web-relay-v1`: exactly the request the payload's headers make.
+
     Relay,
-    /// `web-browser-v1`: the payload's headers plus the node's pinned
-    /// User-Agent and, optionally, its clearance cookies.
+
     Browser,
 }
 
@@ -356,7 +310,6 @@ impl Policy {
     }
 }
 
-/// A validated web job.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Job {
     pub url: String,
@@ -367,13 +320,11 @@ pub struct Job {
 }
 
 impl Job {
-    /// What hop `index` at `url` may do with a redirect.
+
     pub fn rule(&self, url: &str, index: usize) -> HopRule {
         HopRule { url: url.to_owned(), can_follow: index < self.max_redirects }
     }
 
-    /// The request bytes for one hop: the node's headers are required
-    /// under `web-browser-v1` and refused otherwise.
     pub fn hop_request(&self, url: &str, node: Option<&NodeHeaders>) -> Result<Vec<u8>> {
         match (self.policy, node) {
             (Policy::Relay, None) => Ok(request(url, &self.headers)),
@@ -391,7 +342,6 @@ impl Job {
     }
 }
 
-/// Deserializes a field that may be absent but never `null`.
 pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
 }
@@ -411,8 +361,6 @@ struct Payload {
     node_headers: Option<Vec<String>>,
 }
 
-/// Validates a `web.fetch` payload as the coordinator registers it and the
-/// node receives it: every field present, nothing else, integers only.
 pub fn validate_job(payload: &Value) -> Result<Job> {
     let p = Payload::deserialize(payload).context("invalid web job")?;
     let policy = [Policy::Relay, Policy::Browser].into_iter().find(|policy| policy.name() == p.proof_policy);
@@ -459,7 +407,6 @@ pub fn validate_job(payload: &Value) -> Result<Job> {
     Ok(Job { url: p.url, max_redirects: p.max_redirects as usize, max_response_bytes: p.max_response_bytes as usize, headers: p.headers, policy })
 }
 
-/// The request line and Host header for a hop.
 fn request_head(url: &str) -> String {
     let host = url_host(url);
     let rest = &url["https://".len() + host.len()..];
@@ -467,7 +414,6 @@ fn request_head(url: &str) -> String {
     format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n")
 }
 
-/// The payload's header lines, in wire spelling.
 fn header_lines(headers: &[Header]) -> String {
     headers
         .iter()
@@ -480,29 +426,20 @@ fn header_lines(headers: &[Header]) -> String {
 
 const REQUEST_TAIL: &str = "Accept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n";
 
-/// The exact request bytes for one hop. Both sides build them with this
-/// function, and the verifier authorizes nothing else.
 pub fn request(url: &str, headers: &[Header]) -> Vec<u8> {
     format!("{}{}{REQUEST_TAIL}", request_head(url), header_lines(headers)).into_bytes()
 }
 
-/// The exact request bytes for one hop of a `web-browser-v1` job: the
-/// node's User-Agent right after Host, and its Cookie, when it sends one,
-/// between the payload headers and Accept-Encoding.
 pub fn request_with_node(url: &str, headers: &[Header], user_agent: &str, cookie: Option<&str>) -> Vec<u8> {
     let cookie = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
     format!("{}User-Agent: {user_agent}\r\n{}{cookie}{REQUEST_TAIL}", request_head(url), header_lines(headers)).into_bytes()
 }
 
-/// The User-Agent the node's browser and its re-fetch send on `platform`
-/// (`darwin`, `windows` or `linux`) for a Chrome `major`.
 pub fn user_agent(platform: &str, major: u32) -> Option<String> {
     let (_, os) = UA_PLATFORMS.iter().find(|(name, _)| *name == platform)?;
     Some(format!("{UA_PREFIX}{os}{UA_ENGINE}{major}{UA_SUFFIX}"))
 }
 
-/// The Chrome major of a string `user_agent` builds for some platform,
-/// whatever the major.
 fn user_agent_major(value: &str) -> Option<u32> {
     let rest = value.strip_prefix(UA_PREFIX)?;
     UA_PLATFORMS.iter().find_map(|(_, os)| {
@@ -512,8 +449,6 @@ fn user_agent_major(value: &str) -> Option<u32> {
     })
 }
 
-/// Whether the verifier accepts `value` as a node's User-Agent now: exactly
-/// `user_agent` for a supported platform and a pinned major.
 pub fn pinned_user_agent(value: &str) -> bool {
     UA_PLATFORMS.iter().any(|(platform, _)| (MIN_BROWSER_MAJOR..=MAX_BROWSER_MAJOR).any(|major| user_agent(platform, major).as_deref() == Some(value)))
 }
@@ -526,14 +461,10 @@ fn cookie_octet(b: u8) -> bool {
     matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e)
 }
 
-/// A cookie name: 1-256 RFC 9110 token characters.
 pub fn cookie_name(name: &str) -> bool {
     (1..=MAX_COOKIE_NAME).contains(&name.len()) && name.bytes().all(tchar)
 }
 
-/// Whether `cookie` is a Cookie header value the node may send:
-/// `name=value` pairs joined by `"; "`, 1-50 of them in 1-4096 bytes, each
-/// value bare or double-quoted cookie-octets. Names may repeat.
 pub fn valid_cookie(cookie: &str) -> bool {
     let pair = |pair: &str| {
         pair.split_once('=').is_some_and(|(name, value)| {
@@ -544,33 +475,22 @@ pub fn valid_cookie(cookie: &str) -> bool {
     (1..=MAX_COOKIE).contains(&cookie.len()) && cookie.split("; ").count() <= MAX_COOKIE_PAIRS && cookie.split("; ").all(pair)
 }
 
-/// Whether `name` is an anti-bot clearance cookie a re-fetch may carry.
-/// Case matters; a prefix alone is not a name.
 pub fn clearance_cookie(name: &str) -> bool {
     CLEARANCE_COOKIES.contains(&name) || CLEARANCE_PREFIXES.iter().any(|prefix| name.len() > prefix.len() && name.starts_with(prefix))
 }
 
-/// The names of a valid cookie's pairs, in header order.
 pub fn cookie_names(cookie: &str) -> Vec<&str> {
     cookie.split("; ").map(|pair| pair.split_once('=').map_or(pair, |(name, _)| name)).collect()
 }
 
-/// Whether a receipt's cookie names could have come from an allowed Cookie
-/// header: at most 50 allowlisted names that fit in one. The shortest such
-/// header is the names with empty values, `a=; b=`.
 pub fn allowed_cookie_names(names: &[String]) -> bool {
     names.len() <= MAX_COOKIE_PAIRS && names.iter().all(|name| cookie_name(name) && clearance_cookie(name)) && names.join("=; ").len() < MAX_COOKIE
 }
 
-/// Whether `value` has the shape of a browser User-Agent for any major. A
-/// receipt keeps the one its hop was authorized with, which may predate a
-/// pin bump.
 pub fn browser_user_agent(value: &str) -> bool {
     user_agent_major(value).is_some()
 }
 
-/// The headers a node chose for one hop of a `web-browser-v1` job. They are
-/// public request bytes, but the cookie is the node's: it is never printed.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeHeaders {
@@ -586,8 +506,7 @@ impl fmt::Debug for NodeHeaders {
 }
 
 impl NodeHeaders {
-    /// Refuses anything but a pinned User-Agent and a well-formed Cookie of
-    /// clearance cookies only. Errors never quote either value.
+
     pub fn check(&self) -> Result<()> {
         if !pinned_user_agent(&self.user_agent) {
             bail!("node user agent is not a pinned browser user agent");
@@ -603,23 +522,15 @@ impl NodeHeaders {
         Ok(())
     }
 
-    /// The cookie names in header order: empty without a cookie.
     pub fn cookie_names(&self) -> Vec<String> {
         self.cookie.as_deref().map(cookie_names).unwrap_or_default().into_iter().map(str::to_owned).collect()
     }
 
-    /// SHA-256 of the cookie value bytes, in hex, when there is one.
     pub fn cookie_sha256(&self) -> Option<String> {
         self.cookie.as_deref().map(|cookie| Sha256::digest(cookie.as_bytes()).iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
-/// Authorizes the public request bytes of one hop of `job` at `url`, with
-/// nothing hidden. A `web-relay-v1` hop must be exactly `request`. A
-/// `web-browser-v1` hop must have the node's User-Agent as its third line
-/// and may have one Cookie line right before Accept-Encoding; both must
-/// pass `NodeHeaders::check`, and then the bytes must be exactly
-/// `request_with_node` for them. Returns the node's headers for a browser hop.
 pub fn authorize(job: &Job, url: &str, public: &[u8]) -> Result<Option<NodeHeaders>> {
     let node = match job.policy {
         Policy::Relay => None,
@@ -646,7 +557,6 @@ pub fn authorize(job: &Job, url: &str, public: &[u8]) -> Result<Option<NodeHeade
     Ok(node)
 }
 
-/// How a response's body ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {
     None,
@@ -666,15 +576,13 @@ impl Framing {
     }
 }
 
-/// Why a response could not be framed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameError {
-    /// The entity is over the job's page ceiling, or the hop took more
-    /// decrypted bytes than that ceiling allows (`max_wire`).
+
     TooLarge,
-    /// A malformed head or body framing.
+
     Invalid,
-    /// The server closed before the response was complete.
+
     Closed,
 }
 
@@ -696,78 +604,64 @@ enum State {
     Length(usize),
     ChunkSize,
     ChunkData(usize),
-    /// Bytes of the CRLF after a chunk's data already seen.
+
     ChunkEnd(u8),
     Trailers,
     Close,
     Done,
 }
 
-/// What a hop's final response may do next: the URL its `Location`
-/// resolves against, and whether a followable redirect may be followed (the
-/// hop is below the job's `max_redirects`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HopRule {
     pub url: String,
     pub can_follow: bool,
 }
 
-/// One complete response as the verifier decrypted it. The entity itself is
-/// not here: it was handed out as it arrived (`Framer::take_entity`).
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,
-    /// The final (non-1xx) status line and header lines, through the blank line.
+
     pub head: Vec<u8>,
-    /// Entity bytes: transfer-decoded, still content-encoded.
+
     pub body_bytes: usize,
-    /// SHA-256 of the entity.
+
     pub body_sha256: [u8; 32],
     pub framing: Framing,
-    /// Decrypted bytes up to completion, interim heads and chunk framing included.
+
     pub received: usize,
-    /// SHA-256 of those bytes.
+
     pub response_sha256: [u8; 32],
-    /// The canonical next URL of a redirect's `Location`, set even on the
-    /// last allowed hop.
+
     pub location: Option<String>,
-    /// Why a redirect's `Location` could not be followed.
+
     pub location_refused: Option<&'static str>,
-    /// Whether the verifier follows `location`. Its entity was hashed and
-    /// counted but never handed out; every other response's was.
+
     pub followable: bool,
 }
 
-/// What a hop had taken when it ended, complete or not.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// Decrypted bytes, heads and framing included.
+
     pub received: usize,
-    /// Entity bytes.
+
     pub entity: usize,
-    /// The final head's Content-Length, if it had one.
+
     pub declared: Option<u64>,
 }
 
-/// Frames an HTTP/1.x response as its bytes arrive. Each byte is examined
-/// once: the head search resumes where it stopped, and the body is parsed
-/// as a stream. The entity is counted and hashed here and, unless the
-/// response is a followable redirect, handed out in pieces through
-/// `take_entity`, so a page is never held whole. Followability is decided
-/// once, when the final head is parsed.
 pub struct Framer {
     max_entity: usize,
     max_wire: usize,
     received: usize,
     entity: usize,
     declared: Option<u64>,
-    /// The entity passed `max_entity`; the step that did it has been counted.
+
     over: bool,
     hasher: Sha256,
     body_hasher: Sha256,
     state: State,
     head: Vec<u8>,
-    /// Bytes of earlier interim heads.
+
     interim: usize,
     line: Vec<u8>,
     trailers: usize,
@@ -777,13 +671,12 @@ pub struct Framer {
     location: Option<String>,
     location_refused: Option<&'static str>,
     followable: bool,
-    /// Entity bytes not yet taken.
+
     out: Vec<u8>,
 }
 
 impl Framer {
-    /// A framer for a response that is never followed: its entity is always
-    /// handed out and no `Location` is resolved.
+
     pub fn new(max_entity: usize) -> Self {
         Self {
             max_entity,
@@ -809,7 +702,6 @@ impl Framer {
         }
     }
 
-    /// A framer for one hop under `rule`.
     pub fn for_hop(max_entity: usize, rule: HopRule) -> Self {
         Self { rule: Some(rule), ..Self::new(max_entity) }
     }
@@ -818,14 +710,10 @@ impl Framer {
         self.state == State::Done
     }
 
-    /// Whether the final head is parsed and the entity is to be kept: every
-    /// final response but a followable redirect.
     pub fn stores_body(&self) -> bool {
         self.status != 0 && !self.followable
     }
 
-    /// Entity bytes framed since the last call (always empty for a
-    /// followable redirect).
     pub fn take_entity(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.out)
     }
@@ -834,13 +722,9 @@ impl Framer {
         Counts { received: self.received, entity: self.entity, declared: self.declared }
     }
 
-    /// Takes decrypted bytes and returns whether the response is complete.
-    /// Bytes after the end of the response are not part of it. A failure
-    /// leaves `counts` at what was taken, the byte that broke a limit
-    /// included.
     pub fn push(&mut self, mut data: &[u8]) -> Result<bool, FrameError> {
         while !data.is_empty() && self.state != State::Done {
-            // Never take more than one byte past the wire limit.
+
             let room = (self.max_wire + 1).saturating_sub(self.received);
             let used = self.step(&data[..data.len().min(room)])?;
             self.received += used;
@@ -856,8 +740,6 @@ impl Framer {
         Ok(self.complete())
     }
 
-    /// The server's authenticated close_notify. It ends a close-delimited
-    /// body; anything else still in progress is incomplete.
     pub fn close_notify(&mut self) -> Result<(), FrameError> {
         match self.state {
             State::Close => {
@@ -869,7 +751,6 @@ impl Framer {
         }
     }
 
-    /// The complete response. Panics if it is not complete.
     pub fn finish(&mut self) -> Response {
         assert!(self.complete(), "response is not complete");
         Response {
@@ -886,8 +767,6 @@ impl Framer {
         }
     }
 
-    /// Takes entity bytes, at most one past the ceiling, and returns how
-    /// many it took.
     fn entity(&mut self, data: &[u8], remaining: usize) -> usize {
         let take = remaining.min(data.len()).min(self.max_entity + 1 - self.entity);
         let bytes = &data[..take];
@@ -903,7 +782,6 @@ impl Framer {
         take
     }
 
-    /// Consumes a prefix of `data` in the current state and returns its length.
     fn step(&mut self, data: &[u8]) -> Result<usize, FrameError> {
         Ok(match self.state {
             State::Head => {
@@ -963,8 +841,6 @@ impl Framer {
         })
     }
 
-    /// Collects one CRLF-terminated line of at most `max` bytes. Returns the
-    /// bytes used and, once the line is whole, the line without its CRLF.
     fn line(&mut self, data: &[u8], max: usize) -> Result<(usize, Option<Vec<u8>>), FrameError> {
         let (used, done) = match data.iter().position(|&b| b == b'\n') {
             Some(at) => (at + 1, true),
@@ -985,9 +861,6 @@ impl Framer {
         Ok((used, Some(line)))
     }
 
-    /// Parses a complete head and sets up the body, or waits for the next
-    /// head after an interim response. The final head also decides, once,
-    /// whether the response is a followable redirect.
     fn parse_head(&mut self) -> Result<(), FrameError> {
         let head = &self.head;
         let status_line_end = find(head, b"\r\n").ok_or(FrameError::Invalid)?;
@@ -1003,7 +876,7 @@ impl Framer {
         if status < 100 {
             return Err(FrameError::Invalid);
         }
-        // Only CRLF ends a line: a bare CR or LF would be read differently by other parsers.
+
         let body = &head[..head.len() - 2];
         if body.iter().enumerate().any(|(i, &b)| (b == b'\n' && (i == 0 || body[i - 1] != b'\r')) || (b == b'\r' && body.get(i + 1) != Some(&b'\n'))) {
             return Err(FrameError::Invalid);
@@ -1029,15 +902,13 @@ impl Framer {
             if status == 101 {
                 return Err(FrameError::Invalid);
             }
-            // An interim response: its head counts, and the real one follows.
+
             self.interim += self.head.len();
             self.head.clear();
             return Ok(());
         }
         self.status = status;
-        // A redirect's Location: every value equal, UTF-8, and resolving to
-        // a canonical public https URL. It is followed only below the job's
-        // redirect limit; the last allowed hop is final either way.
+
         if let (Some(rule), true, Some(first)) = (&self.rule, REDIRECTS.contains(&status), locations.first()) {
             let resolved = if locations.iter().any(|l| l != first) {
                 Err(UrlError::Invalid)
@@ -1060,7 +931,7 @@ impl Framer {
             }
             let length = std::str::from_utf8(first).ok().and_then(|s| s.parse::<u64>().ok()).ok_or(FrameError::Invalid)?;
             self.declared = Some(length);
-            // Refused at the head, before any body byte is relayed.
+
             if length > self.max_entity as u64 {
                 return Err(FrameError::TooLarge);
             }
@@ -1094,7 +965,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Browser-policy values from the contract (B.2, B.3), shared by the tests.
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::{request, request_with_node};
@@ -1106,14 +976,12 @@ pub(crate) mod fixtures {
     pub const CLEARANCE: &str = "cf_clearance=abc.DEF-123_456; __cf_bm=x1y2";
     pub const CLEARANCE_SHA256: &str = "22c210c1e1510c5c642a8782afa10ebc1eee8d8bb91a7d1dedcec522a446aca7";
 
-    /// The B.2 `web_payload` for `url`.
     pub fn browser_payload(url: &str) -> Value {
         json!({"type":"web.fetch","proof_mode":"relay","proof_policy":"web-browser-v1","url":url,"max_redirects":5,"max_response_bytes":67108864,
             "headers":[{"name":"accept","value":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},{"name":"accept-language","value":"en-US,en;q=0.9"}],
             "node_headers":["user-agent","cookie"]})
     }
 
-    /// The contract's `browser_authorize` refusals, plus neighbours.
     pub(crate) fn browser_refusals() -> Vec<(String, Vec<u8>)> {
         let url = "https://example.com/";
         let headers = crate::webpolicy::validate_job(&browser_payload(url)).unwrap().headers;
@@ -1145,8 +1013,6 @@ pub(crate) mod fixtures {
         .collect()
     }
 
-    /// The `browser_authorize` refusals every implementation shares
-    /// (`api/web-vectors.json`), all for `https://example.com/`.
     pub(crate) fn shared_refusals() -> Vec<(String, Vec<u8>)> {
         let vectors: Value = serde_json::from_str(include_str!("../../api/web-vectors.json")).unwrap();
         vectors["browser_authorize"]
@@ -1196,7 +1062,7 @@ mod tests {
         assert_eq!(format!("{:x}", Sha256::digest(&with_cookie)), "c60f3dee15090ef6bd9b9b70695ed3f89884ae089850179e92a9be061e9160cb");
         assert_eq!(node(DARWIN_UA, Some(CLEARANCE)).cookie_sha256().as_deref(), Some(CLEARANCE_SHA256));
         assert_eq!(node(DARWIN_UA, None).cookie_sha256(), None);
-        // The job builds the same bytes, and only with the node's headers.
+
         assert_eq!(job.hop_request("https://example.com/", Some(&node(DARWIN_UA, Some(CLEARANCE)))).unwrap(), with_cookie);
         assert!(job.hop_request("https://example.com/", None).is_err());
         assert!(job.hop_request("https://example.com/", Some(&node(DARWIN_UA, Some("session=x")))).is_err());
@@ -1236,7 +1102,7 @@ mod tests {
         ] {
             assert!(!clearance_cookie(refused), "{refused} accepted");
         }
-        // Grammar and names are separate checks; a receipt's list needs both and must fit one header.
+
         let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert!(allowed_cookie_names(&names(&["cf_clearance", "__cf_bm"])) && allowed_cookie_names(&[]));
         assert!(!allowed_cookie_names(&names(&["cf_clearance", "session"])));
@@ -1268,7 +1134,7 @@ mod tests {
         for value in &refused {
             assert!(!pinned_user_agent(value), "{value} accepted");
         }
-        // A receipt may keep a UA from before a pin bump; it must still have the browser's shape.
+
         assert!(browser_user_agent(&refused[0]) && browser_user_agent(&refused[1]));
         assert!(refused[2..].iter().all(|value| !browser_user_agent(value)));
     }
@@ -1283,11 +1149,11 @@ mod tests {
                 assert_eq!(authorize(&job, url, &raw).unwrap(), Some(node(ua, cookie)), "{ua} {cookie:?}");
             }
         }
-        // A later hop is authorized for its own URL only.
+
         let next = "https://www.example.com/next?q=1";
         let raw = request_with_node(next, &job.headers, DARWIN_UA, Some(CLEARANCE));
         assert!(authorize(&job, next, &raw).is_ok() && authorize(&job, url, &raw).is_err());
-        // A relay job still takes exactly its request, and no node header.
+
         let relay = validate_job(&payload()).unwrap();
         assert_eq!(authorize(&relay, url, &request(url, &relay.headers)).unwrap(), None);
         let mut relay_with_cookie = request(url, &relay.headers);
@@ -1296,7 +1162,6 @@ mod tests {
         assert!(authorize(&relay, url, &relay_with_cookie).is_err());
     }
 
-    /// The browser vectors every implementation shares (`api/web-vectors.json`).
     #[test]
     fn shared_browser_vectors() {
         let vectors = vectors();
@@ -1312,7 +1177,7 @@ mod tests {
             assert_eq!(bytes, v["bytes"].as_str().unwrap().as_bytes());
             assert_eq!(format!("{:x}", Sha256::digest(&bytes)), v["sha256"].as_str().unwrap());
             assert_eq!(node(ua, cookie).cookie_sha256().as_deref(), v["cookie_sha256"].as_str());
-            // These are exactly what the verifier authorizes.
+
             let job = validate_job(&browser_payload(url)).unwrap();
             assert_eq!(authorize(&job, url, &bytes).unwrap(), Some(node(ua, cookie)));
         }
@@ -1342,7 +1207,7 @@ mod tests {
         let job = browser_job();
         for (case, raw) in browser_refusals() {
             let error = authorize(&job, "https://example.com/", &raw).expect_err(&case);
-            // Refusals never quote what the node sent.
+
             let text = format!("{error:#}");
             assert!(!text.contains("abc.DEF") && !text.contains("session=") && !text.contains("Mozilla"), "{case}: {text}");
         }
@@ -1354,7 +1219,7 @@ mod tests {
         assert_eq!((job.policy, job.max_redirects, job.max_response_bytes, job.headers.len()), (Policy::Browser, 5, PAGE_MAX, 2));
         assert_eq!((Policy::Browser.name(), Policy::Relay.name()), ("web-browser-v1", "web-relay-v1"));
         assert_eq!(validate_job(&payload()).unwrap().policy, Policy::Relay);
-        // The coordinator registers it as these exact bytes (B.2's request_sha256).
+
         assert_eq!(format!("{:x}", Sha256::digest(serde_json::to_vec(&browser_payload("https://example.com/")).unwrap())), "964f55b17be3ad0fb55ae96c3a1cdd36883b9a2f4833da2946c1eeefcdd62ba7");
         let mutations: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
             ("user agent header", Box::new(|p| p["headers"].as_array_mut().unwrap().insert(0, json!({"name":"user-agent","value":DARWIN_UA})))),
@@ -1379,7 +1244,7 @@ mod tests {
             mutate(&mut p);
             assert!(validate_job(&p).is_err(), "{name} accepted");
         }
-        // A relay job takes no node headers at all, not even null or empty.
+
         for node_headers in [json!(["user-agent","cookie"]), json!([]), Value::Null] {
             let mut p = payload();
             p["node_headers"] = node_headers.clone();
@@ -1479,7 +1344,7 @@ mod tests {
         minimal["headers"] = json!([]);
         minimal["max_redirects"] = 0.into();
         assert!(validate_job(&minimal).is_ok());
-        // The relay payload of the node contract (api/fixtures/lease-web.json) hashes to its request_sha256.
+
         assert_eq!(format!("{:x}", Sha256::digest(serde_json::to_vec(&payload()).unwrap())), "d4362de8c9e08295b9a777f758e8f9833a4257b30b689c391d609c0e4a7c610c");
         let mutations: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
             ("type", Box::new(|p| p["type"] = "x.read".into())),
@@ -1517,7 +1382,6 @@ mod tests {
         }
     }
 
-    /// Frames a whole response and returns it with its entity.
     fn frame(response: &[u8], max: usize) -> Result<(Response, Vec<u8>), FrameError> {
         let mut framer = Framer::new(max);
         if !framer.push(response)? {
@@ -1540,10 +1404,10 @@ mod tests {
             assert!(framer.take_entity().is_empty());
             assert_eq!(framer.finish().body_bytes, 0);
         }
-        // Without a hop rule nothing is resolved or followed.
+
         let (r, _) = frame(b"HTTP/1.1 301 Moved\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n", 1 << 20).unwrap();
         assert_eq!((r.framing, r.location, r.followable), (Framing::ContentLength, None, false));
-        // Conflicting lengths are refused, whether on one line or several.
+
         for head in [&b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"[..], b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0x5\r\n\r\n"] {
             assert_eq!(Framer::new(1 << 20).push(head).err(), Some(FrameError::Invalid));
         }
@@ -1564,7 +1428,7 @@ mod tests {
             let r = framer.finish();
             assert_eq!((body.as_slice(), r.received, r.response_sha256, r.body_sha256), (whole_body.as_slice(), whole.received, whole.response_sha256, whole.body_sha256));
         }
-        // Byte by byte as well.
+
         let mut framer = Framer::new(1 << 20);
         let mut body = Vec::new();
         for byte in response {
@@ -1606,7 +1470,7 @@ mod tests {
             let r = framer.finish();
             assert_eq!((body.as_slice(), r.framing, r.body_bytes), (&b"partial page"[..], Framing::Close, 12));
         }
-        // A close_notify ends nothing that has its own length.
+
         let mut framer = Framer::new(1 << 20);
         framer.push(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort").unwrap();
         assert_eq!(framer.close_notify(), Err(FrameError::Closed));
@@ -1621,19 +1485,19 @@ mod tests {
         let mut big = b"HTTP/1.1 200 OK\r\n".to_vec();
         big.extend(b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n".repeat(1200));
         assert_eq!(Framer::new(1 << 20).push(&big).err(), Some(FrameError::Invalid));
-        // The limit also covers interim heads.
+
         let mut interim = b"HTTP/1.1 103 Early Hints\r\n".to_vec();
         interim.extend(b"Link: </aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa>\r\n".repeat(1000));
         interim.extend(b"\r\nHTTP/1.1 200 OK\r\nX: ");
         interim.extend([b'a'; 4000]);
         assert_eq!(Framer::new(1 << 20).push(&interim).err(), Some(FrameError::Invalid));
-        // A head of exactly the limit is fine.
+
         let mut exact = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
         exact.resize(MAX_HEAD - 4 - 19, b'a');
         exact.extend(b"\r\nContent-Length: 0\r\n\r\n");
         assert_eq!(exact.len(), MAX_HEAD);
         assert!(Framer::new(1 << 20).push(&exact).unwrap());
-        // The ceiling is on entity bytes: heads and framing do not count.
+
         let body = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
         assert!(!Framer::new(100).push(body).unwrap());
         let mut framer = Framer::new(99);
@@ -1646,7 +1510,7 @@ mod tests {
         let mut framer = Framer::new(39);
         framer.push(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
         assert_eq!(framer.push(&[b'a'; 50]).err(), Some(FrameError::TooLarge));
-        // Counting stops at the first byte over the ceiling.
+
         assert_eq!(framer.counts(), Counts { received: 19 + 40, entity: 40, declared: None });
     }
 
@@ -1665,14 +1529,11 @@ mod tests {
         ] {
             assert_eq!(Framer::new(1 << 20).push(head).err(), Some(FrameError::Invalid), "{}", String::from_utf8_lossy(head));
         }
-        // Non-standard statuses and binary bodies are fine.
+
         let (r, body) = frame(b"HTTP/1.1 999 Request denied\r\nContent-Length: 3\r\n\r\n\xff\x00\xfe", 1 << 20).unwrap();
         assert_eq!((r.status, body.as_slice()), (999, &b"\xff\x00\xfe"[..]));
     }
 
-    /// A response's entity streamed through a framer in `chunk`-byte
-    /// pushes, discarding what it hands out; returns the response, how many
-    /// entity bytes it handed out and their SHA-256.
     fn stream(framer: &mut Framer, parts: impl IntoIterator<Item = Vec<u8>>) -> Result<(usize, [u8; 32]), FrameError> {
         let (mut handed, mut hash) = (0, Sha256::new());
         for part in parts {
@@ -1686,7 +1547,6 @@ mod tests {
         Ok((handed, hash.finalize().into()))
     }
 
-    /// `PAGE_MAX + extra` entity bytes in chunks of `size`, as a chunked response.
     fn chunked_page(size: usize, extra: usize) -> impl Iterator<Item = Vec<u8>> {
         let total = PAGE_MAX + extra;
         let head = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
@@ -1718,7 +1578,7 @@ mod tests {
         let counts = framer.counts();
         assert_eq!((counts.entity, counts.declared), (PAGE_MAX + 1, None));
         assert!(counts.received > PAGE_MAX + 1);
-        // Content-Length: exactly the ceiling streams; one more is refused at the head.
+
         let head = |n: usize| format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n").into_bytes();
         let mut framer = Framer::new(PAGE_MAX);
         let (handed, _) = stream(&mut framer, [head(PAGE_MAX), vec![b'x'; PAGE_MAX]]).unwrap();
@@ -1726,13 +1586,12 @@ mod tests {
         let mut framer = Framer::new(PAGE_MAX);
         assert_eq!(framer.push(&head(PAGE_MAX + 1)).err(), Some(FrameError::TooLarge));
         assert_eq!(framer.counts(), Counts { received: head(PAGE_MAX + 1).len(), entity: 0, declared: Some(PAGE_MAX as u64 + 1) });
-        // Close-delimited: counting stops one byte over.
+
         let mut framer = Framer::new(PAGE_MAX);
         let close = b"HTTP/1.0 200 OK\r\n\r\n".to_vec();
         assert_eq!(stream(&mut framer, [close.clone(), vec![b'y'; PAGE_MAX + 100]]).err(), Some(FrameError::TooLarge));
         assert_eq!(framer.counts(), Counts { received: close.len() + PAGE_MAX + 1, entity: PAGE_MAX + 1, declared: None });
-        // Framing beyond max_wire is too large even when the entity is not:
-        // one-byte chunks cost six wire bytes each.
+
         let mut framer = Framer::new(1 << 20);
         let tiny: Vec<Vec<u8>> = std::iter::once(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()).chain(std::iter::repeat_n(b"1\r\na\r\n".to_vec(), 400_000)).collect();
         assert_eq!(stream(&mut framer, tiny).err(), Some(FrameError::TooLarge));
@@ -1749,14 +1608,14 @@ mod tests {
             let body = framer.take_entity();
             (framer.finish(), body)
         };
-        // A followable redirect: its body is hashed and counted, never handed out.
+
         let (r, body) = run(b"HTTP/1.1 302 Found\r\nLocation: /next?x=1\r\nContent-Length: 5\r\n\r\nmoved", true);
         assert_eq!((r.location.as_deref(), r.location_refused, r.followable, body.len(), r.body_bytes), (Some("https://example.com/next?x=1"), None, true, 0, 5));
         assert_eq!(r.body_sha256, <[u8; 32]>::from(Sha256::digest(b"moved")));
-        // The same redirect on the last allowed hop is final and keeps its body.
+
         let (r, body) = run(b"HTTP/1.1 302 Found\r\nLocation: /next?x=1\r\nContent-Length: 5\r\n\r\nmoved", false);
         assert_eq!((r.location.as_deref(), r.followable, body.as_slice()), (Some("https://example.com/next?x=1"), false, &b"moved"[..]));
-        // A refused Location, and conflicting ones, are final with their reason and body.
+
         for (head, reason) in [
             (&b"HTTP/1.1 301 Moved\r\nLocation: http://example.com/\r\nContent-Length: 4\r\n\r\nbody"[..], "insecure"),
             (b"HTTP/1.1 307 Temporary\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 4\r\n\r\nbody", "invalid"),
@@ -1766,14 +1625,14 @@ mod tests {
             let (r, body) = run(head, true);
             assert_eq!((r.location.as_deref(), r.location_refused, r.followable, body.as_slice()), (None, Some(reason), false, &b"body"[..]), "{reason}");
         }
-        // Equal repeated Locations are one; a 3xx outside the five, or without a Location, is final.
+
         let (r, _) = run(b"HTTP/1.1 301 Moved\r\nLocation: /n\r\nLocation: /n\r\nContent-Length: 0\r\n\r\n", true);
         assert!(r.followable);
         for head in [&b"HTTP/1.1 300 Multiple\r\nLocation: /n\r\nContent-Length: 1\r\n\r\nx"[..], b"HTTP/1.1 302 Found\r\nContent-Length: 1\r\n\r\nx"] {
             let (r, body) = run(head, true);
             assert_eq!((r.location, r.location_refused, r.followable, body.as_slice()), (None, None, false, &b"x"[..]));
         }
-        // An interim head's Location decides nothing.
+
         let (r, body) = run(b"HTTP/1.1 103 Early\r\nLocation: /n\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true);
         assert_eq!((r.status, r.followable, r.location, body.as_slice()), (200, false, None, &b"ok"[..]));
     }

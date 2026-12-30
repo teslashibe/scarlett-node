@@ -12,22 +12,15 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 )
 
-// The download manifest (https://network.scarlett.ai/downloads/manifest.json,
-// schemaVersion 1). Only the fields the updater uses are read; the publisher
-// validates the rest. Every URL is derived from the version and a fixed file
-// name, so a manifest can never point a client at another path or origin.
-
 const (
-	// MaxManifestBytes bounds the manifest read; the publisher allows 16 KiB.
 	MaxManifestBytes = 64 << 10
-	// MaxArtifactBytes bounds any download.
+
 	MaxArtifactBytes = 1 << 30
-	// ChangelogURL is the public node changelog; entries are #v<version>.
+
 	ChangelogURL = "https://network.scarlett.ai/changelog/"
 	releaseURL   = "https://github.com/teslashibe/scarlett-node/releases/tag/v"
 )
 
-// Desktop and headless platforms this updater knows.
 var (
 	desktopExtensions = map[string]string{"darwin-arm64": ".dmg", "darwin-amd64": ".dmg", "windows-amd64": ".exe"}
 	headlessPlatforms = map[string]bool{"linux-amd64": true, "darwin-arm64": true, "darwin-amd64": true}
@@ -36,12 +29,10 @@ var (
 	isoDate           = regexp.MustCompile(`^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$`)
 )
 
-// Platform is this process's platform name, such as darwin-arm64.
 func Platform() string {
 	return runtime.GOOS + "-" + runtime.GOARCH
 }
 
-// Notes are one release's short public notes.
 type Notes struct {
 	Title      string   `json:"title"`
 	Date       string   `json:"date"`
@@ -50,10 +41,8 @@ type Notes struct {
 	Release    string   `json:"release"`
 }
 
-// ChangelogFor is the public changelog entry for a version.
 func ChangelogFor(version string) string { return ChangelogURL + "#v" + version }
 
-// ReleaseFor is the GitHub release page for a version.
 func ReleaseFor(version string) string { return releaseURL + version }
 
 func plainText(s string, max int) bool {
@@ -68,7 +57,6 @@ func plainText(s string, max int) bool {
 	return true
 }
 
-// Valid reports whether notes follow release-notes/README.md for version.
 func (n *Notes) Valid(version string) bool {
 	if n == nil || !plainText(n.Title, 80) || !isoDate.MatchString(n.Date) || len(n.Highlights) < 1 || len(n.Highlights) > 3 {
 		return false
@@ -81,11 +69,10 @@ func (n *Notes) Valid(version string) bool {
 	return n.Changelog == ChangelogFor(version) && n.Release == ReleaseFor(version)
 }
 
-// Target is one verified-to-be artifact to download.
 type Target struct {
 	Version   string `json:"version"`
 	Platform  string `json:"platform"`
-	Kind      string `json:"kind"` // desktop or headless
+	Kind      string `json:"kind"`
 	Filename  string `json:"filename"`
 	Path      string `json:"path"`
 	Bytes     int64  `json:"bytes"`
@@ -93,15 +80,14 @@ type Target struct {
 	Signature string `json:"-"`
 }
 
-// Manifest is the validated subset of the download manifest.
 type Manifest struct {
 	Version string
 	Notes   *Notes
-	// KeyID names the primary signing key, when the release carries updates.
+
 	KeyID    string
 	desktop  map[string]Target
 	headless map[string]Target
-	// installers are the published desktop installers, signed or not.
+
 	installers map[string]Target
 }
 
@@ -133,12 +119,10 @@ type rawManifest struct {
 	} `json:"updates"`
 }
 
-// DesktopFilename is the published installer name for a version and platform.
 func DesktopFilename(version, platform string) string {
 	return "Scarlett-Node-" + version + "-" + platform + desktopExtensions[platform]
 }
 
-// HeadlessFilename is the published bundle name for a version and platform.
 func HeadlessFilename(version, platform string) string {
 	return "scarlett-node-" + version + "-" + platform + ".tar.gz"
 }
@@ -151,8 +135,6 @@ func validFile(t Target) bool {
 	return t.Bytes > 0 && t.Bytes <= MaxArtifactBytes && sha256Hex.MatchString(t.SHA256) && t.Path == versionedPath(t.Version, t.Filename)
 }
 
-// ParseManifest validates the fields the updater relies on. Notes that break
-// the rules are dropped rather than failing the release.
 func ParseManifest(raw []byte) (*Manifest, error) {
 	if len(raw) > MaxManifestBytes {
 		return nil, errors.New("manifest too large")
@@ -204,7 +186,6 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 	return out, nil
 }
 
-// Desktop returns the signed desktop installer for platform.
 func (m *Manifest) Desktop(platform string) (Target, error) {
 	t, ok := m.desktop[platform]
 	if !ok {
@@ -213,8 +194,6 @@ func (m *Manifest) Desktop(platform string) (Target, error) {
 	return t, nil
 }
 
-// Installer returns a published desktop installer, signed for the updater or
-// not; rollback sources use it with OS signature verification.
 func (m *Manifest) Installer(platform string) (Target, bool) {
 	t, ok := m.installers[platform]
 	if s, signed := m.desktop[platform]; signed {
@@ -223,7 +202,6 @@ func (m *Manifest) Installer(platform string) (Target, bool) {
 	return t, ok
 }
 
-// Headless returns the signed headless bundle for platform.
 func (m *Manifest) Headless(platform string) (Target, error) {
 	t, ok := m.headless[platform]
 	if !ok {

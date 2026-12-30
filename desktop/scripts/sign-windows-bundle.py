@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import signing_identities  # noqa: E402
+import signing_identities
 
 SCRIPTS = Path(__file__).resolve().parent
 SCHEMES = ('self-signed-stable', 'authenticode')
@@ -56,7 +56,7 @@ def verify_inputs(root):
     metadata = json.loads(path.read_text())
     if metadata.get('schemaVersion') != 1 or metadata.get('target') != TARGET or metadata.get('releaseSigning'):
         raise ValueError('Expected an unsigned native Windows component manifest')
-    if [metadata.get(k) for k in ('codexVersion', 'claudeVersion', 'modelApiVersion')] != ['0.159.2', '2.1.286', '0.1.32']:
+    if [metadata.get(k) for k in ('claudeVersion', 'modelApiVersion')] != ['2.1.286', '0.1.32']:
         raise ValueError('Expected the reviewed provider and model API versions')
     entries = metadata['files']
     expected = {p.relative_to(runtime).as_posix() for p in runtime.rglob('*') if p.is_file() and p != path}
@@ -131,8 +131,6 @@ def signing_config(script):
 
 @contextmanager
 def nsis_signing_environment(root, env):
-    # NSIS 3.11 uses GetTempPath/GetTempFileName("nst") for its uninstaller.
-    # Own a fresh directory inside the prepared build, only for this child.
     directory = root / 'target/release/nsis-signing-temp'
     parent = regular(root / 'target/release/scarlett-node-desktop.exe').parent
     if len(str(directory)) > 246:
@@ -153,9 +151,6 @@ def nsis_signing_environment(root, env):
         shutil.rmtree(directory)
 
 
-# Failure output is diagnosable without disclosing secrets or local paths: only
-# our own literal strings, operation names, exit codes, line numbers, HRESULTs
-# and exception class names are ever printed.
 POWERSHELL_REASON_SOURCES = ('sign-windows-file.ps1', 'check-windows-signatures.ps1', 'import-windows-identity.ps1',
                              'check-windows-install.ps1')
 PYTHON_REASON_SOURCES = ('sign-windows-bundle.py', 'signing_identities.py')
@@ -335,13 +330,10 @@ def failure_reason(error):
 
 
 def progress(message):
-    # Fixed milestones; the CI log timestamps show how far a run got.
     print(message, flush=True)
 
 
 def check_prepared_payload(desktop, root, env):
-    # The established checker expects installed names, not target-suffixed
-    # build inputs. Copy only the three sidecars into disposable staging.
     with tempfile.TemporaryDirectory(prefix='scarlett-signing-payload-') as folder:
         staged = Path(folder)
         for name in SIDECARS:
@@ -364,7 +356,6 @@ def main():
     identities = signing_identities.load()
     scheme, publisher, certificate, timestamp = release_identity(os.environ, identities)
     progress('Pinned publisher identity and signing scheme accepted')
-    # Children (the Tauri callback and the checker) receive the validated pins.
     env = dict(os.environ, SCARLETT_WINDOWS_SIGNING_ROOT=str(root), SCARLETT_SIGNING_SCHEME=scheme,
                SCARLETT_WINDOWS_PUBLISHER_THUMBPRINT=publisher, SCARLETT_WINDOWS_CERT_SHA256=certificate,
                SCARLETT_WINDOWS_TIMESTAMP_URL=timestamp)
@@ -399,8 +390,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix='scarlett-windows-signing-') as folder:
         configuration = Path(folder) / 'signing.json'
         configuration.write_text(json.dumps(signing_config(signer)))
-        # Preserve signed bytes: Tauri's bundle-type patch otherwise invalidates
-        # the main executable signature. Its callback preserves valid signatures.
         with nsis_signing_environment(root, env) as packaging_env:
             run('NSIS packaging and callback signing',
                 ['node.exe', str(cli), 'bundle', '--ci', '--bundles', 'nsis', '--no-binary-patching',
@@ -459,7 +448,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except Exception as error:  # noqa: BLE001 - every failure gets the fixed summary and a safe reason
+    except Exception as error:
         print('Windows release signing failed; artifact is not approved for publication', file=sys.stderr)
         print('Reason: ' + failure_reason(error), file=sys.stderr)
         raise SystemExit(1) from None

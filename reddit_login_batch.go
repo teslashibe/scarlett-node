@@ -23,7 +23,7 @@ const (
 	redditBatchStateChallenge = "challenge"
 	redditBatchStateSuccess   = "success"
 	redditBatchStateFailed    = "failed"
-	maxRedditBatchAccounts    = maxRedditProviderAccounts // 100
+	maxRedditBatchAccounts    = maxRedditProviderAccounts
 	maxRedditBatchBytes       = 65536
 )
 
@@ -37,9 +37,6 @@ type redditBatchAccount struct {
 	ExpiresAt   time.Time `json:"expires_at,omitempty"`
 }
 
-// redditLoginBatchState persists only non-secret selection and per-account
-// progress in private node-owned storage. Passwords, cookies, tokens and proxy
-// URLs are never written to disk or returned to callers.
 type redditLoginBatchState struct {
 	Version   int                  `json:"version"`
 	IDs       []string             `json:"ids"`
@@ -49,7 +46,7 @@ type redditLoginBatchState struct {
 }
 
 type redditBatchMessage struct {
-	Action      string   `json:"action"` // start, resume, step, continue, harvest, status, cancel, clear
+	Action      string   `json:"action"`
 	IDs         []string `json:"ids,omitempty"`
 	ID          string   `json:"id,omitempty"`
 	Username    string   `json:"username,omitempty"`
@@ -62,7 +59,7 @@ func (redditBatchMessage) String() string     { return "reddit login batch reque
 func (m redditBatchMessage) GoString() string { return m.String() }
 
 type redditBatchResponse struct {
-	Status    string               `json:"status"` // idle, active, challenge, completed, cancelled, error
+	Status    string               `json:"status"`
 	Code      string               `json:"code,omitempty"`
 	CurrentID string               `json:"current_id,omitempty"`
 	Accounts  []redditBatchAccount `json:"accounts"`
@@ -144,8 +141,6 @@ func firstIncompleteBatchIndex(accounts []redditBatchAccount) int {
 	return -1
 }
 
-// redditLoginBatchController runs selected Reddit account logins strictly one
-// at a time on top of redditLoginOperation, with no parallel worker path.
 type redditLoginBatchController struct {
 	dir     string
 	backend redditLoginBackend
@@ -191,7 +186,7 @@ func (c *redditLoginBatchController) syncExistingSessions(s *redditLoginBatchSta
 	}
 	for i := range s.Accounts {
 		if username, ok := existing[s.Accounts[i].ID]; ok {
-			// Existing sessions are always preserved and never bulk-overwritten.
+
 			s.Accounts[i].State = redditBatchStateSuccess
 			if username != "" {
 				s.Accounts[i].Username = username
@@ -277,8 +272,7 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 			return redditBatchResponse{Status: "cancelled", Accounts: []redditBatchAccount{}}
 		}
 		c.syncExistingSessions(&s)
-		// Clear live challenge token since the browser hold was closed,
-		// keeping the account incomplete so resume picks it up again.
+
 		for i := range s.Accounts {
 			if s.Accounts[i].State == redditBatchStateChallenge {
 				s.Accounts[i].State = redditBatchStatePending
@@ -300,8 +294,7 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 		if err != nil {
 			return fail("private_storage_unavailable")
 		}
-		// Idempotent start: if the same selection already exists, resume it
-		// without duplicating work or resetting completed IDs.
+
 		if ok && slices.Equal(existing.IDs, m.IDs) {
 			c.syncExistingSessions(&existing)
 			existing.UpdatedAt = c.now().UTC()
@@ -345,10 +338,7 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 			_ = saveRedditBatchState(c.dir, s)
 			return c.responseFromState(s, "completed")
 		}
-		// If a restart left a stale challenge with no active browser in this
-		// process, harvest using the explicit or stored expected username. If
-		// no expected username was stored, return the state with the stale
-		// challenge cleared so the UI shows the step form instead of a dead end.
+
 		if s.Accounts[idx].State == redditBatchStateChallenge && c.active == nil {
 			expected := normalizeExpectedRedditUsername(m.Username)
 			if expected == "" {
@@ -386,15 +376,14 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 			return c.responseFromState(s, "completed")
 		}
 		target := s.Accounts[idx].ID
-		// Enforce strict sequential ordering: refuse any out-of-order ID.
+
 		if m.ID != "" && m.ID != target {
 			return fail("invalid_input")
 		}
 		if !validRedditUsername(normalizeExpectedRedditUsername(m.Username)) {
 			return fail("invalid_input")
 		}
-		// Do not start a second browser while the current account is paused on
-		// a live challenge; caller must continue or cancel it first.
+
 		if c.active != nil && c.active.pending != nil {
 			return c.responseFromState(s, "challenge")
 		}
@@ -426,10 +415,7 @@ func (c *redditLoginBatchController) handle(ctx context.Context, m redditBatchMe
 			return fail("invalid_input")
 		}
 		if c.active == nil || c.active.pending == nil {
-			// Process restarted while paused on challenge: harvest the persistent
-			// profile using the explicit or stored expected username. If none is
-			// stored, reset to pending and return restart_login with the accounts
-			// list so the UI shows the step form.
+
 			expected := normalizeExpectedRedditUsername(m.Username)
 			if expected == "" {
 				expected = normalizeExpectedRedditUsername(s.Accounts[idx].Username)

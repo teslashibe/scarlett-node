@@ -40,9 +40,6 @@ func caFile(t *testing.T, server *httptest.Server) string {
 	return path
 }
 
-// Every coordinator client has its own transport with HTTP/2 pings after 10
-// seconds without a frame and a 5-second ping timeout, with or without an
-// operator CA, and a reset keeps them on the fresh copy.
 func TestCoordinatorTransportChecksHTTP2Health(t *testing.T) {
 	c := New("https://coordinator.example", "cred")
 	first := coordinatorBase(t, c)
@@ -64,9 +61,6 @@ func TestCoordinatorTransportChecksHTTP2Health(t *testing.T) {
 	}
 }
 
-// Against an HTTP/2 coordinator the client multiplexes on one connection
-// until a reset, after which it dials a new one; the counters see both and
-// the round trip of an immediate answer.
 func TestCoordinatorClientSpeaksHTTP2AndReconnectsAfterReset(t *testing.T) {
 	var mu sync.Mutex
 	protos := map[int]bool{}
@@ -117,15 +111,12 @@ func TestCoordinatorClientSpeaksHTTP2AndReconnectsAfterReset(t *testing.T) {
 	opened = conns
 	mu.Unlock()
 	stats := c.Stats()
-	// A loopback answer can take less than one tick of Windows' clock, so
-	// its measured round trip may be exactly zero.
+
 	if opened != 2 || stats.Connections != 2 || stats.RTT < 0 || stats.RTT > 5*time.Second || stats.AvailabilityPosts != 3 || stats.Goodbyes != 1 || stats.Rejections != 0 {
 		t.Fatalf("after a reset: %d server connections, stats %+v", opened, stats)
 	}
 }
 
-// A request that gets no HTTP answer keeps its failure class, and only the
-// class: the error names no address.
 func TestTransportFailuresKeepTheirClass(t *testing.T) {
 	closed, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -135,7 +126,7 @@ func TestTransportFailuresKeepTheirClass(t *testing.T) {
 	closed.Close()
 	hang := make(chan struct{})
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Read the body to its end, so that the server sees the node hang up.
+
 		_, _ = io.Copy(io.Discard, r.Body)
 		select {
 		case <-hang:
@@ -206,10 +197,6 @@ func TestTransportFailuresKeepTheirClass(t *testing.T) {
 	}
 }
 
-// A coordinator that no longer serves this protocol holds the heartbeat and
-// answers 426 update_required with Scarlett-Node-Update-Required. Poll
-// reports the status and code, which is no rejected heartbeat, records the
-// release notice, and keeps the acknowledgements for the next heartbeat.
 func TestPollReportsUpdateRequired(t *testing.T) {
 	body, err := os.ReadFile("../../api/fixtures/error-update-required.json")
 	if err != nil {

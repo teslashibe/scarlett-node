@@ -14,8 +14,6 @@ import (
 	x "github.com/teslashibe/x-go"
 )
 
-// This opt-in test joins the actual Go adapter, HTTP envelope and real Chromium
-// recipe. Its fixture intercepts every browser request before X can be contacted.
 func TestBrowserLoginRuntimeContract(t *testing.T) {
 	node := os.Getenv("SCARLETT_TEST_X_LOGIN_NODE")
 	if node == "" {
@@ -27,7 +25,7 @@ func TestBrowserLoginRuntimeContract(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, node, "scripts/x-login-contract-fixture.mjs")
-	// Provider solver/proxy/runtime overrides never enter the synthetic process.
+
 	for _, key := range []string{"HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "SystemRoot", "PLAYWRIGHT_BROWSERS_PATH"} {
 		if value := os.Getenv(key); value != "" {
 			command.Env = append(command.Env, key+"="+value)
@@ -79,8 +77,7 @@ func TestBrowserLoginRuntimeContract(t *testing.T) {
 	if err != nil || invalid == nil || invalid.Challenge == nil || !invalid.DeadlineAt.Equal(first.DeadlineAt) || invalid.Attempts.Browser != 1 || invalid.Attempts.Credential != 1 || invalid.Attempts.Solver != 0 || !invalid.Attempts.Complete {
 		t.Fatalf("invalid code did not retain the original operation: %v", err)
 	}
-	// The fixture retains the old rejection while the valid response takes three
-	// seconds. An unchanged code field must not return a premature new challenge.
+
 	started := time.Now()
 	result, err := browser.Continue(ctx, operation, invalid.Challenge.ID, "123456")
 	if err != nil || result == nil || result.Session == nil || result.Challenge != nil || result.Session.AuthToken != "synthetic-auth_token" || result.Session.UserAgent == "" || result.Attempts.Browser != 1 || result.Attempts.Credential != 1 || result.Attempts.Solver != 0 || !result.Attempts.Complete || !result.DeadlineAt.Equal(first.DeadlineAt) {

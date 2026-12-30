@@ -12,25 +12,16 @@ import (
 	"golang.org/x/crypto/blake2b"
 )
 
-// Minisign signatures in the format `tauri signer sign` writes: base64 of the
-// minisign signature file. Only prehashed (BLAKE2b-512, "ED") signatures are
-// accepted; the trusted comment must be exactly
-// "timestamp:<n>\tfile:<name>\tversion:<v>", which binds the signature to one
-// file name and one release version.
-
 var (
 	errKey       = errors.New("invalid minisign public key")
 	errSignature = errors.New("invalid minisign signature")
 )
 
-// PublicKey is one Ed25519 minisign key.
 type PublicKey struct {
 	ID  [8]byte
 	Key ed25519.PublicKey
 }
 
-// KeyID is minisign's display form: the key number as a little-endian
-// integer in uppercase hex.
 func (k PublicKey) KeyID() string {
 	var id [8]byte
 	for i := range id {
@@ -39,8 +30,6 @@ func (k PublicKey) KeyID() string {
 	return strings.ToUpper(hex.EncodeToString(id[:]))
 }
 
-// ParsePublicKey accepts the bare minisign key line ("RWQ...") or the whole
-// base64-wrapped public key file that `tauri signer generate` writes.
 func ParsePublicKey(text string) (PublicKey, error) {
 	text = strings.TrimSpace(text)
 	if len(text) == 0 || len(text) > 1024 {
@@ -63,7 +52,6 @@ func ParsePublicKey(text string) (PublicKey, error) {
 	return key, nil
 }
 
-// Signature is a decoded minisign signature.
 type Signature struct {
 	KeyNum  [8]byte
 	Sig     []byte
@@ -81,7 +69,6 @@ func boxLines(text string) []string {
 	return strings.Split(text, "\n")
 }
 
-// ParseSignature decodes a Tauri .sig value.
 func ParseSignature(encoded string) (Signature, error) {
 	var s Signature
 	encoded = strings.TrimSpace(encoded)
@@ -122,15 +109,11 @@ func ParseSignature(encoded string) (Signature, error) {
 	return s, nil
 }
 
-// NewPrehash returns the BLAKE2b-512 hash a prehashed signature covers.
 func NewPrehash() hash.Hash {
 	h, _ := blake2b.New512(nil)
 	return h
 }
 
-// Verify checks the signature over prehash (BLAKE2b-512 of the file) with the
-// one trusted key whose ID it names, then the trusted comment's global
-// signature, then that the comment names exactly file and version.
 func (s Signature) Verify(keys []PublicKey, prehash []byte, file, version string) error {
 	for _, key := range keys {
 		if key.ID != s.KeyNum {

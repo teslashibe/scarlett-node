@@ -17,7 +17,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// stubBrowser is a browser tier that reports a fixed status.
 type stubBrowser struct {
 	mu     sync.Mutex
 	status worker.BrowserStatus
@@ -54,12 +53,11 @@ func browserEntry(t *testing.T, p *servicePool) (coordinator.ServiceHealth, coor
 func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 	worker.ResetRelayHaltForTests()
 	t.Cleanup(worker.ResetRelayHaltForTests)
-	p := poolFixture(t, "codex", "x_read", "web")
-	// Off by configuration: disabled, and the other kinds carry no browser.
+	p := poolFixture(t, "reddit_read", "x_read", "web")
 	if _, b := browserEntry(t, p); !reflect.DeepEqual(b, coordinator.BrowserHealth{State: "unavailable", Reason: "disabled"}) {
 		t.Fatalf("browser off: %+v", b)
 	}
-	for _, kind := range []string{"codex", "x_read"} {
+	for _, kind := range []string{"reddit_read", "x_read"} {
 		if healthKind(t, p, kind).Browser != nil {
 			t.Fatal("browser on", kind)
 		}
@@ -79,8 +77,7 @@ func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 			t.Fatal("browser slot while", reason)
 		}
 	}
-	// The reason set is closed: a helper's launch_failed marker, or anything
-	// else unknown, is reported as helper_failed.
+
 	for _, reason := range []string{"launch_failed", "", "disabled", "web_unavailable", "SECRET"} {
 		tier.set(worker.BrowserStatus{Reason: reason})
 		if _, b := browserEntry(t, p); b.Reason != "helper_failed" {
@@ -91,8 +88,7 @@ func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 	if h, b := browserEntry(t, p); !reflect.DeepEqual(b, coordinator.BrowserHealth{State: "ready", Capacity: 2, Version: "155.0.8059.39", KillBytes: 6 << 30}) || h.Capacity != 4 {
 		t.Fatalf("ready browser: %+v in %+v", b, h)
 	}
-	// A ready browser always says where it is killed; without that it is a
-	// broken helper.
+
 	noKill := readyBrowser(2)
 	noKill.KillBytes = 0
 	tier.set(noKill)
@@ -100,8 +96,7 @@ func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 		t.Fatalf("ready browser without kill_bytes: %+v", b)
 	}
 	tier.set(readyBrowser(2))
-	// The operator's solvers are reported by name, known names only, once
-	// each, and only while the browser is ready.
+
 	solving := readyBrowser(2)
 	solving.Solvers = []string{"2captcha", "capmonster", "anticaptcha", "capmonster", "KEY-0123456789"}
 	tier.set(solving)
@@ -114,7 +109,7 @@ func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 		t.Fatalf("solvers on an unavailable browser: %+v", b)
 	}
 	tier.set(readyBrowser(2))
-	// A browser lease holds a browser slot inside its web slot.
+
 	first, ok := p.acquireAccount("web", "browser")
 	second, ok2 := p.acquireAccount("web", "browser")
 	if !ok || !ok2 {
@@ -139,7 +134,7 @@ func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 	if h, b := browserEntry(t, p); h.InFlight != 0 || b.InFlight != 0 || h.State != "ready" {
 		t.Fatalf("released: %+v %+v", h, b)
 	}
-	// Capacity never exceeds web's, nor 16.
+
 	tier.set(readyBrowser(9))
 	if _, b := browserEntry(t, p); b.Capacity != 4 {
 		t.Fatalf("browser capacity above web's 4: %+v", b)
@@ -160,7 +155,7 @@ func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 	if _, b := browserEntry(t, p); b.Reason != "helper_failed" {
 		t.Fatalf("ready without a version: %+v", b)
 	}
-	// Web itself unavailable: the browser says so too.
+
 	tier.set(readyBrowser(2))
 	worker.HaltRelay("test")
 	if h, b := browserEntry(t, p); h.State != "unreachable" || !reflect.DeepEqual(b, coordinator.BrowserHealth{State: "unavailable", Reason: "web_unavailable"}) {
@@ -171,10 +166,6 @@ func TestWebBrowserReadinessInsideWebCapacity(t *testing.T) {
 	}
 }
 
-// A cloud supplier's browser: 16 slots inside 24 web slots. 16 browser
-// leases run at once, a 17th is refused while relay work fills web's other 8
-// slots, and a released slot takes the next lease. A browser whose tier
-// reports more than web is held to web's capacity and never overcommits it.
 func TestWebBrowserSixteenSlotsInsideWebCapacity(t *testing.T) {
 	worker.ResetRelayHaltForTests()
 	t.Cleanup(worker.ResetRelayHaltForTests)
@@ -213,7 +204,7 @@ func TestWebBrowserSixteenSlotsInsideWebCapacity(t *testing.T) {
 	if h, b := browserEntry(t, p); h.InFlight != 24 || b.InFlight != 16 || b.Capacity != 16 {
 		t.Fatalf("full: web %+v, browser %+v", h, b)
 	}
-	// Release one browser page: the next browser lease takes its slot.
+
 	p.finishAccount(browsers[0], "")
 	if _, b := browserEntry(t, p); b.InFlight != 15 {
 		t.Fatalf("released: %+v", b)
@@ -232,7 +223,7 @@ func TestWebBrowserSixteenSlotsInsideWebCapacity(t *testing.T) {
 	if h, b := browserEntry(t, p); h.InFlight != 0 || b.InFlight != 0 {
 		t.Fatalf("drained: %+v %+v", h, b)
 	}
-	// Overcommit: a 16-slot tier inside web 12 advertises and takes 12.
+
 	p.config.WebConcurrency = 12
 	p.entries["web"].capacity = 12
 	if _, b := browserEntry(t, p); b.Capacity != 12 {
@@ -255,10 +246,7 @@ func TestWebBrowserSixteenSlotsInsideWebCapacity(t *testing.T) {
 	for _, l := range twelve {
 		p.finishAccount(l, "")
 	}
-	// Web lowered under browser pages already running (the adaptive limit):
-	// running pages keep their slots, so web and the browser inside it read
-	// 8 of 8 rather than more in flight than slots, and nothing more is
-	// admitted until they drain under the new limit.
+
 	p.config.WebConcurrency = 16
 	p.entries["web"].capacity = 16
 	var held []*accountLease
@@ -279,7 +267,7 @@ func TestWebBrowserSixteenSlotsInsideWebCapacity(t *testing.T) {
 	for _, l := range held {
 		p.finishAccount(l, "")
 	}
-	// Compatibility: a 4-slot browser inside web 4.
+
 	p.config.WebConcurrency = 4
 	p.entries["web"].capacity = 4
 	tier.set(readyBrowser(4))
@@ -288,9 +276,6 @@ func TestWebBrowserSixteenSlotsInsideWebCapacity(t *testing.T) {
 	}
 }
 
-// Every browser entry the node can send satisfies the spec: required on an
-// enabled web entry and nowhere else, a closed reason exactly when
-// unavailable, capacity within 1-16 and web's capacity, in-flight within it.
 func TestWebBrowserHeartbeatMatchesTheSpec(t *testing.T) {
 	worker.ResetRelayHaltForTests()
 	t.Cleanup(worker.ResetRelayHaltForTests)
@@ -308,13 +293,13 @@ func TestWebBrowserHeartbeatMatchesTheSpec(t *testing.T) {
 	for _, r := range properties["reason"].(map[any]any)["enum"].([]any) {
 		reasons = append(reasons, r.(string))
 	}
-	// The spec's ceiling is the node's: 16 slots, 16 in flight.
+
 	for _, field := range []string{"capacity", "in_flight"} {
 		if max, _ := properties[field].(map[any]any)["maximum"].(int); max != config.MaxWebBrowserConcurrency {
 			t.Fatalf("BrowserHealth.%s maximum %v", field, properties[field].(map[any]any)["maximum"])
 		}
 	}
-	p := poolFixture(t, "codex", "x_read", "web")
+	p := poolFixture(t, "reddit_read", "x_read", "web")
 	tier := &stubBrowser{}
 	check := func(label string) {
 		t.Helper()
@@ -372,7 +357,7 @@ func TestWebBrowserHeartbeatMatchesTheSpec(t *testing.T) {
 	check("busy then failed")
 	p.finishAccount(held, "web_browser_failed")
 	check("released")
-	// A cloud supplier: 16 browser slots inside web 24, idle and full.
+
 	p.config.WebConcurrency = 24
 	p.entries["web"].capacity = 24
 	tier.set(readyBrowser(16))
@@ -393,7 +378,7 @@ func TestWebBrowserHeartbeatMatchesTheSpec(t *testing.T) {
 	p.entries["web"].capacity = 4
 	worker.HaltRelay("test")
 	check("relay halted")
-	// The status file and the local status command carry the entry too.
+
 	worker.ResetRelayHaltForTests()
 	tier.set(readyBrowser(2))
 	status := runtimeStatus{Version: coordinator.Version, State: "running", NodeID: "synthetic-node", Services: p.health(), Release: coordinator.NodeRelease}

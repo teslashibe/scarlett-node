@@ -18,8 +18,6 @@ import (
 	x "github.com/teslashibe/x-go"
 )
 
-// All account tests authenticate through synthetic provider responses. Native
-// CLI coverage uses Codex registration or a rejected X session; it never calls X.
 func syntheticCLIIdentity(_ context.Context, session x.Session) (worker.VerifiedXIdentity, error) {
 	identity := worker.VerifiedXIdentity{ID: "123", Username: "fixture_user"}
 	if strings.Contains(session.AuthToken, "external") || strings.Contains(session.AuthToken, "distinct") {

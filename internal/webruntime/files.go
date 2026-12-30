@@ -15,8 +15,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// cleanRel reports whether p is a relative, slash-separated path that stays
-// inside its root: no empty, "." or ".." part, no backslash, colon or NUL.
 func cleanRel(p string) bool {
 	if p == "" || len(p) > 1024 || strings.ContainsAny(p, "\\:\x00") || path.IsAbs(p) {
 		return false
@@ -41,8 +39,6 @@ func hex64(s string) bool {
 	return true
 }
 
-// privateDir creates path and any missing parents as private directories, or
-// checks an existing one, as xloginruntime does.
 func privateDir(p string) error {
 	if _, err := os.Lstat(p); err == nil {
 		return localfs.CheckDir(p)
@@ -58,7 +54,6 @@ func privateDir(p string) error {
 	return localfs.CheckDir(p)
 }
 
-// stateDir checks or creates the node state directory itself.
 func stateDir(p string) error {
 	if !filepath.IsAbs(p) {
 		return errors.New("state directory must be absolute")
@@ -71,9 +66,6 @@ func stateDir(p string) error {
 	return localfs.CheckDir(p)
 }
 
-// removeTree deletes a tree written read-only by this package. Directories
-// and files are made writable first (Windows refuses to delete read-only
-// files); symlinks are removed, never followed.
 func removeTree(p string) error {
 	_ = filepath.WalkDir(p, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -92,7 +84,6 @@ func removeTree(p string) error {
 	return os.RemoveAll(p)
 }
 
-// wipeDir empties and recreates a private directory.
 func wipeDir(p string) error {
 	if err := removeTree(p); err != nil {
 		return err
@@ -137,7 +128,6 @@ func fileSHA256(p string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// randomHex is n random bytes as lowercase hex.
 func randomHex(n int) (string, error) {
 	raw := make([]byte, n)
 	if _, err := rand.Read(raw); err != nil {

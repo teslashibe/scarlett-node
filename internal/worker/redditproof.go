@@ -14,26 +14,18 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/process"
 )
 
-// RedditTransport proves each public Reddit GET with scarlett-prover. MPC mode
-// uses prove-reddit; Relay uses relay-reddit, where the verifier holds TLS keys
-// and the node contributes only its hidden session values. The optional Proxy
-// is the account's sticky HTTP CONNECT or SOCKS5 egress, sent on stdin only.
-// Token minting and non-JSON browser bootstrap pages use Base, normally the
-// same per-account egress transport. No other Reddit API call goes unproven.
 type RedditTransport struct {
 	Prover           string
 	Verifier         string
 	VerifierCA       string
 	PlaintextFixture bool
 	Token            string
-	Relay            bool
 	Base             http.RoundTripper
 	Proxy            *xProxyInput
 }
 
 var errUnprovenRedditCall = errors.New("only public Reddit reads can be proven")
 
-// redditRelayPolicy is the only keyed-relay proof this transport supports.
 const redditRelayPolicy = "reddit-relay-v1"
 
 func (t RedditTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -82,14 +74,9 @@ func (t RedditTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	command := "prove-reddit"
-	if t.Relay {
-		command = "relay-reddit"
-	}
-	cmd := exec.CommandContext(req.Context(), t.Prover, command)
+	cmd := exec.CommandContext(req.Context(), t.Prover, "relay-reddit")
 	cmd.Stdin = bytes.NewReader(input)
 	var stdout, stderr limitedBuffer
-	// Allow for base64 and metadata around the 5 MiB response.
 	stdout.max, stderr.max = 12<<20, 16<<10
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	observe, err := beginProofObservation(req.Context())
@@ -113,8 +100,6 @@ func (t RedditTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-// Browser session token exchange and ordinary HTML bootstrap stay outside the
-// public-read proof. API writes and unknown JSON reads never take this route.
 func redditBootstrap(req *http.Request) bool {
 	path := req.URL.EscapedPath()
 	if path == "/svc/shreddit/token" {
@@ -281,11 +266,6 @@ func exactlyOneQuery(req *http.Request, name string, nonempty bool) bool {
 	return ok && len(values) == 1 && (!nonempty || values[0] != "")
 }
 
-// deduplicateRedditCookies collapses multiple Cookie lines or duplicate cookie
-// names (for example when http.CookieJar appends a rotated session_tracker or
-// loid from an earlier page's Set-Cookie alongside the session's initial
-// Cookie header) into one Cookie header with each name appearing once, keeping
-// the latest value so secret_spans never sees duplicate secret cookies.
 func deduplicateRedditCookies(h http.Header) {
 	lines := h.Values("Cookie")
 	if len(lines) == 0 {

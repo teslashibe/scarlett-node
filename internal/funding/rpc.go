@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// Evidence describes test-USDC escrow only. Real revenue and paid eligibility
-// require the separately reviewed production payment contract.
 type Evidence struct {
 	Quote         Quote
 	FinalizedSlot uint64
@@ -30,8 +28,7 @@ func NewRPC(origin string, t Trust) (*Verifier, error) {
 	if e != nil || u.Host == "" || u.User != nil || u.Fragment != "" || t.Validate() != nil {
 		return nil, ErrInvalid
 	}
-	// HTTP is reserved for a literal loopback prototype validator. An endpoint
-	// selected in a lease never reaches this constructor.
+
 	ip := net.ParseIP(u.Hostname())
 	if u.Scheme != "https" && !(u.Scheme == "http" && ip != nil && ip.IsLoopback()) {
 		return nil, ErrInvalid
@@ -77,9 +74,6 @@ func (v *Verifier) call(ctx context.Context, method string, params any, result a
 	return nil
 }
 
-// Verify never submits a transaction or calls a provider. Each RPC exchange
-// occurs once, uses a reviewed local endpoint and has a combined three-second
-// deadline. A transport failure is not evidence that a job is funded.
 func (v *Verifier) Verify(ctx context.Context, raw, signature []byte, expected Expected, kind byte, now time.Time) (Evidence, error) {
 	started := time.Now()
 	if v == nil || v.http == nil {

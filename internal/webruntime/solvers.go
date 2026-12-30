@@ -10,32 +10,21 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// SolverProviders are the captcha-solver providers the helper's router knows.
 var SolverProviders = []string{"capmonster", "capsolver", "2captcha"}
 
-// Solvers is the operator's own captcha-solver accounts. The helper gets the
-// keys in WEB_SOLVER_CONFIG, takes the variable out of its environment before
-// the driver or the browser start, and sends each key only to its provider.
-// Keys are never logged, never in a result and never reported; String and
-// GoString redact the whole value.
 type Solvers struct {
-	// Keys maps a provider in SolverProviders to its key.
 	Keys map[string]string
-	// MaxSolvesPerFetch bounds paid solves on one page (1-4).
+
 	MaxSolvesPerFetch int
-	// MaxMicroUSDPerDay bounds the providers' estimated spend per UTC day.
-	// Once it is reached the helper gets no solver until the next day, and
-	// the heartbeat stops naming the providers.
+
 	MaxMicroUSDPerDay int64
-	// Experimental lets the router take challenge kinds its providers do not
-	// document as stable.
+
 	Experimental bool
 }
 
 func (Solvers) String() string   { return "web solvers [redacted]" }
 func (Solvers) GoString() string { return "webruntime.Solvers{}" }
 
-// Providers are the configured providers, in SolverProviders order.
 func (s *Solvers) Providers() []string {
 	if s == nil {
 		return nil
@@ -56,7 +45,6 @@ func (s *Solvers) valid() bool {
 	return true
 }
 
-// helperConfig is WEB_SOLVER_CONFIG: the keys and the router options.
 func (s *Solvers) helperConfig() string {
 	config := map[string]any{"max_solves_per_fetch": s.MaxSolvesPerFetch, "experimental": s.Experimental}
 	for _, name := range s.Providers() {
@@ -66,11 +54,8 @@ func (s *Solvers) helperConfig() string {
 	return string(raw)
 }
 
-// maxFetchMicroUSD bounds one fetch's reported spend: a fresh-context retry
-// can add a second helper pass of at most $10.
 const maxFetchMicroUSD = 20_000_000
 
-// spendFile keeps the day's solver spend across node restarts.
 const spendFile = "solver-spend.json"
 
 type spendRecord struct {
@@ -78,11 +63,8 @@ type spendRecord struct {
 	MicroUSD int64  `json:"micro_usd"`
 }
 
-// day is the UTC calendar day of t.
 func day(t time.Time) string { return t.UTC().Format("2006-01-02") }
 
-// spentLocked is today's recorded spend, read from the state file once.
-// Caller holds m.mu.
 func (m *Manager) spentLocked() int64 {
 	today := day(m.d.now())
 	if !m.spendLoaded {
@@ -101,16 +83,11 @@ func (m *Manager) spentLocked() int64 {
 	return m.spend.MicroUSD
 }
 
-// solverAllowedLocked reports whether the next fetch may use the operator's
-// solver: one is configured and today's spend is under the cap. Caller holds
-// m.mu.
 func (m *Manager) solverAllowedLocked() bool {
 	s := m.cfg.Solvers
 	return s.valid() && m.spentLocked() < s.MaxMicroUSDPerDay
 }
 
-// recordSpend adds a fetch's estimated solver spend to today's and keeps it
-// in the private state file. A failed write keeps the in-memory total.
 func (m *Manager) recordSpend(micro int64) {
 	if micro <= 0 {
 		return
@@ -132,8 +109,6 @@ func (m *Manager) recordSpend(micro int64) {
 	}
 }
 
-// solversMatch reports whether the providers a helper built are the
-// configured ones.
 func (m *Manager) solversMatch(built []string) bool {
 	want := slices.Clone(m.cfg.Solvers.Providers())
 	got := slices.Clone(built)
@@ -142,7 +117,6 @@ func (m *Manager) solversMatch(built []string) bool {
 	return slices.Equal(want, got)
 }
 
-// solverEnv is the helper's WEB_SOLVER_CONFIG entry, or nothing.
 func (m *Manager) solverEnv() []string {
 	if !m.cfg.Solvers.valid() {
 		return nil

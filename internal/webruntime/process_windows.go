@@ -9,18 +9,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// proc is the helper inside a private Job object: every descendant is in it,
-// closing the last handle kills them all, and its memory limit is only a
-// commit-charge backstop (recycle and kill use the working set).
 type proc struct {
 	cmd  *exec.Cmd
 	job  windows.Handle
 	done <-chan struct{}
 }
 
-// startProcess follows internal/process.Run: started suspended so nothing
-// runs before the Job holds it, no window, below-normal priority (inherited
-// by Python, the driver and Chrome), then resumed.
 func startProcess(cmd *exec.Cmd, jobMemory uint64) (*proc, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -99,7 +93,6 @@ func (p *proc) snapshot() []procInfo {
 	return tree
 }
 
-// kill terminates every process in the Job.
 func (p *proc) kill(_ []procInfo) { _ = windows.TerminateJobObject(p.job, 1) }
 
 func (p *proc) release() { windows.CloseHandle(p.job) }

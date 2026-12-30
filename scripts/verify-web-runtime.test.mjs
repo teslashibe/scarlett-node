@@ -34,7 +34,6 @@ function tar(entries) {
  return Buffer.concat(parts);
 }
 
-// A synthetic packaged runtime shaped like prepare-web-runtime.mjs output.
 function fixture({platform = 'linux-amd64', mutate, order} = {}) {
  const dir = mkdtempSync(join(tmpdir(), 'scarlett-web-runtime-test-'));
  const site = platform.startsWith('windows-') ? 'python/Lib/site-packages' : 'python/lib/python3.13/site-packages';

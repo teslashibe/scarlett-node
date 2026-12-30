@@ -19,8 +19,6 @@ type helperDiagnostics struct {
 	Spans      []helperSpan `json:"spans"`
 }
 
-// AddHelper accepts only optional operational fields from a helper. Offsets
-// retain their helper-local origin and are never aligned to the node clock.
 func AddHelper(ctx context.Context, exchange int, raw json.RawMessage) {
 	a := fromContext(ctx)
 	if a == nil || exchange < 1 || exchange > MaxExchanges || len(raw) == 0 || len(raw) > MaxHelperBytes {

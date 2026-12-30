@@ -1,5 +1,3 @@
-// Keep one bounded expiry callback for the active UI operation. The active flag
-// also fences a callback already queued when completion or cancellation wins.
 export function scheduleXLoginExpiry(
   expiresAt: string,
   onExpire: () => void,

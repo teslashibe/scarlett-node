@@ -64,8 +64,7 @@ main { max-width: 1120px; margin: auto; padding: 30px 28px 24px; display: flex; 
 .metric-label { color: var(--muted); font-size: 12px; }
 .metric strong { font-size: 32px; line-height: 1.25; font-weight: 600; letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
 .metric-note { color: var(--faint); font-size: 11px; }
-/* State words such as Downloading shrink to fit a narrow tile; numbers keep their size.
-   A webview without container units keeps 32px and cuts the word off with an ellipsis. */
+
 .metric { container-type: inline-size; }
 .metric strong.metric-word { font-size: min(32px, 16cqi); line-height: 40px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .panel { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); box-shadow: inset 0 1px 0 rgb(255 255 255 / 4%); }
@@ -120,7 +119,7 @@ input.locked { color: var(--faint); border-color: var(--border); }
 .summary-state { margin-left: auto; font-size: 11px; color: var(--faint); }
 .disclosure > summary:has(.summary-state)::after { margin-left: 0; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; max-width: 620px; }
-/* Device limits sit in one row; a label that wraps keeps its input in line. */
+
 .form-grid.limits { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 720px; align-items: end; }
 .subsection { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--border); }
 .measurement-help { margin: 16px 0; }

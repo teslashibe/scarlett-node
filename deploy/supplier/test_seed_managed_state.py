@@ -91,7 +91,7 @@ def make_manifest(files, state, shard=SHARD, run_id=RUN_ID):
     dirs = set()
     for _, path, _, _ in files:
         parent = os.path.dirname(path)
-        while parent and parent != os.path.dirname(parent):  # stops at "" and at "/"
+        while parent and parent != os.path.dirname(parent):
             dirs.add(parent)
             parent = os.path.dirname(parent)
     manifest = {"version": 1, "shard": shard, "shards": ["scarlett-supplier-0", "scarlett-supplier-1"],
@@ -139,7 +139,7 @@ def snapshot(root):
 class SeedCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="seed-test-")
-        self.home = os.path.join(self.tmp, "pvc")  # the PVC mount, HOME
+        self.home = os.path.join(self.tmp, "pvc")
         os.mkdir(self.home, 0o755)
         self.state = os.path.join(self.home, "state")
         self.shard = os.path.join(self.tmp, "run", "shard")
@@ -220,7 +220,6 @@ class SeedTest(SeedCase):
         out = self.seeded(self.run_seed(), "unchanged")
         self.assertEqual(out["written"], 0)
         self.assertEqual(snapshot(self.state), before)
-        # A remount with a new ..data timestamp but the same bytes is still a no-op.
         self.mount(bundle_files(self.state), stamp="..2026_12_27_09_00_00.000000002")
         self.seeded(self.run_seed(), "unchanged")
         self.assertEqual(snapshot(self.state), before)
@@ -240,19 +239,19 @@ class SeedTest(SeedCase):
         files[1] = (files[1][0], files[1][1], reddit_session(1, "synthetic-reddit-token-01-rotated"), "replace")
         self.mount(files)
         out = self.seeded(self.run_seed())
-        self.assertEqual(out["kept"], 3)  # x-identities, reddit-identities, x-warmup
+        self.assertEqual(out["kept"], 3)
         self.assertEqual(self.read("accounts-mode"), b"managed\n")
         self.assertEqual(self.read("web-egress-proxy"), new_proxy)
         self.assertEqual(self.read("accounts/reddit_read-r01/session.json"), files[1][2])
         self.assertEqual(self.read("x-warmup.json"), runtime_warmup)
-        self.assertEqual(self.read("x-reads.json"), reads)  # seed-once and absent: written
+        self.assertEqual(self.read("x-reads.json"), reads)
         self.assertEqual(self.read(".seed-bundle"), sha(make_manifest(files, self.state)).encode() + b"\n")
 
     def test_removes_stale_account_dirs(self):
         self.mount(bundle_files(self.state, reddit=(1, 2)))
         self.seeded(self.run_seed())
         newer = os.path.join(self.state, "accounts", "x_read-x01", "generation-" + "cd" * 24)
-        os.mkdir(newer, 0o700)  # the node's refreshed generation of a kept account
+        os.mkdir(newer, 0o700)
         with open(os.path.join(newer, "session.json"), "wb") as f:
             f.write(b"{}")
         self.mount(bundle_files(self.state, reddit=(1,)))
@@ -314,8 +313,6 @@ class RefusalTest(SeedCase):
         self.assert_nothing_written()
 
     def test_shard_comes_from_the_workload_before_the_pod_name(self):
-        # Two 1-replica StatefulSets: pod scarlett-supplier-0-0 seeds shard
-        # scarlett-supplier-0, named by SCARLETT_SHARD or --shard.
         self.mount(bundle_files(self.state))
         self.refused(self.run_seed(pod="scarlett-supplier-0-0"), "shard_mismatch")
         self.refused(self.run_seed(pod="scarlett-supplier-0-0", env={"SCARLETT_SHARD": "scarlett-supplier-1"}), "shard_mismatch")
@@ -354,7 +351,7 @@ class RefusalTest(SeedCase):
         self.assert_nothing_written()
 
     def test_bad_dirs(self):
-        for path in ("../escape", "/etc", "accounts/..", "attempts", "web-runtime", "accounts/codex-a",
+        for path in ("../escape", "/etc", "accounts/..", "attempts", "web-runtime", "accounts/other-a",
                      "accounts/x_read-x01/generation-abc", "accounts/x_read-x01/%s/deeper" % GEN):
             with self.subTest(path=path):
                 files = bundle_files(self.state)
@@ -372,7 +369,7 @@ class RefusalTest(SeedCase):
 
     def test_bad_path_shape(self):
         for path in ("identity.json", "status.json", "attempts/journal", "web-runtime/x", "manifest.json",
-                     "accounts/codex-a/session.json", "accounts/reddit_read-r01/notes.json",
+                     "accounts/other-a/session.json", "accounts/reddit_read-r01/notes.json",
                      "accounts/x_read-x01/generation-abc/session.json", "accounts/x_read-x01/a/b/session.json",
                      "accounts/reddit_read-R01/session.json", ".seed-bundle"):
             with self.subTest(path=path):
@@ -380,7 +377,7 @@ class RefusalTest(SeedCase):
 
     def test_policy_and_key_checks(self):
         files = bundle_files(self.state)
-        files[-1] = (files[-1][0], files[-1][1], files[-1][2], "seed-once")  # a proxy must be replace
+        files[-1] = (files[-1][0], files[-1][1], files[-1][2], "seed-once")
         self.mount(files)
         self.refused(self.run_seed(), "policy_mismatch")
         files = bundle_files(self.state)
@@ -416,7 +413,6 @@ class RefusalTest(SeedCase):
         with open(outside, "rb") as f:
             self.assertEqual(f.read(), b"untouched")
         self.assertFalse(os.path.exists(os.path.join(self.state, ".seed-bundle")))
-        # Checked before any write: accounts-mode precedes x-warmup.json in the manifest.
         self.assertFalse(os.path.exists(os.path.join(self.state, "accounts-mode")))
 
     def test_symlinked_account_dir(self):

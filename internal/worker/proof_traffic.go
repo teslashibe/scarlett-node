@@ -15,8 +15,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/diagnostics"
 )
 
-// ProofObserver belongs to one already accepted lease. Begin must persist before
-// the helper starts; completion receives only finite labels and byte counters.
 type ProofObserver func() (func(attempts.ProofSample) error, error)
 type proofObserverKey struct{}
 
@@ -24,9 +22,6 @@ func WithProofObserver(ctx context.Context, observer ProofObserver) context.Cont
 	return context.WithValue(ctx, proofObserverKey{}, observer)
 }
 
-// ProofSampleLimit uses the current production policy, never experimental batch
-// settings. x-go WithRetry(1) means one total attempt for each pinned exchange;
-// a web page runs one relay session per hop, its redirects plus one.
 func ProofSampleLimit(c config.Config, l coordinator.Lease) int {
 	switch l.ServiceType {
 	case "x_read":
@@ -69,8 +64,7 @@ func beginProofObservation(ctx context.Context) (func([]byte, bool), error) {
 	var once sync.Once
 	return func(raw []byte, helperOK bool) {
 		once.Do(func() {
-			// A failed completion write leaves the durable started sample unknown.
-			// It cannot become complete merely because the worker later finishes.
+
 			endComplete := diagnostics.Start(ctx, "proof_journal_complete", exchange)
 			err := complete(proofSample(raw, helperOK))
 			endComplete(diagnosticOutcome(ctx, err))
@@ -125,8 +119,6 @@ func proofSample(raw []byte, helperOK bool) attempts.ProofSample {
 	return sample
 }
 
-// Operational fields are optional and cannot invalidate the independent byte
-// sample. All remaining fields retain unique-key and integer-JSON validation.
 func proofSummaryJSON(raw []byte) (map[string]any, error) {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	token, err := d.Token()

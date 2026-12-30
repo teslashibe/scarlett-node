@@ -30,9 +30,7 @@ COPY third_party/reddit-go ./third_party/reddit-go
 COPY third_party/impersonate-go ./third_party/impersonate-go
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -o /out/scarlett-node . && \
-    dir="$(go list -m -f '{{.Dir}}' github.com/teslashibe/open-agent-api)" && \
-    cp "$dir/codex_profile.json" "$dir/codex_scaffold.json" /out/
+RUN CGO_ENABLED=0 go build -trimpath -o /out/scarlett-node .
 
 FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS prover
 WORKDIR /src/prover
@@ -71,7 +69,6 @@ RUN echo "apt day ${APT_DAY}" && apt-get update && apt-get upgrade -y && \
     useradd --uid 10001 --gid 10001 --home-dir /var/lib/scarlett-node --no-create-home --shell /usr/sbin/nologin node && \
     install -d -m 0700 -o 10001 -g 10001 /var/lib/scarlett-node
 COPY --from=go /out/scarlett-node /usr/local/lib/scarlett-node/scarlett-node
-COPY --from=go /out/codex_profile.json /out/codex_scaffold.json /usr/local/lib/scarlett-node/
 COPY --from=prover /src/prover/target/release/scarlett-prover /usr/local/lib/scarlett-node/scarlett-prover
 COPY --from=resources /out/res/ /usr/local/lib/scarlett-node/
 COPY deploy/supplier/seed-managed-state.py /usr/local/bin/seed-managed-state
@@ -87,9 +84,7 @@ RUN chmod 0755 /usr/local/bin/seed-managed-state && \
 ENV HOME=/var/lib/scarlett-node \
     SCARLETT_STATE_DIR=/var/lib/scarlett-node/state \
     SCARLETT_X_LOGIN_RESOURCE_DIR=/usr/local/lib/scarlett-node \
-    SCARLETT_PROVER=/usr/local/lib/scarlett-node/scarlett-prover \
-    SCARLETT_CODEX_PROFILE=/usr/local/lib/scarlett-node/codex_profile.json \
-    SCARLETT_CODEX_SCAFFOLD=/usr/local/lib/scarlett-node/codex_scaffold.json
+    SCARLETT_PROVER=/usr/local/lib/scarlett-node/scarlett-prover
 USER 10001:10001
 WORKDIR /var/lib/scarlett-node
 ENTRYPOINT ["/usr/local/lib/scarlett-node/scarlett-node"]

@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
-# Rehearse the self-signed-stable Mac release with no secrets: every PR runs
-# the real signing path against its complete debug app.
-#
-# A throwaway RSA-3072 certificate with the release extensions and one day of
-# validity is imported through import-macos-identity.sh, exactly as the release
-# key is. sign-macos-bundle.py then signs a copy of the app and builds the DMG
-# in rehearsal mode, so its evidence says "rehearsal": true and can never be
-# published. The key, keychain and signing copy are removed on exit.
-#
-# usage: rehearse-macos-signing.sh <absolute Scarlett Node.app> <new absolute work directory>
-# Output: <work>/Scarlett-Node-rehearsal.dmg and its .evidence.json.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -36,7 +25,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Same extensions as the release certificate (plan section 1).
 cat > "$work/key/codesign-ext.cnf" << EOF
 [req]
 prompt = no
@@ -55,7 +43,6 @@ EOF
   -config "$work/key/codesign-ext.cnf" -sha256 -days 1 -set_serial "0x$("$openssl" rand -hex 16)" 2> /dev/null
 SCARLETT_MAC_P12_PASSWORD=$("$openssl" rand -hex 24)
 export SCARLETT_MAC_P12_PASSWORD
-# Legacy PBE-SHA1-3DES with a SHA-1 MAC, matching the release PKCS#12 export.
 "$openssl" pkcs12 -export -inkey "$work/key/key.pem" -in "$work/key/cert.pem" -name 'Scarlett Node Rehearsal macOS' \
   -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
   -passout env:SCARLETT_MAC_P12_PASSWORD -out "$work/key/identity.p12"
@@ -68,7 +55,6 @@ sha1=$(python3 "$scripts/signing_identities.py" get macos.sha1)
 "$scripts/import-macos-identity.sh" "$work/key/identity.p12" "$keychain" "$sha1"
 unset SCARLETT_MAC_P12_PASSWORD
 
-# Sign a copy so the tested debug app and its uploaded artifacts stay unsigned.
 ditto "$app" "$work/copy/Scarlett Node.app"
 search_list=$(security list-keychains -d user)
 dmg="$work/Scarlett-Node-rehearsal.dmg"
@@ -79,7 +65,6 @@ if [[ "$(security list-keychains -d user)" != "$search_list" ]]; then
   exit 1
 fi
 
-# Independent checks, not through the signer's own helpers.
 requirement=$(python3 "$scripts/signing_identities.py" get macos.designatedRequirement)
 for code in "$work/copy/Scarlett Node.app" "$dmg"; do
   codesign --verify --strict "-R=certificate leaf = H\"$sha1\"" "$code"

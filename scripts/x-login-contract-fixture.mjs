@@ -1,5 +1,3 @@
-// Opt-in HTTP/Chromium contract fixture. Every browser request is intercepted;
-// no provider credentials, account profiles or provider traffic are used.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -52,7 +50,7 @@ runtime.setCDPSessionOpener(params => runtime.openPlaywrightLoginSession({ ...pa
 const service = new SocialLoginService({runtime: {...runtime, async runBrowserLogin(platform, input, ...args) {
   if (input.challengeHold) {
     if (input.challengeHold.page === retainedPage) observed.retainedPageContinuations++;
-    // Submission settlement exercises the production wait and polling path.
+
     retainedPage.waitForTimeout = nativeWait;
   }
   return runtime.runBrowserLogin(platform, input, ...args);

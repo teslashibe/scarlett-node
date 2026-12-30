@@ -19,21 +19,13 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/webproxy"
 )
 
-// EgressGuard decides which resolved addresses a page may reach. The node
-// injects the core web egress guard (worker.WebEgress), which keeps every
-// web hop on the public internet.
 type EgressGuard = webproxy.Guard
 
-// The ports a page may reach: 443 through CONNECT, 80 as absolute-form
-// plain HTTP. Tests widen them to loopback fixture listeners.
 var (
 	connectPorts = map[string]bool{"443": true}
 	forwardPorts = map[string]bool{"80": true}
 )
 
-// Reserved names that never reach the public internet (core §1), the name
-// itself or any subdomain. They are refused before any DNS lookup, which also
-// keeps .local (mDNS, the macOS Local Network trigger) off the LAN.
 var reservedSuffixes = []string{"localhost", "local", "internal", "home.arpa", "lan", "localdomain", "onion", "invalid", "test"}
 
 const (
@@ -44,22 +36,15 @@ const (
 	proxyDialLimit    = 10 * time.Second
 	denyHeadLimit     = 8 << 10
 	denyReadLimit     = 5 * time.Second
-	// Over-cap 503 answers in flight at once; past it a connection is closed
-	// unanswered. Each lasts at most proxyRefuseLimit per direction.
+
 	proxyRefusals    = 16
 	proxyRefuseLimit = time.Second
 )
 
-// ProxyStats are the proxy's only output besides traffic: counters. Hosts
-// are never recorded.
 type ProxyStats struct {
 	Allowed, RefusedName, RefusedAddress, RefusedPort, BackgroundDenied atomic.Uint64
 }
 
-// proxyHost applies the core §1.1 host rules to a page-chosen name: ASCII,
-// 1–253 bytes, at least two labels of [a-z0-9-] (1–63 bytes, no leading or
-// trailing '-'), a letter in the last label, and no reserved suffix. An IP
-// literal is returned as an address instead and is never resolved.
 func proxyHost(raw string) (string, netip.Addr, bool) {
 	if addr, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")); err == nil {
 		return "", addr, addr.Zone() == ""
@@ -94,7 +79,6 @@ func proxyHost(raw string) (string, netip.Addr, bool) {
 	return host, netip.Addr{}, true
 }
 
-// egressProxy is the loopback HTTP proxy every per-job browser context uses.
 type egressProxy struct {
 	ln           net.Listener
 	guard        EgressGuard
@@ -176,12 +160,6 @@ func (p *egressProxy) serve() {
 	}
 }
 
-// refuse answers a connection over the tunnel cap with 503, which Chrome
-// retries. The request head is read before the answer: closing a socket that
-// still holds unread bytes resets the connection, and the reset can discard
-// the 503 before the client reads it (Windows does). Answers run off the
-// accept loop, at most proxyRefusals at once and each bounded by
-// proxyRefuseLimit; past that a connection is closed unanswered.
 func (p *egressProxy) refuse(conn net.Conn) {
 	select {
 	case p.refusals <- struct{}{}:
@@ -248,7 +226,7 @@ func (p *egressProxy) handle(conn net.Conn) {
 		reply(conn, http.StatusBadRequest)
 		return
 	}
-	limited.N = proxyTunnelBytes // the head was read; a request body may follow
+	limited.N = proxyTunnelBytes
 	var hostport, port string
 	switch {
 	case req.Method == http.MethodConnect:
@@ -295,7 +273,7 @@ func (p *egressProxy) handle(conn net.Conn) {
 		if _, err = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		// Bytes the client sent after the head belong to the tunnel.
+
 		if n := br.Buffered(); n > 0 {
 			early, _ := br.Peek(n)
 			if _, err = upstream.Write(early); err != nil {
@@ -308,8 +286,6 @@ func (p *egressProxy) handle(conn net.Conn) {
 	p.forward(conn, req, target)
 }
 
-// socket is the local dial address. authority is the CONNECT destination
-// (empty for direct dials). No unvalidated request header reaches CONNECT.
 type checkedRoute struct{ socket, authority, auth string }
 
 func (p *egressProxy) route(host, port string) (checkedRoute, int) {
@@ -337,8 +313,7 @@ func (p *egressProxy) route(host, port string) (checkedRoute, int) {
 	if gateway == "" {
 		return checkedRoute{socket: upstream.Host, authority: dest, auth: auth}, 0
 	}
-	// Both lookups must pass the same guard. Dial only the pinned public
-	// gateway IP. The provider resolves the destination on its own network.
+
 	remote, status := p.check(gateway, netip.Addr{})
 	if status != 0 {
 		return checkedRoute{}, status
@@ -409,8 +384,6 @@ func stripHop(h http.Header) {
 	}
 }
 
-// forward sends an absolute-form plain-HTTP request in origin form to the
-// checked address (never re-resolving the name) and streams the response.
 func (p *egressProxy) forward(conn net.Conn, req *http.Request, target checkedRoute) {
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
@@ -444,8 +417,6 @@ func (w *idleWriter) Write(b []byte) (int, error) {
 	return w.conn.Write(b)
 }
 
-// splice copies both ways until either side closes, a direction is idle for
-// 60 s, or the tunnel has carried 128 MiB in total.
 func splice(a, b net.Conn) {
 	var total atomic.Int64
 	done := make(chan struct{}, 2)
@@ -477,8 +448,6 @@ func splice(a, b net.Conn) {
 	<-done
 }
 
-// denyListener is the browser-level proxy: Chrome's own update, time, GCM
-// and account traffic gets 403 and goes nowhere. It never dials or resolves.
 type denyListener struct {
 	ln    net.Listener
 	stats *ProxyStats

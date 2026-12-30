@@ -14,7 +14,6 @@ var (
 	procWebGlobalMemoryStatus = webLimitKernel32.NewProc("GlobalMemoryStatusEx")
 )
 
-// webMemoryStatus is MEMORYSTATUSEX.
 type webMemoryStatus struct {
 	Length               uint32
 	MemoryLoad           uint32
@@ -27,14 +26,11 @@ type webMemoryStatus struct {
 	AvailExtendedVirtual uint64
 }
 
-// windowsHost reads CPU use from GetSystemTimes and memory in use from
-// GlobalMemoryStatusEx.
 type windowsHost struct {
 	mu  sync.Mutex
 	cpu cpuWindow
 }
 
-// NewHostSampler samples this host for the adaptive web limit.
 func NewHostSampler() HostSampler { return &windowsHost{} }
 
 func (h *windowsHost) Sample(now time.Time) HostLoad {
@@ -43,7 +39,7 @@ func (h *windowsHost) Sample(now time.Time) HostLoad {
 	load := HostLoad{Memory: MemoryNormal}
 	var idle, kernel, user windows.Filetime
 	if r, _, _ := procWebGetSystemTimes.Call(uintptr(unsafe.Pointer(&idle)), uintptr(unsafe.Pointer(&kernel)), uintptr(unsafe.Pointer(&user))); r != 0 {
-		// Kernel time includes idle time.
+
 		total := filetimeTicks(kernel) + filetimeTicks(user)
 		if idleTicks := filetimeTicks(idle); idleTicks <= total {
 			load.CPU, load.CPUKnown = h.cpu.observe(now, total-idleTicks, total)

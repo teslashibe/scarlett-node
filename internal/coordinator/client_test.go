@@ -98,8 +98,6 @@ func TestWireFixtures(t *testing.T) {
 		file  string
 		value any
 	}{
-		{"lease.json", &Lease{}},
-		{"lease-proven.json", &Lease{}},
 		{"lease-offer.json", &Lease{}},
 		{"lease-acceptance.json", &LeaseAcceptance{}},
 		{"lease-x.json", &Lease{}},
@@ -125,7 +123,6 @@ func TestWireFixtures(t *testing.T) {
 		{"heartbeat-quota-readiness.json", &Heartbeat{}},
 		{"proven.json", &Proven{}},
 		{"attempt-status.json", &AttemptStatus{}},
-		{"result.json", &Result{}},
 		{"failure.json", &Failure{}},
 		{"heartbeat-challenge.json", &HeartbeatReply{}},
 		{"heartbeat-offers-seen.json", &Heartbeat{}},
@@ -166,8 +163,6 @@ func TestWireFixtures(t *testing.T) {
 	}
 }
 
-// The spec's X page bounds are the node's: one exchange and one attempt for
-// each of up to MaxXSearchPages pages.
 func TestOpenAPIXPageBounds(t *testing.T) {
 	raw, err := os.ReadFile("../../api/node-v1.openapi.yaml")
 	if err != nil {
@@ -234,9 +229,6 @@ func mustOrigin(t *testing.T, raw string) *url.URL {
 	return u
 }
 
-// A heartbeat the coordinator rejects as invalid (400) or too large (413) is
-// one distinct error carrying the status and code. Poll sends it once and
-// never resends a reduced shape: the caller logs it and backs off.
 func TestPollReportsRejectionWithoutRetry(t *testing.T) {
 	for _, tc := range []struct {
 		status int
@@ -259,7 +251,7 @@ func TestPollReportsRejectionWithoutRetry(t *testing.T) {
 			io.WriteString(w, tc.body)
 		}))
 		lease := ActiveLease{JobID: "11111111-1111-4111-8111-111111111111", Attempt: "22222222-2222-4222-8222-222222222222", Fence: "33333333-3333-4333-8333-333333333333"}
-		services := []ServiceHealth{{Kind: "codex", State: "ready", Capacity: 1}, {Kind: "x_read", State: "ready", Capacity: 2, InFlight: 1, ProofModes: []string{"mpc", "relay"}, ActiveLeases: []ActiveLease{lease}}}
+		services := []ServiceHealth{{Kind: "web", State: "ready", Capacity: 4}, {Kind: "x_read", State: "ready", Capacity: 2, InFlight: 1, ProofModes: []string{"relay"}, ActiveLeases: []ActiveLease{lease}}}
 		_, err := New(server.URL, "demo").Poll(context.Background(), Heartbeat{Version: Version, NodeID: "node", Services: services})
 		server.Close()
 		var status *StatusError
@@ -272,8 +264,6 @@ func TestPollReportsRejectionWithoutRetry(t *testing.T) {
 	}
 }
 
-// Retry-After is read in seconds or as an HTTP date and clamped to [1, 60]
-// seconds; an absent or unreadable header is zero.
 func TestRetryAfterParsingAndClamp(t *testing.T) {
 	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
 	for value, want := range map[string]time.Duration{
@@ -302,8 +292,6 @@ func TestRetryAfterParsingAndClamp(t *testing.T) {
 	}
 }
 
-// The wait on a Retry-After is the value plus up to half of it again, so a
-// fleet told the same wait spreads out instead of returning together.
 func TestRetryAfterWaitJitterBounds(t *testing.T) {
 	if RetryAfterWait(0) != 0 {
 		t.Fatal("no Retry-After must add no wait")
@@ -323,9 +311,6 @@ func TestRetryAfterWaitJitterBounds(t *testing.T) {
 	}
 }
 
-// A 200 with no leases reports its Retry-After to the caller; a 429 or 503
-// reports it, with the status and code, on the error. Other bodies and codes
-// that are not short machine codes are not trusted into logs.
 func TestPollReportsRetryAfter(t *testing.T) {
 	for _, tc := range []struct {
 		status           int
@@ -376,11 +361,6 @@ func TestPollWithoutChallenge(t *testing.T) {
 	}
 }
 
-// The heartbeat is a long poll. It carries the hold it asks for, runs under its
-// own deadline of that hold (with the coordinator's two-second jitter on a
-// full-length one) plus the grace rather than the client's 10-second timeout,
-// and ctx cancellation ends it at once. The node's own heartbeat gives up at
-// 22 + 3 seconds.
 func TestPollLongPollDeadlineIsWaitPlusGrace(t *testing.T) {
 	c := New("https://coordinator.example", "cred")
 	for wait, want := range map[int]time.Duration{0: 3 * time.Second, 5: 8 * time.Second, HeartbeatWaitSeconds: 25 * time.Second, -3: 3 * time.Second} {
@@ -395,7 +375,7 @@ func TestPollLongPollDeadlineIsWaitPlusGrace(t *testing.T) {
 			t.Error("bad heartbeat body")
 		}
 		firstHold.CompareAndSwap(0, int32(h.WaitSeconds))
-		// Hold the request for most of the asked wait, then answer idle.
+
 		select {
 		case <-time.After(300 * time.Millisecond):
 			io.WriteString(w, `{"leases":[]}`)
@@ -404,7 +384,7 @@ func TestPollLongPollDeadlineIsWaitPlusGrace(t *testing.T) {
 	}))
 	defer server.Close()
 	c = New(server.URL, "cred")
-	c.HTTP.Timeout = 50 * time.Millisecond // Far shorter than the hold.
+	c.HTTP.Timeout = 50 * time.Millisecond
 	c.heartbeatGrace = 200 * time.Millisecond
 	started := time.Now()
 	if _, err := c.Poll(context.Background(), Heartbeat{Version: Version, NodeID: "node", WaitSeconds: 1}); err != nil {
@@ -416,11 +396,11 @@ func TestPollLongPollDeadlineIsWaitPlusGrace(t *testing.T) {
 	if firstHold.Load() != 1 {
 		t.Fatalf("wait_seconds on the wire: %d", firstHold.Load())
 	}
-	// The client timeout still bounds every other call.
+
 	if _, err := c.Post(context.Background(), "/api/node/v1/heartbeat", Heartbeat{Version: Version, WaitSeconds: 1}, nil); err == nil {
 		t.Fatal("an ordinary post outlived the client timeout")
 	}
-	// A hold the coordinator does not honour ends at wait plus grace.
+
 	started = time.Now()
 	if _, err := c.Poll(context.Background(), Heartbeat{Version: Version, NodeID: "node", WaitSeconds: 0}); err == nil {
 		t.Fatal("heartbeat outlived wait plus grace")
@@ -428,7 +408,7 @@ func TestPollLongPollDeadlineIsWaitPlusGrace(t *testing.T) {
 	if elapsed := time.Since(started); elapsed < 200*time.Millisecond || elapsed > 290*time.Millisecond {
 		t.Fatalf("heartbeat deadline fired after %v, want about 200ms", elapsed)
 	}
-	// Cancellation aborts a held heartbeat promptly.
+
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
 	started = time.Now()

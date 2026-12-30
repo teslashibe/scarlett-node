@@ -20,57 +20,32 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/process"
 )
 
-// The node runs its web hops through one long-lived `scarlett-prover serve`
-// per process and verifier (design C1): it keeps a few verifier connections
-// warm, reuses the one a verifier keeps after a redirect hop, and takes a
-// hop's token after the hop has started (E1). Messages both ways are a
-// big-endian uint32 length and that much JSON (api/verifier-v1.md 14).
-//
-// A daemon that cannot start, or keeps dying, is left alone for a while and
-// hops run as one-shot `relay-web` helpers instead. A daemon that dies under
-// a hop whose token it had not yet announced ("presenting") never sent that
-// token, so the hop runs again one-shot; once it was announced, the hop's
-// session may have been spent and the hop fails as any helper failure.
-
 const (
 	daemonMaxMessage = 1 << 20
 	daemonReadyWait  = 5 * time.Second
-	// More than daemonCrashLimit starts or deaths within daemonCrashWindow
-	// leave web on one-shot helpers until the oldest falls out of it.
+
 	daemonCrashLimit  = 3
 	daemonCrashWindow = 5 * time.Minute
-	// daemonQueue bounds requests waiting for the daemon's stdin; a daemon
-	// that falls this far behind is treated as dead.
+
 	daemonQueue = 256
-	// webWarmConnections is the most warm verifier connections a node keeps.
+
 	webWarmConnections = 2
 )
 
-// webDaemonEnabled lets tests run web hops one-shot only.
 var webDaemonEnabled atomic.Bool
 
 func init() { webDaemonEnabled.Store(true) }
 
-// The daemon's stderr is part of the node's log, each line prefixed "web
-// daemon:": it writes a few lines always, and with SCARLETT_WEB_DAEMON_LOG=1
-// (which the node passes on as SCARLETT_SERVE_LOG=1) every hop's steps,
-// which the node's side of each hop joins. No line carries a token, a job's
-// URL or a target address.
 var webDaemonVerbose = os.Getenv("SCARLETT_WEB_DAEMON_LOG") == "1"
 
-// daemonLogLines bounds the daemon's lines waiting for the node's stderr;
-// beyond it lines are dropped (and counted) rather than slowing the daemon.
 const daemonLogLines = 256
 
-// daemonDetail writes one verbose line about the daemon's hops.
 func daemonDetail(format string, args ...any) {
 	if webDaemonVerbose {
 		fmt.Fprintf(os.Stderr, "web daemon: node: "+format+"\n", args...)
 	}
 }
 
-// daemonLog passes the daemon's stderr to the node's, one line at a time,
-// without ever blocking the daemon, and keeps its last line.
 type daemonLog struct {
 	mu      sync.Mutex
 	partial []byte
@@ -112,7 +87,6 @@ func (l *daemonLog) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// line queues one line, cleaned and bounded.
 func (l *daemonLog) line(raw string) {
 	line := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
@@ -139,7 +113,6 @@ func (l *daemonLog) line(raw string) {
 	}
 }
 
-// close ends the forwarding once the daemon has exited and returns its last line.
 func (l *daemonLog) close() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -164,8 +137,6 @@ func daemonKeyOf(c config.Config) daemonKey {
 	return daemonKey{c.Prover, c.Verifier, c.VerifierCA, c.VerifierPlaintextFixture}
 }
 
-// daemonReply is any reply; Type says which fields are set. "crashed" is
-// made up here for the hops a dying daemon leaves behind.
 type daemonReply struct {
 	Type        string          `json:"type"`
 	ID          string          `json:"id"`
@@ -190,13 +161,13 @@ type webDaemon struct {
 	ready chan struct{}
 	gone  chan struct{}
 	once  sync.Once
-	// log carries what the daemon says to the node's log: never a secret.
+
 	log *daemonLog
 
 	mu   sync.Mutex
 	hops map[string]*daemonHop
 	dead bool
-	// stopped: the node ended it, rather than it dying on its own.
+
 	stopped bool
 	next    uint64
 	pool    int
@@ -209,12 +180,8 @@ var webDaemons = struct {
 	crashes  map[daemonKey][]time.Time
 }{running: map[daemonKey]*webDaemon{}, starting: map[daemonKey]bool{}, crashes: map[daemonKey][]time.Time{}}
 
-// webBusy counts this process's web hops in flight, for the warm pool size.
 var webBusy atomic.Int64
 
-// webHopBusy marks one web hop (or a hop started before its accept) busy
-// until the returned func runs, and keeps the daemon's warm pool at
-// min(2, free web slots).
 func webHopBusy(c config.Config) func() {
 	webBusy.Add(1)
 	updateWebPool(c)
@@ -243,8 +210,6 @@ func updateWebPool(c config.Config) {
 	}
 }
 
-// daemonFor returns the running daemon for c's prover and verifier,
-// starting it if need be, or nil when hops should run one-shot.
 func daemonFor(c config.Config) *webDaemon {
 	if !webDaemonEnabled.Load() || c.Prover == "" || c.Verifier == "" || RelayHalted() {
 		return nil
@@ -262,7 +227,7 @@ func daemonFor(c config.Config) *webDaemon {
 		}
 	}
 	webDaemons.crashes[key] = recent
-	// One start at a time; hops meanwhile run one-shot.
+
 	if len(recent) >= daemonCrashLimit || webDaemons.starting[key] {
 		webDaemons.Unlock()
 		return nil
@@ -283,7 +248,6 @@ func daemonFor(c config.Config) *webDaemon {
 	return d
 }
 
-// StopWebDaemons ends every daemon: its stdin closes and it exits.
 func StopWebDaemons() {
 	webDaemons.Lock()
 	running := webDaemons.running
@@ -294,8 +258,6 @@ func StopWebDaemons() {
 	}
 }
 
-// startDaemon starts one and waits for its ready reply; nil if it does not
-// come, which counts toward the crash limit.
 func startDaemon(key daemonKey) *webDaemon {
 	ctx, stop := context.WithCancel(context.Background())
 	d := &webDaemon{key: key, queue: make(chan []byte, daemonQueue), stop: stop, ready: make(chan struct{}), gone: make(chan struct{}), hops: map[string]*daemonHop{}, pool: -1}
@@ -304,8 +266,7 @@ func startDaemon(key daemonKey) *webDaemon {
 		cmd.Env = append(os.Environ(), "SCARLETT_SERVE_LOG=1")
 	}
 	stdin, err := cmd.StdinPipe()
-	// Stdout is a pipe of our own, closed only once the daemon has exited, so
-	// its last replies (a presenting among them) are always read.
+
 	stdoutR, stdoutW, pipeErr := os.Pipe()
 	if err != nil || pipeErr != nil {
 		stop()
@@ -323,7 +284,7 @@ func startDaemon(key daemonKey) *webDaemon {
 		close(exited)
 	}()
 	go func() {
-		// A daemon that dies on its own says so, with its last line.
+
 		<-exited
 		last := d.log.close()
 		d.mu.Lock()
@@ -346,7 +307,6 @@ func startDaemon(key daemonKey) *webDaemon {
 	}
 }
 
-// write sends queued requests in order; a write error ends the daemon.
 func (d *webDaemon) write(stdin io.WriteCloser) {
 	defer stdin.Close()
 	for message := range d.queue {
@@ -358,7 +318,6 @@ func (d *webDaemon) write(stdin io.WriteCloser) {
 	}
 }
 
-// read dispatches replies until the daemon's stdout ends.
 func (d *webDaemon) read(stdout *os.File) {
 	defer stdout.Close()
 	var head [4]byte
@@ -402,10 +361,7 @@ func (d *webDaemon) read(stdout *os.File) {
 			if h != nil {
 				h.final <- reply
 			} else if reply.Type == "error" {
-				// The node stopped waiting when the hop's job ended, and the
-				// daemon ran the session to its own deadline. What it found
-				// about the verifier still counts: misuse halts relay, and an
-				// unopened record counts toward a rest.
+
 				webRelayVerdict(reply.Error)
 			}
 		}
@@ -413,9 +369,6 @@ func (d *webDaemon) read(stdout *os.File) {
 	d.fail(true)
 }
 
-// fail ends the daemon. Hops still waiting get a "crashed" reply saying
-// whether their token was announced. An unexpected end counts toward the
-// crash limit.
 func (d *webDaemon) fail(crashed bool) {
 	d.mu.Lock()
 	if d.dead {
@@ -440,7 +393,7 @@ func (d *webDaemon) fail(crashed bool) {
 		webDaemons.crashes[d.key] = append(webDaemons.crashes[d.key], time.Now())
 	}
 	webDaemons.Unlock()
-	// stdin closing ends it; the context makes sure.
+
 	time.AfterFunc(2*time.Second, d.stop)
 }
 
@@ -458,7 +411,7 @@ func (d *webDaemon) send(request any) error {
 	case d.queue <- message:
 		return nil
 	default:
-		// Not reading its input: treat it as dead.
+
 		go d.fail(true)
 		return errors.New("web daemon is not keeping up")
 	}
@@ -481,9 +434,6 @@ func nilIfEmpty(s string) any {
 	return s
 }
 
-// startHop sends a hop: with its token it runs at once, without one it
-// waits for token or cancel. The daemon groups a job's hops by their token,
-// so a redirect hop takes the connection its previous hop left.
 func (d *webDaemon) startHop(in webHopInput) (*daemonHop, error) {
 	d.mu.Lock()
 	if d.dead {
@@ -509,8 +459,6 @@ func (d *webDaemon) token(h *daemonHop, token string) error {
 	return err
 }
 
-// cancel ends a hop that has no token: it sends nothing and reaches no
-// target. The daemon's answer is not waited for.
 func (d *webDaemon) cancel(h *daemonHop) {
 	err := d.send(map[string]any{"type": "cancel", "id": h.id})
 	daemonDetail("hop %s: cancel sent (error: %v)", h.id, err)
@@ -522,12 +470,6 @@ func (d *webDaemon) forget(id string) {
 	d.mu.Unlock()
 }
 
-// wait returns the hop's final reply, or, when ctx ends first, a "timeout"
-// that says whether its token was announced. The daemon answers every hop
-// within a second of its deadline, whatever the hop met; a hop context that
-// ran out on its own (errWebHelperOverran) found it stuck, and it is
-// restarted: its other hops end as if it had died, and the next hop gets a
-// fresh one. The slot is never held past the hop's time.
 func (d *webDaemon) wait(ctx context.Context, h *daemonHop) daemonReply {
 	select {
 	case reply := <-h.final:
@@ -542,9 +484,6 @@ func (d *webDaemon) wait(ctx context.Context, h *daemonHop) daemonReply {
 	}
 }
 
-// run runs one hop with its token on the daemon. ok is false when the
-// daemon died before announcing the token: nothing was sent, and the hop
-// should run one-shot.
 func (d *webDaemon) run(ctx context.Context, in webHopInput) (webHelperResult, bool) {
 	h, err := d.startHop(in)
 	if err != nil {
@@ -553,8 +492,6 @@ func (d *webDaemon) run(ctx context.Context, in webHopInput) (webHelperResult, b
 	return daemonResult(d.wait(ctx, h))
 }
 
-// daemonResult reads a final reply as a helper result; ok is false for a
-// daemon that died before the token was announced.
 func daemonResult(reply daemonReply) (webHelperResult, bool) {
 	switch reply.Type {
 	case "summary":

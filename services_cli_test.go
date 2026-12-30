@@ -23,8 +23,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 )
 
-// Optional actual CLI smoke uses only private test files and a synthetic TLS
-// coordinator that never offers work, so no provider or verifier is contacted.
 func TestActualServicesCLIHeartbeatOnly(t *testing.T) {
 	binary := os.Getenv("SCARLETT_TEST_NODE_BINARY")
 	if binary == "" {
@@ -58,9 +56,6 @@ func actualServicesCLIHeartbeat(t *testing.T, binary string, empty bool) {
 	}))
 	defer server.Close()
 	dir := t.TempDir()
-	home := filepath.Join(dir, "codex")
-	os.Mkdir(home, 0700)
-	os.WriteFile(filepath.Join(home, "auth.json"), freshSyntheticCodexAuth(), 0600)
 	session := filepath.Join(dir, "session.json")
 	os.WriteFile(session, []byte(`{"auth_token":"synthetic-auth","ct0":"synthetic-csrf"}`), 0600)
 	ca := filepath.Join(dir, "ca.pem")
@@ -76,20 +71,15 @@ func actualServicesCLIHeartbeat(t *testing.T, binary string, empty bool) {
 	}
 	cmd := exec.Command(binary, "run")
 	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "SCARLETT_") && !strings.HasPrefix(e, "CODEX_HOME=") {
+		if !strings.HasPrefix(e, "SCARLETT_") {
 			cmd.Env = append(cmd.Env, e)
 		}
 	}
-	cmd.Env = append(cmd.Env, "SCARLETT_EXECUTOR=services", "SCARLETT_VERIFIER=127.0.0.1:17047", "SCARLETT_SERVICES=codex,x_read", "SCARLETT_COORDINATOR="+server.URL, "SCARLETT_COORDINATOR_CA_FILE="+ca, "SCARLETT_CODEX_HOME="+home, "SCARLETT_X_SESSION="+session, "SCARLETT_PROFILE=standard", "SCARLETT_STATE_DIR="+state, "SCARLETT_CREDENTIAL="+credential, "SCARLETT_NODE_ID=synthetic-node")
+	cmd.Env = append(cmd.Env, "SCARLETT_EXECUTOR=services", "SCARLETT_VERIFIER=127.0.0.1:17047", "SCARLETT_SERVICES=x_read", "SCARLETT_COORDINATOR="+server.URL, "SCARLETT_COORDINATOR_CA_FILE="+ca, "SCARLETT_X_SESSION="+session, "SCARLETT_PROFILE=standard", "SCARLETT_STATE_DIR="+state, "SCARLETT_CREDENTIAL="+credential, "SCARLETT_NODE_ID=synthetic-node")
 	if os.Getenv("SCARLETT_TEST_BUNDLE") != "1" {
 		cmd.Env = append(cmd.Env, "SCARLETT_PROVER="+helper)
 	}
-	// The node warms its X client at start through the default transport.
-	// Route that at a loopback proxy that accepts and never answers, so the
-	// synthetic session never leaves this machine and the warm-up is still
-	// pending at the first heartbeat. A refused port made the warm-up fail
-	// before the first heartbeat on slower runners, flipping x_read away from
-	// configured.
+
 	stall, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
@@ -131,15 +121,14 @@ func actualServicesCLIHeartbeat(t *testing.T, binary string, empty bool) {
 	})
 	select {
 	case h := <-seen:
-		// Web is always reported, not added here.
-		if len(h.Services) != 3 || h.Services[2].Kind != "web" || h.Services[2].State != "not_added" || h.Services[2].Capacity != 0 {
+		if len(h.Services) != 2 || h.Services[1].Kind != "web" || h.Services[1].State != "not_added" || h.Services[1].Capacity != 0 {
 			t.Fatal("web service entry missing or added", len(h.Services))
 		}
 		if empty {
-			if h.Capacity != 0 || h.State != "exhausted" || h.Services[0].Capacity != 0 || h.Services[1].Capacity != 0 || h.Services[0].State != "auth_required" || h.Services[1].State != "auth_required" {
+			if h.Capacity != 0 || h.State != "exhausted" || h.Services[0].Capacity != 0 || h.Services[0].State != "auth_required" {
 				t.Fatal("blocked account pools inflated capacity")
 			}
-		} else if h.Capacity != 2 || h.State != "available" || h.Services[0].State != "configured" || h.Services[1].State != "configured" {
+		} else if h.Capacity != 1 || h.State != "available" || h.Services[0].State != "configured" {
 			t.Fatal("CLI invented readiness or mixed capacities")
 		}
 	case <-time.After(10 * time.Second):

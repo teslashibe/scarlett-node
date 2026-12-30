@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,15 +17,13 @@ func TestWebServiceReadinessAndCapacity(t *testing.T) {
 	t.Cleanup(worker.ResetRelayHaltForTests)
 	p := poolFixture(t, "web")
 	h := healthKind(t, p, "web")
-	if h.State != "configured" || h.Capacity != 4 || h.InFlight != 0 || h.Egress != "direct" || h.MaxInputBytes != 32768 || h.ProofModes != nil || h.Models != nil || h.MaxOutputTokens != 0 || h.ConfiguredCapacity != nil || h.OperationAvailability != nil {
+	if h.State != "configured" || h.Capacity != 4 || h.InFlight != 0 || h.Egress != "direct" || h.MaxInputBytes != 32768 || h.ProofModes != nil || h.ConfiguredCapacity != nil || h.OperationAvailability != nil {
 		t.Fatalf("enabled web entry %+v", h)
 	}
-	for _, kind := range []string{"codex", "x_read"} {
-		if other := healthKind(t, p, kind); other.State != "not_added" || other.Capacity != 0 || other.MaxInputBytes != 0 || other.Egress != "" {
-			t.Fatalf("unselected %s entry %+v", kind, other)
-		}
+	if other := healthKind(t, p, "x_read"); other.State != "not_added" || other.Capacity != 0 || other.MaxInputBytes != 0 || other.Egress != "" {
+		t.Fatalf("unselected x_read entry %+v", other)
 	}
-	if p.capacity() != 4 || len(p.health()) != 3 {
+	if p.capacity() != 4 || len(p.health()) != 2 {
 		t.Fatal("web slots not counted", p.capacity())
 	}
 	for i := 0; i < 4; i++ {
@@ -40,7 +37,7 @@ func TestWebServiceReadinessAndCapacity(t *testing.T) {
 	if h = healthKind(t, p, "web"); h.InFlight != 4 || h.Capacity != 4 {
 		t.Fatalf("occupied web entry %+v", h)
 	}
-	// Target-side failures say nothing about this node.
+
 	for _, code := range []string{"web_dns_failed", "web_egress_denied", "web_connect_failed", "web_fetch_failed"} {
 		p.finish("web", code)
 		if h = healthKind(t, p, "web"); h.State != "configured" || h.LastErrorCode != "" {
@@ -58,7 +55,7 @@ func TestWebServiceReadinessAndCapacity(t *testing.T) {
 	if h = healthKind(t, p, "web"); h.State != "ready" {
 		t.Fatalf("target failure undid ready: %+v", h)
 	}
-	// The node's own proxy failing rests web for a minute.
+
 	p.finish("web", "web_proxy_failed")
 	if h = healthKind(t, p, "web"); h.State != "unreachable" || h.LastErrorCode != "web_proxy_failed" || h.Capacity != h.InFlight || p.acquire("web") {
 		t.Fatalf("proxy failure did not rest web: %+v", h)
@@ -74,7 +71,6 @@ func TestWebServiceReadinessAndCapacity(t *testing.T) {
 	if h = healthKind(t, p, "web"); h.InFlight != 0 || h.State != "ready" {
 		t.Fatalf("slots leaked: %+v", h)
 	}
-	// A halted relay stops web: it has no MPC mode to fall back to.
 	worker.HaltRelay("test")
 	if h = healthKind(t, p, "web"); h.State != "unreachable" || h.LastErrorCode != "relay_misuse" || h.Capacity != 0 || p.acquire("web") {
 		t.Fatalf("halted relay still offers web: %+v", h)
@@ -84,8 +80,7 @@ func TestWebServiceReadinessAndCapacity(t *testing.T) {
 		t.Fatalf("web did not resume: %+v", h)
 	}
 	p.finish("web", "")
-	// An unopened session is the node's uncertain attempt, not the target's
-	// failure: it leaves web as it was. A relay rest stops web until it ends.
+
 	p.finish("web", "execution_uncertain")
 	if h = healthKind(t, p, "web"); h.State != "ready" || h.LastErrorCode != "" {
 		t.Fatalf("unopened session changed web state: %+v", h)
@@ -99,7 +94,7 @@ func TestWebServiceReadinessAndCapacity(t *testing.T) {
 		t.Fatalf("web did not resume after the rest: %+v", h)
 	}
 	p.finish("web", "")
-	// A missing helper makes web unreachable until it returns.
+
 	if err := os.Remove(p.config.Prover); err != nil {
 		t.Fatal(err)
 	}
@@ -114,13 +109,10 @@ func TestWebServiceReadinessAndCapacity(t *testing.T) {
 	}
 }
 
-// Web needs no account: an account pool that is missing, broken or managed
-// never turns it auth_required, and switching into the managed pool keeps its
-// occupied slots.
 func TestWebServiceIgnoresAccountPool(t *testing.T) {
 	worker.ResetRelayHaltForTests()
-	p := poolFixture(t, "codex", "x_read", "web")
-	p.config.AccountsRequired = true // desktop: no accounts.json yet
+	p := poolFixture(t, "reddit_read", "x_read", "web")
+	p.config.AccountsRequired = true
 	if !p.acquire("web") {
 		t.Fatal("web refused without accounts")
 	}
@@ -132,7 +124,7 @@ func TestWebServiceIgnoresAccountPool(t *testing.T) {
 			t.Fatalf("%s configured without accounts", s.Kind)
 		}
 	}
-	accounts, _ := json.Marshal(map[string]any{"version": 1, "accounts": []map[string]any{{"id": "work", "service": "codex", "path": filepath.Dir(filepath.Join(p.config.CodexHome, "auth.json")), "concurrency": 1}}})
+	accounts, _ := json.Marshal(map[string]any{"version": 1, "accounts": []map[string]any{{"id": "work", "service": "x_read", "path": p.config.XSession, "concurrency": 1}}})
 	if err := writePrivateFixture(p.config.AccountsFile, accounts, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +136,7 @@ func TestWebServiceIgnoresAccountPool(t *testing.T) {
 			t.Fatal("web listed as an account")
 		}
 	}
-	p.finish("web", "auth_required") // never a web outcome; must not stick
+	p.finish("web", "auth_required")
 	if h := healthKind(t, p, "web"); h.State == "auth_required" || h.InFlight != 0 {
 		t.Fatalf("account outcome applied to web: %+v", h)
 	}
@@ -152,13 +144,14 @@ func TestWebServiceIgnoresAccountPool(t *testing.T) {
 
 func TestWebHeartbeatLimitsAndProxyPrivacy(t *testing.T) {
 	worker.ResetRelayHaltForTests()
-	p := poolFixture(t, "codex", "x_read", "web")
+	p := poolFixture(t, "reddit_read", "x_read", "web")
 	proxy, err := config.ParseWebProxy("http://synthetic-user:synthetic-secret@proxy.synthetic.invalid:3128")
 	if err != nil {
 		t.Fatal(err)
 	}
 	p.config.WebEgressProxy = proxy
-	p.config.CodexConcurrency, p.config.XConcurrency, p.config.WebConcurrency = 32, 32, 32
+	p.config.RedditConcurrency, p.config.XConcurrency, p.config.WebConcurrency = 32, 32, 32
+	p.entries["reddit_read"].capacity, p.entries["x_read"].capacity, p.entries["web"].capacity = 32, 32, 32
 	if p.capacity() != 96 {
 		t.Fatal("full node capacity", p.capacity())
 	}

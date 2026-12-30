@@ -25,8 +25,6 @@ var (
 	publicV6 = netip.MustParseAddr("2606:2800:21f:cb07:6820:80da:af6b:8b2c")
 )
 
-// testGuard allows only global unicast outside the core's denied ranges
-// (a copy of the C.4 IPv4 list, for this package's own tests).
 type testGuard struct{}
 
 var testDenied = []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
@@ -48,7 +46,7 @@ type fakeNet struct {
 	resolves map[string]int
 	answers  func(host string, n int) []netip.Addr
 	dials    []string
-	target   string // where every dial really goes
+	target   string
 }
 
 func (f *fakeNet) resolve(_ context.Context, host string) ([]netip.Addr, error) {
@@ -116,7 +114,6 @@ func newTestProxy(t *testing.T, f *fakeNet, upstream *url.URL, tunnels int) (*eg
 	return p, stats
 }
 
-// connect sends CONNECT and returns the status and the open connection.
 func connect(t *testing.T, proxy, target string) (int, net.Conn) {
 	t.Helper()
 	c, err := net.Dial("tcp4", strings.TrimPrefix(proxy, "http://"))
@@ -134,7 +131,6 @@ func connect(t *testing.T, proxy, target string) (int, net.Conn) {
 	return resp.StatusCode, c
 }
 
-// absolute sends one absolute-form request and returns the status.
 func absolute(t *testing.T, proxy, rawURL string) (int, string) {
 	t.Helper()
 	c, err := net.Dial("tcp4", strings.TrimPrefix(proxy, "http://"))
@@ -356,7 +352,7 @@ func TestProxyUsesUpstreamWithCheckedAddress(t *testing.T) {
 	f := &fakeNet{}
 	u := &url.URL{Scheme: "http", Host: upstream.Addr().String(), User: url.UserPassword("user", "pass")}
 	p, _ := newTestProxy(t, f, u, 48)
-	p.dial = (&net.Dialer{}).DialContext // only the upstream is dialed
+	p.dial = (&net.Dialer{}).DialContext
 	status, c := connect(t, p.URL(), "example.com:443")
 	c.Close()
 	if status != 200 {
@@ -411,9 +407,6 @@ func TestProxyTunnelCap(t *testing.T) {
 	}
 }
 
-// Over the cap, the 503 follows the request head. Answering first and closing
-// with the head unread resets the connection, and on Windows the reset
-// discards the 503 before the client reads it.
 func TestProxyOverCapAnswersAfterTheHead(t *testing.T) {
 	f := &fakeNet{target: echoServer(t)}
 	p, _ := newTestProxy(t, f, nil, 1)

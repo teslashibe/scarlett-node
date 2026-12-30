@@ -1,4 +1,3 @@
-//! Bounded, supplier-local operational timings. These never enter proof evidence.
 use std::{
     future::Future,
     io::Write,
@@ -29,9 +28,9 @@ pub enum Phase {
     ResponseComplete,
     OpeningCheck,
     ProofFinalize,
-    /// A hop started before its token (E1): from the start until the token arrived.
+
     PredialWait,
-    /// `serve` took a kept or pooled verifier connection, or had to dial one.
+
     PoolCheckoutWarm,
     PoolCheckoutCold,
 }
@@ -61,7 +60,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// The same measurements, for a run that ended as `outcome`.
+
     pub fn ended(mut self, outcome: Outcome) -> Self {
         self.outcome = outcome;
         self
@@ -198,8 +197,6 @@ impl Drop for ActiveSpan {
     }
 }
 
-/// Retain a measured prefix on ordinary errors or dropped futures. A killed
-/// process may produce none; the parent reports its own observed runtime.
 pub struct Run {
     trace: Trace,
     completed: bool,
@@ -335,7 +332,7 @@ mod tests {
         assert_eq!(value["version"], 1);
         assert_eq!(value["outcome"], "error");
         assert!(value["spans"].as_array().unwrap().is_empty());
-        // Avoid emitting the tested marker to the surrounding test harness.
+
         let _ = run.success();
     }
 }

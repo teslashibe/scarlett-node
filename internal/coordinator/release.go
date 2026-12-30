@@ -7,17 +7,8 @@ import (
 	"sync"
 )
 
-// NodeRelease is this build's release version. It must equal the desktop
-// version in desktop/src-tauri/tauri.conf.json; release-manifest.py
-// check-version refuses a release where they differ.
 const NodeRelease = "0.1.31"
 
-// Release version headers, copied from api/fixtures/version-headers.json. The
-// node sends NodeVersionHeader on every request. While the coordinator
-// enforces a release policy, it answers with the latest published release and
-// the minimum release still offered new jobs, and tells a node older than the
-// minimum that it must update. Such a node keeps heartbeating and finishing
-// work it holds but is offered no new jobs.
 const (
 	NodeVersionHeader        = "Scarlett-Node-Version"
 	NodeLatestVersionHeader  = "Scarlett-Node-Latest-Version"
@@ -25,28 +16,21 @@ const (
 	NodeUpdateRequiredHeader = "Scarlett-Node-Update-Required"
 )
 
-// ReleaseNotice is the coordinator's latest view of this node's release.
 type ReleaseNotice struct {
 	Latest   string
 	Minimum  string
 	Required bool
 }
 
-// UpdateAvailable reports whether the coordinator publishes a release newer
-// than this build.
 func (n ReleaseNotice) UpdateAvailable() bool {
 	return n.Latest != "" && CompareVersions(n.Latest, NodeRelease) > 0
 }
 
-// releaseState is shared by a client's requests; the zero value has seen no
-// notice.
 type releaseState struct {
 	mu     sync.Mutex
 	notice ReleaseNotice
 }
 
-// Release returns the most recent release notice the coordinator sent, and
-// false before any response carried one.
 func (c *Client) Release() (ReleaseNotice, bool) {
 	if c == nil || c.release == nil {
 		return ReleaseNotice{}, false
@@ -56,9 +40,6 @@ func (c *Client) Release() (ReleaseNotice, bool) {
 	return c.release.notice, c.release.notice.Latest != ""
 }
 
-// observeRelease records the release headers of one coordinator response. A
-// response without a valid latest version leaves the last notice in place:
-// a proxy error page carries no policy.
 func (c *Client) observeRelease(h http.Header) {
 	if c.release == nil || h == nil {
 		return
@@ -77,8 +58,6 @@ func (c *Client) observeRelease(h http.Header) {
 	c.release.mu.Unlock()
 }
 
-// ValidVersion accepts MAJOR.MINOR.PATCH with an optional prerelease, at most
-// 64 bytes, without leading zeros or build metadata.
 func ValidVersion(s string) bool {
 	_, _, ok := parseVersion(s)
 	return ok
@@ -116,9 +95,6 @@ func allDigits(s string) bool { return s != "" && strings.Trim(s, "0123456789") 
 
 func numericIdentifier(s string) bool { return allDigits(s) && (s == "0" || s[0] != '0') }
 
-// CompareVersions orders two valid versions by semantic version precedence
-// (0.1.10 is after 0.1.9; a prerelease comes before its release). An invalid
-// version sorts before every valid one.
 func CompareVersions(a, b string) int {
 	ac, ap, aok := parseVersion(a)
 	bc, bp, bok := parseVersion(b)

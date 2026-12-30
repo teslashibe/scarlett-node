@@ -1,5 +1,3 @@
-// Explicit release preparation downloads pinned Node bytes and npm dependencies.
-// No provider calls, accounts or browser downloads are performed.
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdirSync,mkdtempSync,cpSync,writeFileSync,readFileSync,readdirSync,lstatSync,chmodSync,existsSync,rmSync,realpathSync} from 'node:fs';
@@ -36,8 +34,7 @@ try {
  if(platform.startsWith('win32')){const license=await fetch(`https://raw.githubusercontent.com/nodejs/node/v${version}/LICENSE`);if(!license.ok)throw Error('Node license unavailable');writeFileSync(join(destination,'NODE-LICENSE.txt'),await license.text());}
  if(execFileSync(nodePath,['--version'],{encoding:'utf8'}).trim()!==`v${version}`)throw Error('Native Node executable version mismatch');
  const service=join(destination,'social-login');cpSync(source,service,{recursive:true,filter:path=>includeRuntimeEntry(source,path)});
- // npm lock integrity pins Playwright's exact package bytes. Ignore all scripts,
- // optional native dependencies and command shims; runtime launches fixed Chrome.
+
  const npmCLI=process.platform==='win32'?join(dirname(process.execPath),'node_modules','npm','bin','npm-cli.js'):realpathSync(join(dirname(process.execPath),'npm'));
  if(!existsSync(npmCLI))throw Error('Build host must supply npm alongside its explicit Node installation');
  execFileSync(process.execPath,[npmCLI,'ci','--omit=dev','--omit=optional','--ignore-scripts','--no-bin-links'],{cwd:service,stdio:'inherit',env:{...process.env,PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD:'1'}});

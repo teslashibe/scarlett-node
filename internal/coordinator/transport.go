@@ -17,24 +17,13 @@ import (
 	"time"
 )
 
-// HTTP/2 health checks on the coordinator connection. Heartbeats,
-// acceptances, reports and uploads share one HTTP/2 connection, which a
-// laptop's sleep, a network change or a NAT timeout can leave dead without the
-// node knowing. After HTTP2PingAfter with no frame read the transport sends a
-// ping, and it closes the connection when no answer comes within
-// HTTP2PingTimeout, so the requests on a dead connection fail after about 15
-// seconds instead of at their own deadlines.
 const (
 	HTTP2PingAfter   = 10 * time.Second
 	HTTP2PingTimeout = 5 * time.Second
 )
 
-// coordinatorTransport is the coordinator client's round tripper: the default
-// transport's settings with the HTTP/2 health checks. ResetConnections swaps
-// it for a fresh copy, so new requests dial afresh while requests already in
-// flight finish on the connection they have.
 type coordinatorTransport struct {
-	mu      sync.Mutex // serializes resets
+	mu      sync.Mutex
 	current atomic.Pointer[http.Transport]
 }
 
@@ -63,11 +52,6 @@ func (t *coordinatorTransport) reset() {
 	old.CloseIdleConnections()
 }
 
-// ResetConnections makes the next coordinator request open a new connection.
-// The node calls it on wake, when a pooled connection may be dead without the
-// transport knowing yet; requests in flight are left to finish or fail on
-// their own. A client whose HTTP was replaced only closes its idle
-// connections.
 func (c *Client) ResetConnections() {
 	if c == nil || c.HTTP == nil {
 		return
@@ -79,15 +63,8 @@ func (c *Client) ResetConnections() {
 	c.HTTP.CloseIdleConnections()
 }
 
-// ErrUnavailable is a coordinator request that got no HTTP answer at all.
-// Every such failure is a *TransportError, which matches it with errors.Is.
 var ErrUnavailable = errors.New("coordinator unavailable")
 
-// TransportError is a coordinator request that failed before any HTTP answer.
-// Class names the failure without addresses or other detail, so it is safe
-// in logs and status.json: cancelled, timeout, dns, tls, connection_lost (an
-// HTTP/2 health check found the connection dead), refused, reset,
-// unreachable, eof, http2 or network.
 type TransportError struct {
 	Class string
 	err   error
@@ -136,10 +113,6 @@ func transportClass(err error) string {
 	return "network"
 }
 
-// ErrorClass is a short machine word for a failed coordinator call, for logs
-// and status.json: a TransportError's class, a StatusError's code (or
-// http_<status> without one), invalid_response for an answer the node could
-// not read, and error for anything else.
 func ErrorClass(err error) string {
 	var transport *TransportError
 	var status *StatusError
@@ -158,18 +131,11 @@ func ErrorClass(err error) string {
 	return "error"
 }
 
-// Stats are local counters of one client's coordinator traffic. They are
-// never sent anywhere.
 type Stats struct {
-	// Connections is how many connections the client has opened, the first
-	// included; more than one means it reconnected.
 	Connections int64
-	// RTT is the last round trip of a request the coordinator answers at once
-	// (every call but the held heartbeat), from the request written to the
-	// first response byte. Zero before the first.
+
 	RTT time.Duration
-	// AvailabilityPosts, Goodbyes and Rejections count the calls the client
-	// made, answered or not.
+
 	AvailabilityPosts, Goodbyes, Rejections int64
 }
 
@@ -178,7 +144,6 @@ type clientStats struct {
 	availabilityPosts, goodbyes, rejections atomic.Int64
 }
 
-// Stats returns the client's counters.
 func (c *Client) Stats() Stats {
 	if c == nil || c.stats == nil {
 		return Stats{}
@@ -187,13 +152,8 @@ func (c *Client) Stats() Stats {
 		AvailabilityPosts: c.stats.availabilityPosts.Load(), Goodbyes: c.stats.goodbyes.Load(), Rejections: c.stats.rejections.Load()}
 }
 
-// monotonic is a fixed point that durations are taken from, so round trips
-// use the monotonic clock even when they are measured across callbacks.
 var monotonic = time.Now()
 
-// traced counts the connections a request opens and, unless it is a held
-// heartbeat, records its round trip. The trace callbacks run on transport
-// goroutines.
 func (c *Client) traced(ctx context.Context, held bool) context.Context {
 	if c.stats == nil {
 		return ctx

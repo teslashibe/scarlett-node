@@ -19,12 +19,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/update"
 )
 
-// Desktop updater helpers. The native shell passes only its own state
-// directory (SCARLETT_STATE_DIR) and fixed coordinator origin; the renderer
-// never supplies a path, URL or version. Every network read and byte check
-// happens here, in the node's Go code, so desktop and headless share it.
-
-// desktopUpdateCheck reports the selected release without downloading it.
 type desktopUpdateCheck struct {
 	Running   string        `json:"running"`
 	Latest    string        `json:"latest"`
@@ -33,7 +27,7 @@ type desktopUpdateCheck struct {
 	CanVerify bool          `json:"can_verify"`
 	Failed    bool          `json:"failed"`
 	Notes     *update.Notes `json:"notes,omitempty"`
-	// RolloutSeconds is this node's place in the optional-update window.
+
 	RolloutSeconds int64 `json:"rollout_seconds"`
 }
 
@@ -55,9 +49,7 @@ func desktopUpdateCommand(args []string, input io.Reader, out io.Writer) error {
 		}
 		return json.NewEncoder(out).Encode(r)
 	case len(args) == 1 && args[0] == "update-state-set":
-		// A compare-and-swap: the shell sends the revision it read, and a state
-		// changed since then is refused with {"conflict":true} so that the
-		// shell reads it again and reapplies its change.
+
 		raw, err := io.ReadAll(io.LimitReader(input, 17<<10))
 		if err != nil {
 			return errors.New("update state unavailable")
@@ -127,7 +119,6 @@ func desktopCheck(dir string, state update.StateFile, out io.Writer) error {
 	return json.NewEncoder(out).Encode(result)
 }
 
-// stageEvent is one JSON line of update-stage progress.
 type stageEvent struct {
 	Phase    string        `json:"phase"`
 	Version  string        `json:"version,omitempty"`
@@ -138,10 +129,6 @@ type stageEvent struct {
 	Error    string        `json:"error,omitempty"`
 }
 
-// desktopStage downloads and verifies the selected release and leaves it
-// staged in update-state.json. It reports progress as JSON lines and exits on
-// the first refusal with a fixed code. The shell cancels it by closing stdin
-// or ending the process.
 func desktopStage(dir string, state update.StateFile, mode string, out io.Writer) error {
 	var mu sync.Mutex
 	emit := func(e stageEvent) {
@@ -215,7 +202,6 @@ func stageDesktop(ctx context.Context, dir string, state update.StateFile, mode 
 		}
 	}}
 	if mode == "auto-throttled" {
-		// A serving node keeps its MPC-TLS latency.
 		options.RateLimit = 4 << 20
 	}
 	file, err := client.Download(ctx, target, downloads, trust.Keys, true, options)

@@ -11,9 +11,6 @@ import (
 	"time"
 )
 
-// A committed report's receipt must be a well-formed hash; an accepted or
-// failed attempt without one was decided from the verifier's own record
-// before the node's report arrived (C2), and is valid.
 func TestAttemptStatusChecksTheReportReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		state, hash string
@@ -39,9 +36,6 @@ func TestAttemptStatusChecksTheReportReceipt(t *testing.T) {
 	}
 }
 
-// Any answer but 200 is a *StatusError with its code and Retry-After, so
-// reconciliation can tell a rate limit or an unavailable coordinator from a
-// refusal of the attempt; no answer at all is a *TransportError.
 func TestAttemptStatusErrorsAreTyped(t *testing.T) {
 	for _, tc := range []struct {
 		status     int

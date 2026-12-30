@@ -3,8 +3,6 @@ import assert from 'node:assert/strict';
 import {crc32, deflateRawSync} from 'node:zlib';
 import {inventory, serializeInventory, insideLink, cleanPath} from './pin-chrome-for-testing.mjs';
 
-// A minimal zip writer for synthetic fixtures: unix "made by", one deflated or
-// stored entry per item, with the unix mode in the external attributes.
 function zip(items) {
  const locals = [], centrals = [];
  let offset = 0;
@@ -57,7 +55,7 @@ test('inventory refuses traversal, absolute names, escaping links, devices and e
   [{name: 'a/x', mode: 0o100644, data: 'x'}, {name: 'a/x', mode: 0o100644, data: 'y'}],
  ]) assert.throws(() => inventory(zip(items)));
  const corrupt = zip([{name: 'a/x', mode: 0o100644, data: 'payload', store: true}]);
- corrupt[30 + 3] ^= 1; // flip one stored byte; the CRC check must catch it
+ corrupt[30 + 3] ^= 1;
  assert.throws(() => inventory(corrupt));
 });
 

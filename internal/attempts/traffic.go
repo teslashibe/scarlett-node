@@ -9,13 +9,8 @@ import (
 
 const MaxProofBytes uint64 = 1 << 40
 
-// MaxProofSamples bounds the helper runs one attempt records: up to ten Reddit
-// logical reads with JSON, HTML fallback, redirect or gateway retry attempts
-// (30), ten X pages, or a web page with up to five redirects (six hops).
 const MaxProofSamples = 30
 
-// ProofTraffic is private operational telemetry, never proof or billing evidence.
-// The enclosing immutable journal identity binds it to one accepted node attempt.
 type ProofTraffic struct {
 	Schema           int           `json:"schema"`
 	LeaseFingerprint string        `json:"lease_fingerprint"`
@@ -72,13 +67,10 @@ func boundRecord(old, r Record) bool {
 	return old.JobID == r.JobID && old.Attempt == r.Attempt && old.Fence == r.Fence && old.Fingerprint == r.Fingerprint && old.Deadline.Equal(r.Deadline) && old.ProviderAccountID == r.ProviderAccountID && old.ProviderService == r.ProviderService
 }
 
-// BeginProof reserves evidence before spawning a helper. A crash leaves a started
-// sample with no byte values; recovery never calls this method or repeats work.
 func (j *Journal) BeginProof(r Record, maxSamples int) (int, error) {
 	return j.BeginProofContext(context.Background(), r, maxSamples)
 }
 
-// BeginProofContext records local timings for the existing durable reservation.
 func (j *Journal) BeginProofContext(ctx context.Context, r Record, maxSamples int) (int, error) {
 	j.lockContext(ctx)
 	defer j.mu.Unlock()
@@ -105,13 +97,10 @@ func (j *Journal) BeginProofContext(ctx context.Context, r Record, maxSamples in
 	return ordinal, nil
 }
 
-// CompleteProof accepts a single allowlisted observation for the reserved call.
-// An identical delivery is idempotent while started; after Ready no edits occur.
 func (j *Journal) CompleteProof(r Record, sample ProofSample) error {
 	return j.CompleteProofContext(context.Background(), r, sample)
 }
 
-// CompleteProofContext records local timings for the existing proof observation.
 func (j *Journal) CompleteProofContext(ctx context.Context, r Record, sample ProofSample) error {
 	j.lockContext(ctx)
 	defer j.mu.Unlock()
@@ -138,7 +127,6 @@ func (j *Journal) FinishProofTraffic(r Record) error {
 	return j.FinishProofTrafficContext(context.Background(), r)
 }
 
-// FinishProofTrafficContext records local timings for the existing worker marker.
 func (j *Journal) FinishProofTrafficContext(ctx context.Context, r Record) error {
 	j.lockContext(ctx)
 	defer j.mu.Unlock()

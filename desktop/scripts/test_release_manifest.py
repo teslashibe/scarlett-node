@@ -23,8 +23,7 @@ PINS = identities.load({})
 VERSION = json.loads((release.REPOSITORY / 'desktop/src-tauri/tauri.conf.json').read_text())['version']
 NODE = 'a1' * 20
 RUN = 'https://github.com/teslashibe/scarlett-node/actions/runs/123456/attempts/1'
-# The download publisher's rules (k8s-control publish-node-downloads.py), restated here.
-PUBLISHER_COMPONENTS = {'desktop', 'node', 'prover', 'model-api', 'codex-cli', 'claude-cli'}
+PUBLISHER_COMPONENTS = {'desktop', 'node', 'prover', 'model-api', 'claude-cli'}
 PUBLISHER_SIGNATURE_FIELDS = {'status', 'publisher', 'certificateSha1', 'certificateSha256'}
 
 
@@ -131,9 +130,9 @@ class ReleaseFixture(unittest.TestCase):
         else:
             signing = {'scheme': 'self-signed-stable', 'publisherThumbprint': identity['sha1'].upper(),
                        'certificateSha256': identity['sha256'], 'vendorBytesPreserved': True}
-        components = {'schemaVersion': 1, 'target': release.PLATFORMS[platform]['target'], 'codexVersion': '0.159.2',
+        components = {'schemaVersion': 1, 'target': release.PLATFORMS[platform]['target'],
                       'claudeVersion': '2.1.286', 'modelApiVersion': '0.1.32', 'sidecars': sidecars,
-                      'files': [{'path': 'codex/bin/codex', 'bytes': 1, 'sha256': sha(b'x')}], 'releaseSigning': signing}
+                      'files': [{'path': 'claude/claude', 'bytes': 1, 'sha256': sha(b'x')}], 'releaseSigning': signing}
         self.write(directory / 'COMPONENTS.json', components)
         components_sha256 = release.digest(directory / 'COMPONENTS.json')
         data = installer.read_bytes()
@@ -201,7 +200,6 @@ class ReleaseManifestTests(ReleaseFixture):
         self.assertEqual({p.name for p in (self.output / 'evidence').iterdir()},
                          {'%s.%s' % (p, kind) for p in release.PLATFORMS for kind in ('evidence.json', 'COMPONENTS.json')} |
                          {'release-notes.md'})
-        # Without updater signatures there is nothing for installed apps to install.
         self.assertNotIn('updates', manifest)
         self.assertEqual(json.loads((self.output / 'release/manifest.json').read_text()), manifest)
         self.assertEqual(json.loads((self.output / 'release/provenance.json').read_text()), provenance)
@@ -241,7 +239,7 @@ class ReleaseManifestTests(ReleaseFixture):
                              release.digest(self.output / 'evidence' / ('%s.evidence.json' % platform)))
         self.assertEqual(set(provenance), {'version', 'source', 'workflowRun', 'components', 'signing'})
         self.assertEqual((provenance['version'], provenance['source'], provenance['workflowRun']), (VERSION, manifest['source'], RUN))
-        self.assertEqual(provenance['components'], {'codex': '0.159.2', 'claude': '2.1.286', 'modelApi': '0.1.32'})
+        self.assertEqual(provenance['components'], {'claude': '2.1.286', 'modelApi': '0.1.32'})
         self.assertEqual(set(provenance['signing']), set(release.PLATFORMS))
         self.assertLess((self.output / 'release/manifest.json').stat().st_size, 16384)
 
@@ -257,7 +255,6 @@ class ReleaseManifestTests(ReleaseFixture):
         override.write_text(identities.DEFAULT.read_text())
         self.rejected('Rehearsal identities', environ={'SCARLETT_SIGNING_REHEARSAL': '1'})
         self.rejected('Rehearsal identities', environ={'SCARLETT_SIGNING_REHEARSAL': '1', 'SCARLETT_SIGNING_IDENTITIES': str(override)})
-        # Without the flag, the override is ignored and the committed pins apply.
         self.assemble(environ={'SCARLETT_SIGNING_IDENTITIES': str(override)})
 
     def test_installer_hash_or_length_mismatch_rejected(self):
@@ -307,7 +304,7 @@ class ReleaseManifestTests(ReleaseFixture):
     def test_component_manifest_must_be_the_signed_reviewed_runtime(self):
         cases = [
             ('darwin-arm64', lambda c: c.update(target='x86_64-apple-darwin'), 'another platform'),
-            ('windows-amd64', lambda c: c.update(codexVersion='0.159.1'), 'reviewed provider'),
+            ('windows-amd64', lambda c: c.update(claudeVersion='2.1.285'), 'reviewed provider'),
             ('darwin-amd64', lambda c: c.update(modelApiVersion='0.1.30'), 'reviewed provider'),
             ('darwin-amd64', lambda c: c.update(modelApiVersion='0.1.31'), 'reviewed provider'),
             ('darwin-arm64', lambda c: c['sidecars'].pop(), 'three signed sidecars'),
@@ -324,7 +321,6 @@ class ReleaseManifestTests(ReleaseFixture):
                 self.rejected(pattern)
                 path.write_text(before)
                 self.evidence_path(platform).write_text(evidence)
-        # A component manifest that is not the one the evidence measured.
         self.edit(self.inputs['darwin-arm64'] / 'COMPONENTS.json', lambda c: c.update(note='changed'))
         self.rejected('Signing evidence differs')
 
@@ -392,7 +388,6 @@ class ReleaseManifestTests(ReleaseFixture):
         with self.assertRaisesRegex(ValueError, 'reviewed desktop version'):
             release.check_version(VERSION)
         cargo.write_text(text)
-        # The node reports NodeRelease to the coordinator, so it must be the released version too.
         node = repository / 'internal/coordinator/release.go'
         source = node.read_text()
         marker = 'const NodeRelease = "%s"' % VERSION

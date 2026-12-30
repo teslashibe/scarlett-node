@@ -18,15 +18,14 @@ func TestRedditBatchSelectionBoundsAndDuplicates(t *testing.T) {
 	dir := setupRedditLoginState(t)
 	ctrl := newRedditLoginBatchController(dir, &fakeRedditBackend{}, nil)
 
-	// Empty selection rejected.
 	if resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "start", IDs: nil}); resp.Status != "error" || resp.Code != "invalid_input" {
 		t.Fatalf("empty selection accepted: %+v", resp)
 	}
-	// Duplicate IDs rejected.
+
 	if resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "start", IDs: []string{"r01", "r01"}}); resp.Status != "error" || resp.Code != "invalid_input" {
 		t.Fatalf("duplicate IDs accepted: %+v", resp)
 	}
-	// 101 IDs rejected.
+
 	over := make([]string, 101)
 	for i := range over {
 		over[i] = fmt.Sprintf("r%03d", i+1)
@@ -34,7 +33,7 @@ func TestRedditBatchSelectionBoundsAndDuplicates(t *testing.T) {
 	if resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "start", IDs: over}); resp.Status != "error" || resp.Code != "invalid_input" {
 		t.Fatalf("101-account batch accepted: %+v", resp)
 	}
-	// Exactly 100 IDs accepted.
+
 	hundred := over[:100]
 	resp := ctrl.handle(context.Background(), redditBatchMessage{Action: "start", IDs: hundred})
 	if resp.Status != "active" || len(resp.Accounts) != 100 || resp.CurrentID != "r001" {
@@ -50,7 +49,6 @@ func TestRedditBatchStrictSequentialOrderingChallengePauseAndResumeAcrossRestart
 	dir := setupRedditLoginState(t)
 	now := time.Now().UTC().Truncate(time.Second)
 
-	// Pre-register r01 to prove existing sessions are preserved and skipped.
 	seed := newRedditLoginOperation(dir, &fakeRedditBackend{
 		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 			return validFakeRedditResult("r01"), nil
@@ -96,32 +94,30 @@ func TestRedditBatchStrictSequentialOrderingChallengePauseAndResumeAcrossRestart
 	ctrl1 := newRedditLoginBatchController(dir, backend1, verify)
 	ctrl1.now = func() time.Time { return now }
 
-	// Start batch with [r01, r02, r03]: r01 is already registered so current skips to r02!
 	resp := ctrl1.handle(context.Background(), redditBatchMessage{Action: "start", IDs: []string{"r01", "r02", "r03"}})
 	if resp.Status != "active" || resp.CurrentID != "r02" || resp.Accounts[0].State != redditBatchStateSuccess || resp.Accounts[1].State != redditBatchStatePending {
 		t.Fatalf("unexpected initial batch state: %+v", resp)
 	}
-	// Out-of-order step (r03 before r02) must be rejected.
+
 	if bad := ctrl1.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r03", Username: "User03", Password: "pw"}); bad.Status != "error" {
 		t.Fatalf("out-of-order step accepted: %+v", bad)
 	}
-	// Step r02 -> pauses on challenge.
+
 	resp = ctrl1.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r02", Username: "User02", Password: "pw"})
 	if resp.Status != "challenge" || resp.CurrentID != "r02" || resp.Accounts[1].State != redditBatchStateChallenge {
 		t.Fatalf("expected challenge pause on r02: %+v", resp)
 	}
-	// Repeated start for the same IDs is idempotent and does not advance past r02.
+
 	resp = ctrl1.handle(context.Background(), redditBatchMessage{Action: "start", IDs: []string{"r01", "r02", "r03"}})
 	if resp.Status != "challenge" || resp.CurrentID != "r02" || backend1.startCalls != 1 {
 		t.Fatalf("repeated start duplicated work or advanced: %+v startCalls=%d", resp, backend1.startCalls)
 	}
-	// Complete r02 challenge -> imports r02 and advances current to r03.
+
 	resp = ctrl1.handle(context.Background(), redditBatchMessage{Action: "continue", ID: "r02", ChallengeID: "ch-r02"})
 	if resp.Status != "active" || resp.CurrentID != "r03" || resp.Accounts[1].State != redditBatchStateSuccess || resp.Accounts[2].State != redditBatchStatePending {
 		t.Fatalf("r02 did not advance to r03 after completion: %+v", resp)
 	}
 
-	// Simulate node restart with a brand new controller instance.
 	backend2 := &fakeRedditBackend{
 		startFn: func(_ context.Context, r redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 			if r.Username != "User03" {
@@ -133,22 +129,21 @@ func TestRedditBatchStrictSequentialOrderingChallengePauseAndResumeAcrossRestart
 	ctrl2 := newRedditLoginBatchController(dir, backend2, verify)
 	ctrl2.now = func() time.Time { return now }
 
-	// Resume after restart picks up at r03 without re-running r01 or r02.
 	resp = ctrl2.handle(context.Background(), redditBatchMessage{Action: "resume"})
 	if resp.Status != "active" || resp.CurrentID != "r03" || resp.Accounts[0].State != redditBatchStateSuccess || resp.Accounts[1].State != redditBatchStateSuccess {
 		t.Fatalf("resume after restart lost progress: %+v", resp)
 	}
-	// Step r03 -> completes entire batch.
+
 	resp = ctrl2.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r03", Username: "User03", Password: "pw"})
 	if resp.Status != "completed" || resp.CurrentID != "" || resp.Accounts[2].State != redditBatchStateSuccess {
 		t.Fatalf("batch did not complete on r03: %+v", resp)
 	}
-	// Repeated resume after completion is idempotent and does not duplicate work.
+
 	resp = ctrl2.handle(context.Background(), redditBatchMessage{Action: "resume"})
 	if resp.Status != "completed" || backend2.startCalls != 1 {
 		t.Fatalf("repeated resume duplicated work: %+v startCalls=%d", resp, backend2.startCalls)
 	}
-	// Existing r01 session was never overwritten.
+
 	r01After, _ := readLocalFile(r01Path, 65536)
 	if !bytes.Equal(r01Before, r01After) {
 		t.Fatal("existing r01 session was overwritten by batch")
@@ -171,7 +166,7 @@ func TestRedditBatchDoesNotAdvanceOnFailureAndSupportsCancel(t *testing.T) {
 	if resp.CurrentID != "r01" || resp.Accounts[0].State != redditBatchStateFailed || resp.Accounts[1].State != redditBatchStatePending {
 		t.Fatalf("batch advanced past failed account r01: %+v", resp)
 	}
-	// Cancel leaves batch state consistent and does not mark r01 succeeded.
+
 	resp = ctrl.handle(context.Background(), redditBatchMessage{Action: "cancel"})
 	if resp.Status != "cancelled" || resp.Accounts[0].State != redditBatchStateFailed || resp.Accounts[1].State != redditBatchStatePending {
 		t.Fatalf("unexpected cancel state: %+v", resp)
@@ -213,7 +208,7 @@ func TestRedditBatchCancelAndPipeCloseInterruptRunningStep(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("batch step did not start")
 		}
-		// Send cancel while step is blocked in Start.
+
 		if _, err := io.WriteString(inW, `{"action":"cancel"}`+"\n"); err != nil {
 			t.Fatal(err)
 		}
@@ -222,7 +217,7 @@ func TestRedditBatchCancelAndPipeCloseInterruptRunningStep(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("cancel message did not interrupt running batch step")
 		}
-		// Read step response and cancel response, then close stdin.
+
 		if _, err := reader.ReadString('\n'); err != nil {
 			t.Fatal(err)
 		}
@@ -299,7 +294,7 @@ func TestRedditBatchRestartResumeAndContinueWithNodeRSPayloads(t *testing.T) {
 		verify := func(_ context.Context, _ worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
 			return worker.VerifiedRedditIdentity{ID: "t2_r01", Username: "User01"}, nil
 		}
-		// Pre-restart: step pauses in challenge and stores expected username.
+
 		ctrl1 := newRedditLoginBatchController(dir, &fakeRedditBackend{
 			startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 				return &redditBrowserLoginResult{
@@ -315,7 +310,6 @@ func TestRedditBatchRestartResumeAndContinueWithNodeRSPayloads(t *testing.T) {
 		}
 		ctrl1.close()
 
-		// Post-restart: new controller receives exact node.rs payload {"action":"resume"}.
 		harvestBackend := &fakeRedditBackend{
 			harvestFn: func(_ context.Context, _ redditBrowserLoginOperation) (*redditBrowserLoginResult, error) {
 				return validFakeRedditResult("r01"), nil
@@ -350,7 +344,6 @@ func TestRedditBatchRestartResumeAndContinueWithNodeRSPayloads(t *testing.T) {
 		ctrl1.handle(context.Background(), redditBatchMessage{Action: "step", ID: "r01", Username: "User01", Password: "pw"})
 		ctrl1.close()
 
-		// Post-restart: new controller receives exact node.rs continue payload (no username).
 		harvestBackend := &fakeRedditBackend{
 			harvestFn: func(_ context.Context, _ redditBrowserLoginOperation) (*redditBrowserLoginResult, error) {
 				return validFakeRedditResult("r01"), nil
@@ -405,7 +398,6 @@ func TestRedditBatchRejectsInvalidUsernamesAndClearsUsernameOnCancelAndFailure(t
 		t.Fatalf("invalid username leaked into batch state: %+v err=%v", saved, err)
 	}
 
-	// Challenge -> cancel clears Username and status after cancel passes projection rules.
 	challengeBackend := &fakeRedditBackend{
 		startFn: func(_ context.Context, _ redditBrowserLoginRequest) (*redditBrowserLoginResult, error) {
 			return &redditBrowserLoginResult{

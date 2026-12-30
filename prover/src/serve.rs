@@ -1,39 +1,3 @@
-//! `scarlett-prover serve`: one long-lived helper per node process that runs
-//! the node's web hops over warm verifier connections (design C1). It keeps
-//! a small pool of connections that have done nothing but TCP, TLS and
-//! PING, so a hop skips the verifier's TCP and TLS round trips, and it reuses
-//! the connection a verifier keeps after a session (transport 2) for the
-//! job's next redirect hop.
-//!
-//! Messages both ways are length-delimited JSON: a big-endian u32 length,
-//! then that many bytes, at most 1 MiB. Requests, on stdin:
-//!
-//! - `{"type":"pool","size":2,"verifier":"host:port","verifier_ca_file":null,"plaintext_fixture":false}`
-//!   sets the verifier and how many warm connections to keep (0 to 4).
-//! - `{"type":"hop","id":"<id>","job":"<key>","input":{…}}` starts a hop:
-//!   `input` is `relay-web`'s input without `predial`, its `token`
-//!   optional. Without one the hop takes a connection and waits for
-//!   `token`. A redirect hop gets the connection its previous hop left: the
-//!   daemon groups a job's hops by their token (they share it), or by `job`
-//!   when given.
-//! - `{"type":"token","id":"<id>","token":"<64 lowercase hex>"}`: the
-//!   accept returned the token; the hop runs.
-//! - `{"type":"cancel","id":"<id>"}`: the accept failed. The hop ends; it
-//!   sent nothing and reached no target. Ignored once a token was given.
-//!
-//! Replies, on stdout: `{"type":"ready","version":1}` once at start; per
-//! hop `{"type":"presenting","id"}` right before its token goes out (it is
-//! written and flushed first, so a node that never saw it knows the token
-//! was not sent), then one of `{"type":"summary","id","summary":{…}}`
-//! (`relay-web`'s summary), `{"type":"error","id","class","error",
-//! "presented","diagnostics"}` or `{"type":"cancelled","id","diagnostics"}`.
-//! It exits when stdin ends. Nothing else is ever written to stdout.
-//!
-//! Pool policy: warm connections are pinged once dialed (which gives them
-//! the verifier's long wait) and every 15 s, and retired after 45 s idle.
-//! One taken is replaced in the background at once. A connection that turns
-//! out dead before its token was sent is dropped and the hop dials fresh.
-
 use std::{
     collections::HashMap,
     panic::AssertUnwindSafe,
@@ -59,40 +23,32 @@ use crate::{
 };
 
 pub const VERSION: u32 = 1;
-/// The largest message either way.
+
 const MAX_MESSAGE: usize = 1 << 20;
-/// The most warm connections a node may ask for, and hops at once.
+
 const MAX_POOL: usize = 4;
 const MAX_HOPS: usize = 64;
-/// Pool upkeep: how often, when to ping an idle connection, when to retire it.
+
 const TICK: Duration = Duration::from_millis(500);
 const PING_EVERY: Duration = Duration::from_secs(15);
 const RETIRE_AFTER: Duration = Duration::from_secs(45);
-/// How long a connection a redirect hop left waits for the job's next hop.
+
 const RESERVE_FOR: Duration = Duration::from_secs(10);
 
-/// The daemon's stderr goes to the node's log, line by line: a few lines
-/// always (the pool losing or finding the verifier), and every hop's steps
-/// as well with `SCARLETT_SERVE_LOG=1`, which the node sets for
-/// `SCARLETT_WEB_DAEMON_LOG=1`. A line carries hop ids, steps, classes and
-/// times: never a token, a job, or a target's URL or address.
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
-/// Writes one log line.
 pub fn note(line: std::fmt::Arguments) {
     let ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis();
     eprintln!("+{ms}ms {line}");
 }
 
-/// Writes one log line in verbose mode only.
 pub fn detail(line: std::fmt::Arguments) {
     if VERBOSE.load(Ordering::Relaxed) {
         note(line);
     }
 }
 
-/// What a hop is doing now, for the stuck-hop watch and the verbose log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     WaitingForToken,
@@ -113,8 +69,6 @@ impl Step {
         }
     }
 
-    /// How long a hop may stay in this step before the log says so: a
-    /// session may stream a large page for minutes; the rest takes seconds.
     fn noteworthy_after(self) -> Duration {
         match self {
             Step::InSession => Duration::from_secs(120),
@@ -123,8 +77,6 @@ impl Step {
     }
 }
 
-/// Each running hop's step and since when. The upkeep notes, once per step,
-/// a hop that stays in one for long: a hop that hangs shows where.
 #[derive(Default)]
 pub struct Steps(Mutex<HashMap<String, (Step, Instant, bool)>>);
 
@@ -148,11 +100,8 @@ impl Steps {
     }
 }
 
-/// How long past its deadline a hop may take to reply. Every step keeps to
-/// the deadline on its own; this bounds whatever does not.
 const REPLY_GRACE: Duration = Duration::from_secs(1);
 
-/// Reads one message; `None` at end of input between messages.
 pub async fn read_message<R: AsyncRead + Unpin>(input: &mut R) -> Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match input.read_exact(&mut len).await {
@@ -208,7 +157,6 @@ impl Reply {
     }
 }
 
-/// A reply on its way to stdout, and who wants to know it was written.
 struct Out {
     reply: Reply,
     written: Option<oneshot::Sender<()>>,
@@ -222,7 +170,6 @@ impl Replies {
         let _ = self.0.send(Out { reply, written: None });
     }
 
-    /// Sends `reply` and waits until it is written and flushed.
     async fn written(&self, reply: Reply) -> Result<()> {
         let (written, done) = oneshot::channel();
         self.0.send(Out { reply, written: Some(written) }).ok().context("stdout is gone")?;
@@ -230,7 +177,6 @@ impl Replies {
     }
 }
 
-/// Warm connections, and the ones a job's redirect hop left for its next.
 #[derive(Default)]
 struct Pool {
     verifier: Option<VerifierAddress>,
@@ -238,7 +184,7 @@ struct Pool {
     idle: Vec<Idle>,
     reserved: HashMap<String, (Idle, Instant)>,
     dialing: usize,
-    /// Dial failures in a row, and when the next refill may dial.
+
     failures: u32,
     retry_at: Option<Instant>,
 }
@@ -249,9 +195,7 @@ struct Idle {
 }
 
 impl Idle {
-    /// A connection the verifier gives only the short wait (a pre-dial
-    /// that was cancelled before its PING) is pinged at the next upkeep,
-    /// which gives it the long one.
+
     fn new(link: Link) -> Self {
         let pinged = if link.long_wait() { Instant::now() } else { Instant::now().checked_sub(PING_EVERY).unwrap_or_else(Instant::now) };
         Self { link, pinged }
@@ -302,7 +246,6 @@ struct CancelRequest {
     id: String,
 }
 
-/// The key a job's hops share, from their token: never the token itself.
 fn token_key(token: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(token.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
@@ -312,7 +255,6 @@ fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Runs the daemon on these streams until `input` ends.
 pub async fn run<R, W>(mut input: R, output: W) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -328,7 +270,7 @@ where
         while let Some(Out { reply, written }) = outbox.recv().await {
             let Ok(message) = serde_json::to_vec(&reply) else { continue };
             if write_message(&mut output, &message).await.is_err() {
-                // The node is gone; nothing more can be told.
+
                 return;
             }
             detail(format_args!("{} {} written", reply.kind(), reply.id()));
@@ -371,7 +313,7 @@ where
     .await;
     upkeep.abort();
     drop(shared);
-    // Replies already queued still go out.
+
     let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
     result
 }
@@ -380,7 +322,7 @@ fn set_pool(shared: &Shared, request: PoolRequest) {
     let verifier = VerifierAddress { address: request.verifier, ca_file: request.verifier_ca_file, plaintext_fixture: request.plaintext_fixture };
     let mut pool = shared.pool.lock().unwrap_or_else(|e| e.into_inner());
     if pool.verifier.as_ref() != Some(&verifier) {
-        // Another verifier: nothing from the old one is kept.
+
         pool.idle.clear();
         pool.reserved.clear();
         pool.failures = 0;
@@ -418,8 +360,7 @@ fn start_hop(shared: &Arc<Shared>, request: HopRequest) {
         let trace = Trace::new();
         let begun = Instant::now();
         let presented = AtomicBool::new(false);
-        // Whatever happens inside, the hop ends in a reply: a panic is
-        // answered as a failure, never with silence.
+
         let reply = match AssertUnwindSafe(hop(&shared, &id, job, input, started, &trace, &presented)).catch_unwind().await {
             Ok(reply) => reply,
             Err(_) => {
@@ -437,13 +378,10 @@ fn start_hop(shared: &Arc<Shared>, request: HopRequest) {
     });
 }
 
-/// The reply for a hop that failed with `error`.
 fn failure(id: &str, error: node::WebError, presented: bool, trace: &Trace) -> Reply {
     Reply::Error { id: id.to_owned(), class: error.class, error: node::loggable_cause(&error.error), presented, diagnostics: trace.snapshot().ended(Outcome::Error) }
 }
 
-/// One hop, start to reply, by its deadline. `presented` is set once the
-/// hop announces its token: from then on its session may have been spent.
 async fn hop(shared: &Arc<Shared>, id: &str, job: Option<String>, input: Value, started: oneshot::Receiver<Start>, trace: &Trace, presented: &AtomicBool) -> Reply {
     let request: WebRequest = match serde_json::from_value(input) {
         Ok(request) => request,
@@ -465,9 +403,8 @@ async fn hop(shared: &Arc<Shared>, id: &str, job: Option<String>, input: Value, 
     }
 }
 
-/// A prepared hop: its connection, its token, its session.
 async fn run_hop(shared: &Arc<Shared>, id: &str, job: Option<String>, hop: &Hop, started: oneshot::Receiver<Start>, trace: &Trace, presented: &AtomicBool) -> Reply {
-    // Tests reach the guards above with hops that fail in ways no input can cause.
+
     #[cfg(test)]
     {
         if id.starts_with("panics") {
@@ -479,8 +416,7 @@ async fn run_hop(shared: &Arc<Shared>, id: &str, job: Option<String>, hop: &Hop,
     }
     let failed = |error: node::WebError, presented: bool| failure(id, error, presented, trace);
     let verifier = hop.verifier();
-    // The job's hops share their token; a hop that has it can take the
-    // connection the job's last hop left.
+
     let affinity = job.clone().or_else(|| hop.token().map(token_key));
     let source = match checkout(shared, affinity.as_deref(), &verifier) {
         Some(mut link) => {
@@ -505,7 +441,7 @@ async fn run_hop(shared: &Arc<Shared>, id: &str, job: Option<String>, hop: &Hop,
             }))
         }
     };
-    // Whatever was taken is replaced in the background.
+
     shared.upkeep.notify_one();
     let (token, source) = match hop.token() {
         Some(token) => (token.to_owned(), source),
@@ -551,7 +487,7 @@ async fn run_hop(shared: &Arc<Shared>, id: &str, job: Option<String>, hop: &Hop,
     };
     match node::finish(hop, &token, source, trace, presenting).await {
         Ok((mut summary, kept)) => {
-            // The job's next hop takes the connection its redirect left.
+
             give_back(shared, affinity.as_deref(), kept, !summary.is_final);
             summary.diagnostics = Some(trace.snapshot());
             Reply::Summary { id: id.to_owned(), summary }
@@ -563,8 +499,6 @@ async fn run_hop(shared: &Arc<Shared>, id: &str, job: Option<String>, hop: &Hop,
     }
 }
 
-/// A connection for a hop: the one this job's last hop left, else the
-/// most recently used warm one that is still usable. Dead ones are dropped.
 fn checkout(shared: &Shared, job: Option<&str>, verifier: &VerifierAddress) -> Option<Link> {
     let mut pool = shared.pool.lock().unwrap_or_else(|e| e.into_inner());
     if pool.verifier.as_ref() != Some(verifier) {
@@ -583,8 +517,6 @@ fn checkout(shared: &Shared, job: Option<&str>, verifier: &VerifierAddress) -> O
     None
 }
 
-/// Takes back a connection on which nothing is pending: for `job`'s next
-/// hop when `reserve`, else into the pool while it wants one.
 fn give_back(shared: &Shared, job: Option<&str>, link: Option<Link>, reserve: bool) {
     let Some(mut link) = link else { return };
     if !link.usable() {
@@ -600,7 +532,6 @@ fn give_back(shared: &Shared, job: Option<&str>, link: Option<Link>, reserve: bo
     }
 }
 
-/// Keeps the pool: pings, retires, expires reservations, refills.
 async fn upkeep(shared: Arc<Shared>) {
     loop {
         tokio::select! {
@@ -611,7 +542,7 @@ async fn upkeep(shared: Arc<Shared>) {
         let (to_ping, dials, verifier) = {
             let mut pool = shared.pool.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            // A redirect's connection the job did not come back for joins the pool.
+
             let expired: Vec<String> = pool.reserved.iter().filter(|(_, (_, at))| now.duration_since(*at) >= RESERVE_FOR).map(|(job, _)| job.clone()).collect();
             for job in expired {
                 if let Some((idle, _)) = pool.reserved.remove(&job) {
@@ -620,7 +551,7 @@ async fn upkeep(shared: Arc<Shared>) {
             }
             let before = pool.idle.len();
             pool.idle.retain(|idle| idle.link.idle() < RETIRE_AFTER);
-            // Oldest first out when there are more than wanted.
+
             let excess = pool.idle.len().saturating_sub(pool.size);
             pool.idle.drain(..excess);
             if pool.idle.len() < before {
@@ -658,7 +589,7 @@ async fn upkeep(shared: Arc<Shared>) {
         for _ in 0..dials {
             let (shared, verifier) = (shared.clone(), verifier.clone());
             tokio::spawn(async move {
-                // A warm connection pings at once, which gives it the verifier's long wait.
+
                 let started = Instant::now();
                 let dialed = async {
                     let mut link = Link::dial(&verifier, None).await?;
@@ -681,7 +612,7 @@ async fn upkeep(shared: Arc<Shared>) {
                         }
                     }
                     Err(e) => {
-                        // 1, 2, 4 … 30 s between tries while the verifier cannot be reached.
+
                         pool.failures += 1;
                         let backoff = Duration::from_secs(1u64 << pool.failures.min(5)).min(Duration::from_secs(30));
                         pool.retry_at = Some(Instant::now() + backoff);
@@ -701,7 +632,6 @@ async fn upkeep(shared: Arc<Shared>) {
 pub(crate) mod tests {
     use super::*;
 
-    /// A daemon on in-memory pipes: its request writer and reply reader.
     pub(crate) struct Daemon {
         requests: tokio::io::DuplexStream,
         replies: tokio::io::DuplexStream,
@@ -727,8 +657,6 @@ pub(crate) mod tests {
             serde_json::from_slice(&message).unwrap()
         }
 
-        /// The next reply for hop `id` that is not `presenting`, and whether
-        /// `presenting` came before it.
         pub(crate) async fn result(&mut self, id: &str) -> (Value, bool) {
             let mut presenting = false;
             loop {
@@ -766,8 +694,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn requests_are_checked_and_ends_of_input_stop_the_daemon() {
         let mut daemon = Daemon::start().await;
-        // A pool request with a field it does not know ends the daemon (below);
-        // a hop with a bad id, a hop that cannot run, an unknown token: told, ignored.
+
         daemon.send(serde_json::json!({"type": "hop", "id": "bad id", "input": {}})).await;
         let reply = daemon.next().await;
         assert_eq!((reply["type"].as_str(), reply["class"].as_str(), reply["presented"].as_bool()), (Some("error"), Some("fetch_failed"), Some(false)));
@@ -777,7 +704,7 @@ pub(crate) mod tests {
         daemon.send(serde_json::json!({"type": "token", "id": "nobody", "token": "a".repeat(64)})).await;
         daemon.send(serde_json::json!({"type": "cancel", "id": "nobody"})).await;
         assert!(daemon.close().await.unwrap().is_ok());
-        // An unknown request, or an unknown field, ends it with an error.
+
         for request in [serde_json::json!({"type": "shell"}), serde_json::json!({"type": "pool", "size": 2, "verifier": "127.0.0.1:1", "verifier_ca_file": null, "extra": 1})] {
             let mut daemon = Daemon::start().await;
             daemon.send(request).await;

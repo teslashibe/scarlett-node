@@ -25,9 +25,6 @@ var errDuplicateXIdentity = errors.New("duplicate X account")
 var errXIdentityUnverified = errors.New("X identity verification required")
 var errXIdentityMismatch = errors.New("X account identity changed")
 
-// This is private local metadata, never a coordinator claim. Only an
-// authenticated Viewer response may supply ID and Username. Stamp binds it to
-// the exact credential bytes that were checked, including proxy affinity.
 type xIdentityFile struct {
 	Version    int                                 `json:"version"`
 	Identities map[string]worker.VerifiedXIdentity `json:"identities"`
@@ -84,8 +81,6 @@ func loadXIdentities(dir string) (xIdentityFile, error) {
 	return f, nil
 }
 
-// Duplicate object keys are ambiguous even in a private sidecar. Accept only
-// the single bounded object tree expected by the versioned decoder below.
 func uniqueIdentityJSON(raw []byte) bool {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	var value func(int) bool
@@ -118,9 +113,6 @@ func uniqueIdentityJSON(raw []byte) bool {
 	return value(0) && d.Decode(new(any)) == io.EOF
 }
 
-// xCredentialStamp also binds browser sessions with proxy affinity. Such a
-// session may be verified for account management while XConfigured still
-// rejects it for the proof transport; this fingerprint never establishes readiness.
 func xCredentialStamp(path string) string {
 	raw, err := readLocalFile(path, 65536)
 	if err != nil {
@@ -163,8 +155,6 @@ func writeXIdentities(dir string, f xIdentityFile) error {
 	return writeLocalFile(dir, filepath.Base(xIdentitiesPath(dir)), raw)
 }
 
-// Runtime observers take only this lock. CLI commits always take the registry
-// lock first, then this lock. No provider or browser request holds either.
 func lockXIdentities(dir string) (*os.File, error) {
 	if localfs.CheckOwnedDir(dir) != nil {
 		return nil, errors.New("X identities directory must be private and owned")
@@ -186,9 +176,6 @@ func pruneXIdentities(f *xIdentityFile, registry accountFile, keep string) {
 	}
 }
 
-// saveXIdentity is the warm-client observation path. It rechecks the saved
-// stamp so a delayed client build cannot bind a replacement session. Retired
-// paths can be pruned: active drains retain their identity in the account pool.
 func saveXIdentity(dir, path string, identity worker.VerifiedXIdentity) error {
 	path = filepath.Clean(path)
 	if !validXIdentityPath(path) || !validXIdentity(identity) || xCredentialStamp(path) != identity.Stamp {
@@ -259,9 +246,6 @@ func verifyXCredential(ctx context.Context, path string, verify xSessionVerifier
 	return identity, nil
 }
 
-// Legacy registrations have no sidecar yet. Authenticate usable unknown
-// sessions before duplicate admission; expired or unverifiable registrations
-// cannot silently permit a duplicate identity. This runs outside registry locks.
 func verifyRegisteredXIdentities(ctx context.Context, dir string, registry accountFile, exclude string, verify xSessionVerifier) error {
 	identities, err := loadXIdentities(dir)
 	if err != nil {
@@ -274,7 +258,7 @@ func verifyRegisteredXIdentities(ctx context.Context, dir string, registry accou
 		if account.Service != "x_read" || account.Path == exclude {
 			continue
 		}
-		// Proxy affinity affects proof readiness, not account identity admission.
+
 		stamp := xCredentialStamp(account.Path)
 		if stamp == "" {
 			continue
@@ -298,8 +282,6 @@ func verifyRegisteredXIdentities(ctx context.Context, dir string, registry accou
 	return ctx.Err()
 }
 
-// Caller holds the account-registry and identity locks. Rechecking the live
-// registry and stamps closes concurrent add/reconnect and credential-edit races.
 func rejectDuplicateXIdentity(registry accountFile, identities xIdentityFile, candidate providerAccount, identity worker.VerifiedXIdentity) error {
 	for _, account := range registry.Accounts {
 		if account.Service != "x_read" || account.ID == candidate.ID {
@@ -348,9 +330,6 @@ func ensureOwnedAccountDir(path string) error {
 	return localfs.CheckOwnedDir(path)
 }
 
-// Reusing a removed nickname must never overwrite the session that an accepted
-// job is draining with. The first generation keeps the legacy layout; every
-// subsequent generation receives its own exclusively created directory.
 func newOwnedXSessionPath(dir, id string) (string, error) {
 	path, err := newOwnedAccountDirectory(dir, "x_read", id)
 	if err != nil {
@@ -360,7 +339,7 @@ func newOwnedXSessionPath(dir, id string) (string, error) {
 }
 
 func newOwnedAccountDirectory(dir, service, id string) (string, error) {
-	if !validAccountID(id) || service != "x_read" && service != "reddit_read" && service != "codex" {
+	if !validAccountID(id) || service != "x_read" && service != "reddit_read" {
 		return "", errors.New("invalid account ID")
 	}
 	accounts := filepath.Join(dir, "accounts")

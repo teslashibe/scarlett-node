@@ -21,9 +21,6 @@ func ref(n int) OfferRef {
 	return OfferRef{JobID: fmt.Sprintf("00000000-0000-4000-8000-%012d", n), Attempt: fmt.Sprintf("00000000-0000-4000-9000-%012d", n)}
 }
 
-// The record keeps each canonical offer once, in arrival order, drops the
-// oldest past 64, hands everything over and empties on take, and puts back
-// what an unanswered heartbeat carried ahead of newer offers.
 func TestOffersSeenAccumulatesDedupsCapsAndClears(t *testing.T) {
 	var s offersSeen
 	if got := s.take(); got == nil || len(got) != 0 {
@@ -34,8 +31,7 @@ func TestOffersSeenAccumulatesDedupsCapsAndClears(t *testing.T) {
 	}
 	s.record(ref(1), ref(2), ref(1))
 	s.record(ref(2), ref(3))
-	// Identifiers the coordinator never issues are left out: an uppercase or
-	// braced UUID, the nil UUID, an opaque legacy ID and an empty one.
+
 	upper := OfferRef{JobID: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", Attempt: ref(4).Attempt}
 	s.record(upper, OfferRef{JobID: uuid.Nil.String(), Attempt: ref(5).Attempt}, OfferRef{JobID: "synthetic", Attempt: "1"}, OfferRef{}, OfferRef{JobID: "{" + ref(6).JobID + "}", Attempt: ref(6).Attempt})
 	if got := s.take(); !reflect.DeepEqual(got, []OfferRef{ref(1), ref(2), ref(3)}) {
@@ -51,7 +47,7 @@ func TestOffersSeenAccumulatesDedupsCapsAndClears(t *testing.T) {
 	if len(got) != MaxOffersSeen || got[0] != ref(7) || got[MaxOffersSeen-1] != ref(70) {
 		t.Fatalf("cap kept %d from %v to %v", len(got), got[0], got[len(got)-1])
 	}
-	// An unanswered heartbeat's acknowledgements go first next time, once.
+
 	s.record(ref(100))
 	s.restore([]OfferRef{ref(98), ref(99), ref(100)})
 	if got := s.take(); !reflect.DeepEqual(got, []OfferRef{ref(98), ref(99), ref(100)}) {
@@ -97,9 +93,6 @@ func leaseJSON(t *testing.T, n int) json.RawMessage {
 	return raw
 }
 
-// Every offer in a decoded answer is acknowledged on the next heartbeat, an
-// offer that does not decode included; a heartbeat that is not answered hands
-// its acknowledgements to the one after it, and an answered one clears them.
 func TestPollAcknowledgesOffersOnTheNextHeartbeat(t *testing.T) {
 	unreadable := fmt.Sprintf(`{"version":%q,"job_id":%q,"attempt":%q,"fence":"00000000-0000-4000-a000-000000000003","lease_deadline":"tomorrow"}`, Version, ref(3).JobID, ref(3).Attempt)
 	server := &heartbeatServer{answers: []func(http.ResponseWriter){
@@ -146,13 +139,11 @@ func TestPollAcknowledgesOffersOnTheNextHeartbeat(t *testing.T) {
 	}
 }
 
-// An answer may carry eight leases of the largest size the node accepts for
-// one; the heartbeat fixture's two offers and node health decode as written.
 func TestPollReadsSeveralFullLeases(t *testing.T) {
-	big := strings.Repeat("p", 100<<10)
+	big := json.RawMessage(`{"padding":"` + strings.Repeat("p", 100<<10) + `"}`)
 	var leases []string
 	for n := 1; n <= MaxLeasesPerReply; n++ {
-		l := Lease{Version: Version, ServiceType: "codex", JobID: ref(n).JobID, Attempt: ref(n).Attempt, Fence: ref(n).Attempt, Prompt: big, AcceptanceRequired: true}
+		l := Lease{Version: Version, ServiceType: "x_read", JobID: ref(n).JobID, Attempt: ref(n).Attempt, Fence: ref(n).Attempt, XPayload: big, AcceptanceRequired: true}
 		raw, _ := json.Marshal(l)
 		leases = append(leases, string(raw))
 	}
@@ -168,7 +159,7 @@ func TestPollReadsSeveralFullLeases(t *testing.T) {
 	defer ts.Close()
 	c := New(ts.URL, "demo")
 	reply, err := c.Poll(context.Background(), Heartbeat{Version: Version, NodeID: "node"})
-	if err != nil || len(reply.Leases) != MaxLeasesPerReply || reply.Leases[7].Prompt != big {
+	if err != nil || len(reply.Leases) != MaxLeasesPerReply || len(reply.Leases[7].XPayload) != len(big) {
 		t.Fatalf("eight full leases: %d, %v", len(reply.Leases), err)
 	}
 	reply, err = c.Poll(context.Background(), Heartbeat{Version: Version, NodeID: "node"})
@@ -177,8 +168,6 @@ func TestPollReadsSeveralFullLeases(t *testing.T) {
 	}
 }
 
-// A rejection names the attempt, fence and reason of an offer never accepted,
-// on the job's reject route; 409 attempt_conflict is reported with its code.
 func TestRejectSendsTheAttemptAndReason(t *testing.T) {
 	type call struct {
 		path string

@@ -190,8 +190,7 @@ func TestProofTrafficWriteFaultAndLegacyRecord(t *testing.T) {
 	if err != nil || pending[0].ProofTraffic != nil {
 		t.Fatal("invented zero metrics", err)
 	}
-	// A too-small atomic record budget faults persistence after reading the old
-	// record. A refused reservation must leave no helper claim on disk.
+
 	stat, err := os.Stat(filepath.Join(dir, key(r)+".json"))
 	if err != nil {
 		t.Fatal(err)
@@ -238,8 +237,6 @@ func TestProofTrafficCompletionWriteFaultStaysUnknown(t *testing.T) {
 	}
 }
 
-// A web page with five redirects runs six helper hops under one attempt, and
-// the attempt is bound to the account-free web service.
 func TestProofTrafficHoldsSixWebHops(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "attempts")
 	j := open(t, dir)
@@ -282,11 +279,6 @@ func TestProofTrafficHoldsSixWebHops(t *testing.T) {
 	}
 }
 
-// Ready after a proven run marks the traffic finished in the same write that
-// keeps the report, one journal write fewer than FinishProofTraffic then
-// Ready; plain Ready, which recovery uses, leaves the marker alone. Both keep
-// the exact report bytes, and a repeat of the same report is answered as
-// before.
 func TestReadyAfterProofFinishesTrafficInOneWrite(t *testing.T) {
 	for _, afterProof := range []bool{true, false} {
 		dir := filepath.Join(t.TempDir(), "attempts")

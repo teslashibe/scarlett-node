@@ -32,8 +32,7 @@ func xOnlyRegistry(t *testing.T, p *servicePool) accountFile {
 func TestVerifiedXAliasesShareOneAdmissionLane(t *testing.T) {
 	p := multiPool(t)
 	f := xOnlyRegistry(t, p)
-	// Different valid credentials and different local names describe one
-	// authenticated user. A more permissive alias cannot enlarge its lane.
+
 	f.Accounts[0].Concurrency = 2
 	saveAccountFixture(t, p, f)
 	if err := localfs.WriteAtomic(f.Accounts[1].Path, []byte(`{"auth_token":"same-user-second-session","ct0":"same-user-second-csrf"}`), true); err != nil {
@@ -73,7 +72,7 @@ func TestVerifiedXAliasesShareOneAdmissionLane(t *testing.T) {
 		}
 		p.finishAccount(lease, "")
 	}
-	// Private aliases/verified handles stay out of the service heartbeat.
+
 	raw, err := json.Marshal(p.health())
 	if err != nil {
 		t.Fatal(err)
@@ -148,11 +147,11 @@ func TestManagedXRequiresCurrentVerifiedIdentity(t *testing.T) {
 			if h := healthKind(t, p, "x_read"); h.Capacity != 0 || h.InFlight != 0 {
 				t.Fatalf("unverified identity advertised X supply: %+v", h)
 			}
-			codex, ok := p.acquireAccount("codex")
+			reddit, ok := p.acquireAccount("reddit_read")
 			if !ok {
-				t.Fatal("X metadata failure disabled an independent Codex account")
+				t.Fatal("X metadata failure disabled an independent Reddit account")
 			}
-			p.finishAccount(codex, "")
+			p.finishAccount(reddit, "")
 			for _, s := range p.accountStatus() {
 				if s.Service == "x_read" && s.Capacity != 0 {
 					t.Fatalf("unverified local status retained capacity: %+v", s)
@@ -179,8 +178,7 @@ func TestOldXAttemptCannotPoisonReplacementUser(t *testing.T) {
 					t.Fatal(err)
 				}
 				saveVerifiedXFixture(t, p, old.config.XSession, "789", "new_fixture")
-				// Exercise the replacement while the original identity is still
-				// pinned by a job, before its delayed result reaches the pool.
+
 				_ = p.accountStatus()
 				if !restBeforeReplacement {
 					old.config.AccountCooldown(2 * time.Hour)
@@ -399,7 +397,7 @@ func TestDrainingUnknownLegacyXAttemptBindsIdentityAndRest(t *testing.T) {
 	}
 	saveAccountFixture(t, p, accountFile{Version: 1, Accounts: []providerAccount{{ID: "managed", Service: "x_read", Path: path, Concurrency: 1}}})
 	saveVerifiedXFixture(t, p, path, "123", "same_user")
-	_ = p.accountStatus() // The old registration now drains while validation finishes.
+	_ = p.accountStatus()
 	p.xIdentityValidated(old.config.XSession, worker.VerifiedXIdentity{ID: "123", Username: "same_user", Stamp: old.xStamp})
 	if old.xIdentity != "123" || !old.account.removed {
 		t.Fatal("late validation did not bind accepted work independently of registration")

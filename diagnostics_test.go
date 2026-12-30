@@ -16,6 +16,7 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/config"
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 	"github.com/teslashibe/scarlett-node/internal/diagnostics"
+	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
 func TestDiagnosticMetadataExcludesPrivateLeaseContent(t *testing.T) {
@@ -31,7 +32,7 @@ func TestDiagnosticMetadataExcludesPrivateLeaseContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{l.Prompt, "PRIVATE_QUERY", "PRIVATE_HANDLE", "PRIVATE_PLAN", "PRIVATE_TOKEN", `"fence"`, `"job_id"`} {
+	for _, secret := range []string{"PRIVATE_QUERY", "PRIVATE_HANDLE", "PRIVATE_PLAN", "PRIVATE_TOKEN", `"fence"`, `"job_id"`} {
 		if bytes.Contains(raw, []byte(secret)) {
 			t.Fatal("private lease data entered diagnostics")
 		}
@@ -46,8 +47,6 @@ func TestDiagnosticMetadataExcludesPrivateLeaseContent(t *testing.T) {
 	}
 }
 
-// A search is labelled with its page count, one to ten, so a ten-page search
-// gets its own row; a count past the bound is clamped and never refused.
 func TestDiagnosticSearchPagesUpToTen(t *testing.T) {
 	for _, tc := range []struct{ pages, want int }{{1, 1}, {3, 3}, {4, 4}, {10, 10}, {11, 10}} {
 		store := diagnostics.New(privateTestDir(t))
@@ -63,21 +62,20 @@ func TestDiagnosticSearchPagesUpToTen(t *testing.T) {
 }
 
 func TestDiagnosticsPreserveReportsWhenStorageFails(t *testing.T) {
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
 	for _, status := range []int{http.StatusNoContent, http.StatusPartialContent} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			dir := privateTestDir(t)
-			// A directory where the optional history file belongs rejects publication.
 			if err := os.Mkdir(filepath.Join(dir, "diagnostics-v1.json"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			store := diagnostics.New(dir)
 			journal := testJournal(t, filepath.Join(privateTestDir(t), "attempts"))
 			l := testLease()
-			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				time.Sleep(8 * time.Millisecond)
-				io.WriteString(w, `{"model":"gpt-5.6-luna","choices":[{"message":{"content":"synthetic answer"},"finish_reason":"stop"}],"usage_source":"upstream","usage":{"prompt_tokens":8,"completion_tokens":4}}`)
-			}))
-			defer provider.Close()
+			fixtureDir := privateTestDir(t)
+			prover := writeSyntheticRedditProver(t, fixtureDir, "", 10)
+			session := writeSyntheticRedditSession(t, fixtureDir)
 			var report []byte
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				report, _ = io.ReadAll(r.Body)
@@ -90,10 +88,10 @@ func TestDiagnosticsPreserveReportsWhenStorageFails(t *testing.T) {
 			}))
 			defer server.Close()
 			client := coordinator.New(server.URL, "synthetic-token")
-			cfg := config.Config{Executor: config.ExecutorGateway, Profile: l.Profile, Gateway: provider.URL, MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: time.Second}
+			cfg := config.Config{Executor: config.ExecutorServices, Services: []string{"reddit_read"}, RedditSession: session, Verifier: "verifier:7047", Prover: prover, Profile: l.Profile, MaxInputBytes: 1024, InferenceTimeout: time.Second, LocalFixture: true}
 			a := beginLeaseDiagnostics(store, l)
 			ctx := a.Context(context.Background())
-			code, err := submitLease(ctx, client, cfg, l, nil, journal)
+			code, err := submitLease(ctx, client, cfg, l, journal)
 			a.Finish(diagnosticOutcome(ctx, code, err))
 			if code != "" || (err == nil) != (status == http.StatusNoContent) {
 				t.Fatal("optional diagnostics changed job outcome", code, err)
@@ -148,8 +146,6 @@ func TestDiagnosticsCommandMissingHistoryIsSafe(t *testing.T) {
 	}
 }
 
-// A browser web job is recorded as scrape in browser mode, with its browser
-// phase and upload as node spans and nothing from the page or its URL.
 func TestDiagnosticsRecordBrowserWebJobs(t *testing.T) {
 	store := diagnostics.New(privateTestDir(t))
 	raw, err := os.ReadFile("api/fixtures/lease-web-browser.json")
@@ -198,10 +194,10 @@ func TestDiagnosticsLabelRedditOperationsDistinctly(t *testing.T) {
 		l := testLease()
 		l.ServiceType = "reddit_read"
 		l.RedditRequest = &coordinator.RedditRequest{Operation: tc.op, Subreddit: "PRIVATE_SUBREDDIT", Query: "PRIVATE_QUERY"}
-		l.RedditPayload = []byte(`{"proof_mode":"mpc","exchanges":[{}]}`)
+		l.RedditPayload = []byte(`{"proof_mode":"relay","exchanges":[{}]}`)
 		beginLeaseDiagnostics(store, l).Finish("success")
 		records := store.Snapshot().Attempts
-		if len(records) != 1 || records[0].Operation != tc.want || records[0].ProofMode != "mpc" || records[0].Pages != 1 {
+		if len(records) != 1 || records[0].Operation != tc.want || records[0].ProofMode != "relay" || records[0].Pages != 1 {
 			t.Fatalf("%s recorded as %+v", tc.op, records)
 		}
 		raw, _ := json.Marshal(store.Snapshot())

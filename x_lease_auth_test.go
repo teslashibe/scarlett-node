@@ -36,7 +36,7 @@ func xLeasePool(t *testing.T, managed bool) *servicePool {
 
 func assertXLeaseState(t *testing.T, p *servicePool, l *accountLease, state string, inFlight int) {
 	t.Helper()
-	healthKind(t, p, "x_read") // Refresh aggregate and credential metadata.
+	healthKind(t, p, "x_read")
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if l.account.entry.state != state || l.account.entry.inFlight != inFlight || p.entries["x_read"].inFlight != inFlight {
@@ -142,8 +142,7 @@ func TestXLeaseReplacementRetainsAccountWideQuota(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				p := xLeasePool(t, managed)
 				if !managed {
-					// Account-wide quota requires authenticated evidence that the
-					// rotated sessions describe the same provider user.
+
 					p.xIdentityValidated(p.config.XSession, worker.VerifiedXIdentity{ID: "123", Username: "fixture_one", Stamp: worker.XSessionStamp(p.config.XSession)})
 				}
 				older, ok := p.acquireAccount("x_read")
@@ -175,7 +174,7 @@ func TestXLeaseReplacementRetainsAccountWideQuota(t *testing.T) {
 				if !beforeReplacement {
 					quota()
 				}
-				// A later short reset cannot shorten the authoritative account cooldown.
+
 				older.config.AccountCooldown(time.Minute)
 				p.finishAccount(older, "auth_required")
 				assertXLeaseState(t, p, older, "exhausted", 0)

@@ -13,8 +13,6 @@ import (
 
 const desktopPacingFixturePath = "../../desktop/tests/fixtures/pacing-diagnostics-v1.json"
 
-// desktopPacingFixture uses only synthetic metadata and the real collector.
-// Fixed clocks make its wire output reproducible without providers or sleeps.
 func desktopPacingFixture(t *testing.T) Snapshot {
 	t.Helper()
 	s := New(privateDir(t))
@@ -43,8 +41,7 @@ func desktopPacingFixture(t *testing.T) Snapshot {
 		endWorker := Start(ctx, "worker", 0)
 		endPacing := Start(ctx, "pacing_wait", 1)
 		if i < 22 {
-			// Historical collectors measured this aggregate without fine phases
-			// or numerical quota snapshots. Preserve that optional wire shape.
+
 			now = now.Add(time.Duration(800+i*10) * time.Millisecond)
 		} else {
 			paced := i - 22
@@ -139,8 +136,6 @@ func TestDesktopPacingDiagnosticsFixture(t *testing.T) {
 		t.Fatal("collector success summary no longer covers every fixture attempt")
 	}
 
-	// Regenerate only this synthetic fixture after a deliberate contract change:
-	// SCARLETT_UPDATE_DESKTOP_DIAGNOSTICS_FIXTURE=1 go test ./internal/diagnostics -run '^TestDesktopPacingDiagnosticsFixture$'
 	if os.Getenv("SCARLETT_UPDATE_DESKTOP_DIAGNOSTICS_FIXTURE") == "1" {
 		if err := os.MkdirAll(filepath.Dir(desktopPacingFixturePath), 0755); err != nil {
 			t.Fatal(err)
@@ -163,9 +158,6 @@ func TestDesktopPacingDiagnosticsFixture(t *testing.T) {
 	t.Logf("diagnostics-v%d: %d synthetic attempts (%d legacy, %d paced), %d bytes", snapshot.Version, len(snapshot.Attempts), legacy, paced, len(fixture))
 }
 
-// desktopBytes is the desktop app's estimate of one retained attempt
-// (desktop/src/diagnostics.ts historyBytes). The app never receives quota
-// snapshots, so it counts one per page for every attempt but a web page.
 func desktopBytes(r Record) int {
 	total := 700 + 144*len(r.Spans)
 	if r.Operation != "scrape" {
@@ -174,11 +166,6 @@ func desktopBytes(r Record) int {
 	return total
 }
 
-// The desktop app says how far back its web page count goes once the node may
-// have dropped attempts it still had to keep for 24 hours. Busy web pages fill
-// MaxHistoryBytes long before MaxAttempts, so the app must also tell a history
-// the node trimmed for size: from the first such drop until old attempts age
-// out, its estimate stays within one attempt of the bound.
 func TestDesktopSeesWhenHistoryWasTrimmedForSize(t *testing.T) {
 	for _, mix := range []struct {
 		name  string
@@ -190,8 +177,7 @@ func TestDesktopSeesWhenHistoryWasTrimmedForSize(t *testing.T) {
 			now := base
 			s.wallNow = func() time.Time { return now }
 			s.monoNow = func() time.Time { return now }
-			// What the next snapshot would export, read in place: copying
-			// every snapshot makes this test slow under the race detector.
+
 			retained := func() (kept, bytes int) {
 				s.mu.Lock()
 				defer s.mu.Unlock()

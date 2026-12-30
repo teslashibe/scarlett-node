@@ -14,7 +14,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/config"
 )
 
-// limitHost is a host whose load the test sets.
 type limitHost struct {
 	mu   sync.Mutex
 	load HostLoad
@@ -32,7 +31,6 @@ func (h *limitHost) set(load HostLoad) {
 	h.load = load
 }
 
-// limitRig drives a limiter with a synthetic clock, host and page stream.
 type limitRig struct {
 	t       *testing.T
 	l       *WebLimiter
@@ -49,8 +47,6 @@ func newLimitRig(t *testing.T, start int) *limitRig {
 
 func (r *limitRig) advance(d time.Duration) { r.at = r.at.Add(d) }
 
-// run finishes one page admitted with inFlight pages running, proven in one
-// hop of wall time, a second after the previous one.
 func (r *limitRig) run(inFlight int, wall time.Duration) {
 	p := r.l.Admit(inFlight)
 	r.advance(time.Second)
@@ -58,8 +54,6 @@ func (r *limitRig) run(inFlight int, wall time.Duration) {
 	p.Done("", false)
 }
 
-// busy runs n pages at the limit, each proven in one hop of a steady,
-// slightly jittered wall time around base.
 func (r *limitRig) busy(n int, base time.Duration) {
 	for i := 0; i < n; i++ {
 		r.run(r.l.Limit(), base+time.Duration(i%5)*20*time.Millisecond)
@@ -86,14 +80,12 @@ func TestWebLimiterGrowsAfterTwentyHealthyPages(t *testing.T) {
 	if len(r.changes) != 1 || r.changes[0] != (WebLimitChange{From: 4, To: 5, Reason: WebLimitHealthy, At: r.at}) || r.l.Status().ChangedAt != r.at {
 		t.Fatalf("change %+v", r.changes)
 	}
-	// Twenty more at the new limit, not counting what came before it.
+
 	r.busy(19, 1500*time.Millisecond)
 	r.want(5, WebLimitHealthy)
 	r.busy(1, 1500*time.Millisecond)
 	r.want(6, WebLimitHealthy)
 
-	// A page admitted before a change ran under the old limit: it finishes
-	// healthy but counts toward neither the run nor the window.
 	early := r.l.Admit(6)
 	r.busy(20, 1500*time.Millisecond)
 	r.want(7, WebLimitHealthy)
@@ -104,7 +96,6 @@ func TestWebLimiterGrowsAfterTwentyHealthyPages(t *testing.T) {
 	r.busy(1, 1500*time.Millisecond)
 	r.want(8, WebLimitHealthy)
 
-	// Redirect chains count as one page, at the mean of their proven hops.
 	r = newLimitRig(t, 4)
 	for i := 0; i < 20; i++ {
 		p := r.l.Admit(4)
@@ -116,8 +107,6 @@ func TestWebLimiterGrowsAfterTwentyHealthyPages(t *testing.T) {
 	r.want(5, WebLimitHealthy)
 }
 
-// A node serving pages one at a time never climbs: a page counts only when
-// at least half the limit was running when it was admitted.
 func TestWebLimiterGrowsOnlyWhenTheLimitIsUsed(t *testing.T) {
 	r := newLimitRig(t, 8)
 	for i := 0; i < 100; i++ {
@@ -131,8 +120,7 @@ func TestWebLimiterGrowsOnlyWhenTheLimitIsUsed(t *testing.T) {
 }
 
 func TestWebLimiterGrowthGates(t *testing.T) {
-	// Busy CPU holds the limit; the run is kept, so the next healthy page
-	// after the CPU calms grows it.
+
 	r := newLimitRig(t, 4)
 	r.host.set(HostLoad{CPU: 0.70, CPUKnown: true})
 	r.busy(30, 1500*time.Millisecond)
@@ -142,7 +130,6 @@ func TestWebLimiterGrowthGates(t *testing.T) {
 	r.busy(1, 1500*time.Millisecond)
 	r.want(5, WebLimitHealthy)
 
-	// Memory warn holds too, and unknown CPU does not.
 	r = newLimitRig(t, 4)
 	r.host.set(HostLoad{Memory: MemoryWarn})
 	r.busy(25, 1500*time.Millisecond)
@@ -152,18 +139,16 @@ func TestWebLimiterGrowthGates(t *testing.T) {
 	r.busy(1, 1500*time.Millisecond)
 	r.want(5, WebLimitHealthy)
 
-	// A p90 above 1.25x the baseline but within 2x holds: no growth, no cut.
 	r = newLimitRig(t, 8)
 	for i := 0; i < 60; i++ {
-		r.run(1, time.Second) // the baseline only
+		r.run(1, time.Second)
 	}
 	r.busy(40, 1400*time.Millisecond)
 	r.want(8, WebLimitStart)
-	// One p90 within 1.25x again grows it: the run was kept.
+
 	r.busy(20, 1100*time.Millisecond)
 	r.want(9, WebLimitHealthy)
 
-	// Too few proven pages in the last five minutes: no latency rule yet.
 	r = newLimitRig(t, 4)
 	for i := 0; i < 20; i++ {
 		r.run(4, 1500*time.Millisecond)
@@ -179,7 +164,7 @@ func TestWebLimiterHalvesOnTimeouts(t *testing.T) {
 		pages[i] = r.l.Admit(i + 1)
 	}
 	pages[0].Hop("web_fetch_failed", 21*time.Second, true)
-	// A page counts once, however many of its hops time out.
+
 	pages[0].Hop("web_fetch_failed", 21*time.Second, true)
 	r.advance(10 * time.Second)
 	pages[1].Done("expired", true)
@@ -190,16 +175,13 @@ func TestWebLimiterHalvesOnTimeouts(t *testing.T) {
 	if len(r.changes) != 1 || r.changes[0].From != 8 || r.changes[0].To != 4 {
 		t.Fatalf("changes %+v", r.changes)
 	}
-	// The other pages were admitted under 8: their timeouts are not new
-	// evidence against 4.
+
 	for _, p := range pages[3:] {
 		p.Hop("web_connect_failed", 25*time.Second, true)
 		p.Done("web_connect_failed", false)
 	}
 	r.want(4, WebLimitTimeouts)
 
-	// At 4, three timeouts more than 60 s apart do nothing; three within
-	// 60 s halve again.
 	for i := 0; i < 3; i++ {
 		p := r.l.Admit(4)
 		p.Done("expired", true)
@@ -212,8 +194,6 @@ func TestWebLimiterHalvesOnTimeouts(t *testing.T) {
 	}
 	r.want(2, WebLimitTimeouts)
 
-	// Fast failures are not timeouts, and a failed page leaves the run of
-	// healthy pages as it was: the target said nothing about this node.
 	r = newLimitRig(t, 4)
 	r.busy(10, 1500*time.Millisecond)
 	for i := 0; i < 10; i++ {
@@ -225,7 +205,6 @@ func TestWebLimiterHalvesOnTimeouts(t *testing.T) {
 	r.busy(10, 1500*time.Millisecond)
 	r.want(5, WebLimitHealthy)
 
-	// A timeout ends the run: twenty healthy pages must follow it.
 	r = newLimitRig(t, 4)
 	r.busy(19, 1500*time.Millisecond)
 	p := r.l.Admit(4)
@@ -250,7 +229,7 @@ func TestWebLimiterHalvesOnVerifierBusy(t *testing.T) {
 	third := r.l.Admit(16)
 	third.Hop("verifier_busy", 30*time.Millisecond, false)
 	r.want(8, WebLimitVerifierBusy)
-	// A page proven after the verifier turned it away is not healthy.
+
 	third.Hop("", 1500*time.Millisecond, false)
 	third.Done("", false)
 	r.busy(19, 1500*time.Millisecond)
@@ -262,20 +241,18 @@ func TestWebLimiterHalvesOnVerifierBusy(t *testing.T) {
 func TestWebLimiterHalvesOnLatency(t *testing.T) {
 	r := newLimitRig(t, 8)
 	for i := 0; i < 200; i++ {
-		r.run(1, time.Second) // the baseline only
+		r.run(1, time.Second)
 	}
 	r.busy(19, 2500*time.Millisecond)
 	r.want(8, WebLimitStart)
 	r.busy(1, 2500*time.Millisecond)
 	r.want(4, WebLimitLatency)
-	// The window starts again at the new limit, against the same baseline.
+
 	r.busy(19, 2500*time.Millisecond)
 	r.want(4, WebLimitLatency)
 	r.busy(1, 2500*time.Millisecond)
 	r.want(2, WebLimitLatency)
 
-	// The baseline trails: once most of its pages are the slow ones, they
-	// are the baseline, and a steady p90 grows the limit again.
 	r = newLimitRig(t, 8)
 	for i := 0; i < 30; i++ {
 		r.run(1, time.Second)
@@ -284,7 +261,7 @@ func TestWebLimiterHalvesOnLatency(t *testing.T) {
 	r.want(4, WebLimitLatency)
 	r.busy(20, 2500*time.Millisecond)
 	r.want(5, WebLimitHealthy)
-	// Likewise once the fast pages are older than five minutes.
+
 	r = newLimitRig(t, 8)
 	for i := 0; i < 30; i++ {
 		r.run(1, time.Second)
@@ -303,15 +280,14 @@ func TestWebLimiterHalvesOnMemoryPressure(t *testing.T) {
 	r.advance(webLimitSampleEvery)
 	r.l.Tick()
 	r.want(8, WebLimitMemoryPressure)
-	// Pages running when it fell still hold their memory: at most one cut
-	// per webLimitPressureHold.
+
 	r.advance(webLimitSampleEvery)
 	r.l.Tick()
 	r.want(8, WebLimitMemoryPressure)
 	r.advance(webLimitPressureHold)
 	r.l.Tick()
 	r.want(4, WebLimitMemoryPressure)
-	// A finishing page applies it too.
+
 	r.advance(webLimitPressureHold)
 	r.l.Admit(1).Done("web_dns_failed", false)
 	r.want(2, WebLimitMemoryPressure)
@@ -321,7 +297,7 @@ func TestWebLimiterHalvesOnMemoryPressure(t *testing.T) {
 	if len(r.changes) != 3 {
 		t.Fatalf("changes %+v", r.changes)
 	}
-	// The host is read at most once a second.
+
 	calls := 0
 	counting := &countingHost{calls: &calls}
 	l := NewWebLimiter(WebLimitOptions{Min: 2, Start: 4, Max: 16, Host: counting, Now: func() time.Time { return r.at }})
@@ -372,7 +348,7 @@ func TestWebPageCallsAfterDoneAreIgnored(t *testing.T) {
 		p.Hop("expired", time.Minute, true)
 	}
 	r.want(5, WebLimitHealthy)
-	// A page that never ran a hop, such as an invalid lease, is neutral.
+
 	for i := 0; i < 50; i++ {
 		r.l.Admit(5).Done("invalid_lease", false)
 		r.l.Admit(5).Done("", false)
@@ -380,7 +356,6 @@ func TestWebPageCallsAfterDoneAreIgnored(t *testing.T) {
 	r.want(5, WebLimitHealthy)
 }
 
-// Pages report from their own goroutines while the pool ticks.
 func TestWebLimiterConcurrentPages(t *testing.T) {
 	l := NewWebLimiter(WebLimitOptions{Min: 2, Start: 4, Max: 16, Host: &limitHost{}})
 	var wg sync.WaitGroup
@@ -407,7 +382,7 @@ func TestWebLimiterConcurrentPages(t *testing.T) {
 
 func TestWebLimitHostSignals(t *testing.T) {
 	raw := make([]byte, 24)
-	binary.LittleEndian.PutUint32(raw[0:], 6*2048+1024) // 6.5
+	binary.LittleEndian.PutUint32(raw[0:], 6*2048+1024)
 	binary.LittleEndian.PutUint64(raw[16:], 2048)
 	if load, ok := parseLoadavg(raw, 13); !ok || load != 0.5 {
 		t.Fatal("loadavg", load, ok)
@@ -459,7 +434,7 @@ func TestWebLimitHostSignals(t *testing.T) {
 	if use, known := w.observe(at.Add(webCPUSpan), 800, 2000); !known || use != 0.7 {
 		t.Fatal("cpu", use, known)
 	}
-	// Counters that went back start a new span; the last use stands.
+
 	if use, known := w.observe(at.Add(2*webCPUSpan), 10, 20); !known || use != 0.7 {
 		t.Fatal("reset", use, known)
 	}
@@ -483,7 +458,6 @@ func TestWebLimitHostSamplerOnThisHost(t *testing.T) {
 	}
 }
 
-// webObserverLog records what a web worker reports to the limit.
 type webObserverLog struct {
 	mu   sync.Mutex
 	hops []string
@@ -511,9 +485,6 @@ func (o *webObserverLog) String() string {
 	return fmt.Sprint(o.hops, o.done)
 }
 
-// The web worker reports each relay helper run and the page's outcome to the
-// lease's observer: proven hops with their wall time, each verifier_busy,
-// timeouts, and nothing for a page refused before any hop.
 func TestWebWorkerReportsToTheLimit(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -560,8 +531,6 @@ func TestWebWorkerReportsToTheLimit(t *testing.T) {
 	})
 }
 
-// deadlineOnly has a deadline but no error yet, as a context whose deadline
-// timer has not fired.
 type deadlineOnly struct {
 	context.Context
 	at time.Time
@@ -569,9 +538,6 @@ type deadlineOnly struct {
 
 func (d deadlineOnly) Deadline() (time.Time, bool) { return d.at, true }
 
-// A failed helper run is a timeout when the page's deadline ended it or it
-// lasted webTimeoutWall or its whole budget; never when cancelled, and never
-// for a refusal, a proven hop or a page over the ceiling.
 func TestWebHopTimeoutClassification(t *testing.T) {
 	classify := func(ctx context.Context, code string, ran time.Duration) string {
 		log := &webObserverLog{}
@@ -601,8 +567,7 @@ func TestWebHopTimeoutClassification(t *testing.T) {
 			t.Errorf("%s after %v: %s, want %s", tc.code, tc.ran, got, want)
 		}
 	}
-	// A run that lasted its budget, up to the page deadline, timed out even
-	// before the context's own timer has fired.
+
 	if got := classify(deadlineOnly{background, time.Now().Add(-time.Millisecond)}, "web_fetch_failed", 3*time.Second); got != "[web_fetch_failed/true] []" {
 		t.Fatal("budget", got)
 	}
@@ -619,6 +584,6 @@ func TestWebHopTimeoutClassification(t *testing.T) {
 	if got := classify(cancelled, "expired", time.Minute); got != "[expired/false] []" || !errors.Is(cancelled.Err(), context.Canceled) {
 		t.Fatal("cancelled", got)
 	}
-	// No observer, no report.
+
 	Web{Config: webConfig()}.observeHop(background, "web_fetch_failed", time.Now())
 }

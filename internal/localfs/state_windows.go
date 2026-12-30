@@ -39,7 +39,7 @@ func CheckDir(path string) error {
 	if windows.UTF16ToString(filesystem[:]) != "NTFS" {
 		return errors.New("private node state requires local NTFS")
 	}
-	// The final directory is included in the pinned ancestry walk.
+
 	handles, err := parentHandles(filepath.Join(path, ".directory-check"))
 	if err != nil {
 		return err
@@ -52,8 +52,6 @@ func CheckDir(path string) error {
 	return validateACL(handles[len(handles)-1], user, false)
 }
 
-// EnsureDir creates missing components with protected ACLs at creation. It
-// never repairs an existing broad ACL or follows a reparse-point ancestor.
 func EnsureDir(path string) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(filepath.VolumeName(path)) != 2 || strings.Contains(path[2:], ":") {
 		return errors.New("private directory requires a clean local absolute path")
@@ -79,7 +77,7 @@ func EnsureDir(path string) error {
 		if err != nil && err != windows.ERROR_ALREADY_EXISTS {
 			return err
 		}
-		// Validate every component's actual handle even when already present.
+
 		checked, err := parentHandles(filepath.Join(paths[i], ".directory-check"))
 		if err != nil {
 			return err
@@ -89,11 +87,6 @@ func EnsureDir(path string) error {
 	return CheckDir(path)
 }
 
-// CreateDir claims exactly one new directory below an existing private parent.
-// The protected ACL is applied by CreateDirectory itself, so the directory is
-// never observable with an inherited ACL. Any existing entry, including an
-// older inherited-ACL directory, file or link, reports fs.ErrExist and is never
-// adopted or repaired.
 func CreateDir(path string) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(filepath.VolumeName(path)) != 2 || strings.Contains(path[2:], ":") || filepath.Dir(path) == path {
 		return errors.New("private directory requires a clean local absolute path")
@@ -123,10 +116,6 @@ func CreateDir(path string) error {
 	return CheckDir(path)
 }
 
-// Windows does not expose Unix directory fsync to a non-admin node. State
-// publications use a flushed file and same-volume WRITE_THROUGH rename instead.
-// Removal can reappear after power loss; callers only remove terminal history
-// or a drain marker, whose reappearance pauses work rather than repeating it.
 func SyncDir(path string) error { return CheckDir(path) }
 
 func WriteAtomic(path string, raw []byte, replace bool) error {
@@ -208,9 +197,7 @@ func WriteAtomic(path string, raw []byte, replace bool) error {
 const privatePublishRetryLimit = 500 * time.Millisecond
 
 func publishPrivateFile(path string, from, to *uint16, flags uint32) error {
-	// Legacy Windows replacement can refuse an existing destination while a
-	// reader holds it open, even with FILE_SHARE_DELETE. Retry only publication:
-	// the same complete, flushed private file and pinned parents stay in place.
+
 	deadline := time.Now().Add(privatePublishRetryLimit)
 	for {
 		err := windows.MoveFileEx(from, to, flags)
@@ -223,8 +210,7 @@ func publishPrivateFile(path string, from, to *uint16, flags uint32) error {
 		}
 		time.Sleep(min(10*time.Millisecond, remaining))
 		if flags&windows.MOVEFILE_REPLACE_EXISTING != 0 {
-			// The owner can change this entry while a reader holds it. Recheck
-			// every replacement attempt; retries must not adopt an unsafe target.
+
 			f, checkErr := OpenPrivate(path)
 			if checkErr == nil {
 				f.Close()

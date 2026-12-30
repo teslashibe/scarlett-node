@@ -14,8 +14,6 @@ import (
 	"testing"
 )
 
-// fakeRedditProver checks the exact helper command and serialized request,
-// then returns a gzipped response echoing its request line.
 func fakeRedditProver(mode string) {
 	var in struct {
 		Verifier, Token, Request string
@@ -25,15 +23,11 @@ func fakeRedditProver(mode string) {
 	_ = json.Unmarshal(data, &in)
 	raw, err := base64.StdEncoding.DecodeString(in.Request)
 	req := string(raw)
-	command := "prove-reddit"
-	if mode == "redditrelay" {
-		command = "relay-reddit"
-	}
-	if mode == "redditfail" || err != nil || len(os.Args) != 2 || os.Args[1] != command || in.Verifier != "verifier:7047" || len(in.Token) != 64 ||
+	if mode == "redditfail" || err != nil || len(os.Args) != 2 || os.Args[1] != "relay-reddit" || in.Verifier != "verifier:7047" || len(in.Token) != 64 ||
 		(mode == "redditproxy" || mode == "redditrelay") && (in.Proxy == nil || in.Proxy.Scheme != "socks5" || in.Proxy.Host != "proxy.example" || in.Proxy.Port != 8080 || in.Proxy.Authorization != "Basic secret") ||
 		!strings.HasPrefix(req, "GET /") || !strings.Contains(req, "\r\nConnection: close\r\n") ||
 		!strings.Contains(req, "\r\nAccept-Encoding: gzip\r\n") || !strings.HasSuffix(req, "\r\n\r\n") {
-		fmt.Fprintln(os.Stderr, "bad prove-reddit input")
+		fmt.Fprintln(os.Stderr, "bad relay-reddit input")
 		os.Exit(1)
 	}
 	var gz bytes.Buffer
@@ -113,36 +107,23 @@ func TestRedditTransportBootstrapAndRefusals(t *testing.T) {
 		}
 	}
 	t.Setenv("SCARLETT_FAKE_PROVER", "redditfail")
-	if _, err := client.Get("https://www.reddit.com/search.json?q=x&raw_json=1"); err == nil || !strings.Contains(err.Error(), "bad prove-reddit input") {
+	if _, err := client.Get("https://www.reddit.com/search.json?q=x&raw_json=1"); err == nil || !strings.Contains(err.Error(), "bad relay-reddit input") {
 		t.Fatalf("helper failure: %v", err)
 	}
 }
 
 func TestRedditTransportRelayAndStickyProxy(t *testing.T) {
 	read := "https://www.reddit.com/search.json?q=x&raw_json=1"
-	transport := RedditTransport{Prover: os.Args[0], Verifier: "verifier:7047", Token: strings.Repeat("ab", 32), Relay: true, Proxy: &xProxyInput{Scheme: "socks5", Host: "proxy.example", Port: 8080, Authorization: "Basic secret"}}
+	transport := RedditTransport{Prover: os.Args[0], Verifier: "verifier:7047", Token: strings.Repeat("ab", 32), Proxy: &xProxyInput{Scheme: "socks5", Host: "proxy.example", Port: 8080, Authorization: "Basic secret"}}
 	client := &http.Client{Transport: transport}
 	t.Setenv("SCARLETT_FAKE_PROVER", "redditrelay")
-	// redditrelay also checks the proxy fields, so keyed relay keeps the same
-	// sticky account egress as MPC rather than falling back to a direct dial.
-	transport.Proxy = &xProxyInput{Scheme: "socks5", Host: "proxy.example", Port: 8080, Authorization: "Basic secret"}
 	if resp, err := client.Get(read); err != nil {
 		t.Fatal(err)
 	} else {
 		resp.Body.Close()
 	}
-	t.Setenv("SCARLETT_FAKE_PROVER", "reddit")
-	if _, err := client.Get(read); err == nil {
-		t.Fatal("relay transport ran the MPC command")
-	}
-	transport.Relay = false
-	t.Setenv("SCARLETT_FAKE_PROVER", "redditrelay")
-	if _, err := (&http.Client{Transport: transport}).Get(read); err == nil {
-		t.Fatal("MPC transport ran the relay command")
-	}
 	t.Setenv("SCARLETT_FAKE_PROVER", "redditproxy")
-	transport.Proxy = &xProxyInput{Scheme: "socks5", Host: "proxy.example", Port: 8080, Authorization: "Basic secret"}
-	if resp, err := (&http.Client{Transport: transport}).Get(read); err != nil {
+	if resp, err := client.Get(read); err != nil {
 		t.Fatalf("sticky proxy input missing: %v", err)
 	} else {
 		resp.Body.Close()

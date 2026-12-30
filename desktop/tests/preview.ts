@@ -1,12 +1,9 @@
-/// <reference types="vite/client" />
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { InvokeArgs } from "@tauri-apps/api/core";
 import type { Account, ClaudeStatus, Preferences, Snapshot, XLoginStatus } from "../src/model.ts";
 import { historyBytes, MAX_HISTORY_BYTES, type Diagnostics, type DiagnosticsRecord, type DiagnosticsSpan } from "../src/diagnostics.ts";
 import type { UpdateStatus } from "../src/update.ts";
 
-// This page is served by Vite for visual checks and is not a production entry.
-// Every native command and event stays inside this synthetic fixture.
 if (!import.meta.env.DEV || !["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
   throw new Error("The synthetic Node preview requires a local Vite development server");
 }
@@ -30,14 +27,11 @@ const snapshot: Snapshot = {
   runtime_available: true,
   accounts_available: true,
   helper_available: true,
-  codex_login_available: true,
   paired: true,
   supervised: true,
-  login_pending: false,
   relay_halt_marker: false,
   web_browser: true,
   accounts: [
-    { id: "research-codex", service: "codex", concurrency: 2 },
     { id: "research-x", service: "x_read", concurrency: 1, username: "researchdesk" },
     { id: "markets-x", service: "x_read", concurrency: 1, username: "marketnotes" },
     { id: "signals-x", service: "x_read", concurrency: 1, username: "signalreader" },
@@ -48,14 +42,12 @@ const snapshot: Snapshot = {
     unresolved_attempts: 0, drain_requested: false, relay_halted: false,
     dispatch_health: { missed_streak: 0, suspect_until: null },
     accounts: [
-      { id: "research-codex", service: "codex", state: "ready", in_flight: 0 },
       { id: "research-x", service: "x_read", state: "ready", in_flight: 1, username: "researchdesk" },
       { id: "markets-x", service: "x_read", state: "ready", in_flight: 0, username: "marketnotes" },
       { id: "signals-x", service: "x_read", state: "ready", in_flight: 0, username: "signalreader" },
     ],
     services: [
-      { kind: "codex", state: "ready", capacity: 2, in_flight: 0 },
-      { kind: "x_read", state: "ready", capacity: 2, in_flight: 1, proof_modes: ["mpc", "relay"] },
+      { kind: "x_read", state: "ready", capacity: 2, in_flight: 1, proof_modes: ["relay"] },
       { kind: "web", state: "ready", capacity: 4, in_flight: 1, egress: "direct", browser: { state: "ready", capacity: 2, in_flight: 0, version: "141.0.7390.54" } },
     ],
   },
@@ -103,11 +95,11 @@ if (scenario === "relay-halted") {
   snapshot.relay_halt_marker = true;
   observation.relay_halted = true;
   observation.unresolved_attempts = 1;
-  xService.proof_modes = ["mpc"];
+  xService.proof_modes = [];
 }
 if (scenario === "auth-required") {
-  observation.accounts![2].state = "auth_required";
-  observation.accounts![2].last_error_code = "auth_required";
+  observation.accounts![1].state = "auth_required";
+  observation.accounts![1].last_error_code = "auth_required";
 }
 if (scenario === "running-local-api") {
   snapshot.supervised = false;
@@ -118,15 +110,14 @@ if (scenario === "running-local-api") {
   claude.connected = true;
   observation.last_heartbeat_ok_at = at(3600);
 }
-// Scarlett offered three jobs in a row that the node did not take in time,
-// so it sends this device fewer jobs for a few minutes.
+
 if (scenario === "missed-jobs") observation.dispatch_health = { missed_streak: 3, suspect_until: at(-240) };
-// The node has not reached Scarlett for six minutes; one offer went missed.
+
 if (scenario === "heartbeat-late") {
   observation.last_heartbeat_ok_at = at(370);
   observation.dispatch_health = { missed_streak: 1, suspect_until: at(60) };
 }
-// A node from before the fields existed reports neither.
+
 if (scenario === "older-node") {
   observation.last_heartbeat_ok_at = undefined;
   observation.dispatch_health = undefined;
@@ -145,7 +136,7 @@ if (scenario === "web-off") {
   Object.assign(webService, { state: "not_added", capacity: 0, in_flight: 0, egress: undefined, browser: undefined });
 }
 if (scenario === "browser-downloading") webService.browser = { state: "unavailable", reason: "browser_downloading", capacity: 0, in_flight: 0 };
-// Windows by default, or SCARLETT_WEB_BROWSER=off: relay pages only, also after Stop.
+
 if (scenario === "browser-off") {
   snapshot.web_browser = false;
   webService.browser = { state: "unavailable", reason: "disabled", capacity: 0, in_flight: 0 };
@@ -189,8 +180,7 @@ const webAttempt = (index: number, secondsAgo: number, browser = false, outcome 
     { phase: "report_http", source: "node", exchange: 0, start_ms: 1423, duration_ms: 25, outcome: "success" },
   ],
 });
-// A relay page as a busy node records it: journal, accept, helper and report
-// spans, 37 in all. A browser page renders and uploads first.
+
 const busySpans = (browser: boolean): DiagnosticsSpan[] => {
   const shift = browser ? 5210 : 0;
   const span = (phase: string, source: "node" | "helper", exchange: number, start_ms: number, duration_ms: number): DiagnosticsSpan =>
@@ -219,18 +209,12 @@ const diagnostics: Diagnostics = {
     version: 1, updated_at: at(),
     summaries: [
       { operation: "search", pages: 1, proof_mode: "relay", samples: 18, p50_ms: 2340, p95_ms: 4120, newest_at: at(25) },
-      { operation: "profile", pages: 1, proof_mode: "mpc", samples: 7, p50_ms: 5280, p95_ms: 6910, newest_at: at(75) },
-      { operation: "codex", pages: 1, proof_mode: "none", samples: 5, p50_ms: 8340, p95_ms: 12800, newest_at: at(140) },
+      { operation: "profile", pages: 1, proof_mode: "relay", samples: 7, p50_ms: 5280, p95_ms: 6910, newest_at: at(75) },
       { operation: "scrape", pages: 1, proof_mode: "relay", samples: 37, p50_ms: 1450, p95_ms: 2980, newest_at: at(12) },
       { operation: "scrape", pages: 1, proof_mode: "browser", samples: 4, p50_ms: 6400, p95_ms: 9100, newest_at: at(600) },
     ],
     attempts: [
-      { id: "preview-codex", operation: "codex", pages: 1, proof_mode: "none", started_at: at(140), outcome: "success", duration_ms: 8340, unclassified_ms: 0, missing_phases: [], spans: [
-        { phase: "account_acquire", source: "node", exchange: 0, start_ms: 0, duration_ms: 4, outcome: "success" },
-        { phase: "worker", source: "node", exchange: 0, start_ms: 4, duration_ms: 8310, outcome: "success" },
-        { phase: "report_http", source: "node", exchange: 0, start_ms: 8314, duration_ms: 26, outcome: "success" },
-      ] },
-      { id: "preview-profile", operation: "profile", pages: 1, proof_mode: "mpc", started_at: at(75), outcome: "success", duration_ms: 5280, unclassified_ms: 0, missing_phases: [], spans: [
+      { id: "preview-profile", operation: "profile", pages: 1, proof_mode: "relay", started_at: at(75), outcome: "success", duration_ms: 5280, unclassified_ms: 0, missing_phases: [], spans: [
         { phase: "account_acquire", source: "node", exchange: 0, start_ms: 0, duration_ms: 5, outcome: "success" },
         { phase: "helper_wall", source: "node", exchange: 1, start_ms: 5, duration_ms: 5250, outcome: "success" },
         { phase: "response_first_byte", source: "helper", exchange: 1, start_ms: 4300, duration_ms: 0, outcome: "success" },
@@ -250,9 +234,6 @@ const diagnostics: Diagnostics = {
   },
 };
 
-// Web pages in the last day, one failed. A busy node keeps only as many
-// attempts as fit its size bound, about 175 pages of 37 spans, so the served
-// count then starts at the oldest one kept.
 const history = diagnostics.snapshot!;
 if (scenario === "history-full")
   for (let i = 0; ; i++) {
@@ -348,7 +329,7 @@ mockIPC((command, payload) => {
     case "set_desktop_autostart": autostart = !!data.enabled; return null;
     case "desktop_status":
       observation.updated_at = new Date(Date.now() + 1).toISOString();
-      // A connected node keeps hearing back from Scarlett.
+
       if (snapshot.supervised && observation.last_heartbeat_ok_at && scenario !== "heartbeat-late") observation.last_heartbeat_ok_at = at(4);
       snapshot.web_enabled = preferences.serve_web;
       snapshot.web_restart_pending = snapshot.supervised && webRunning !== preferences.serve_web;
@@ -381,9 +362,7 @@ mockIPC((command, payload) => {
       }
       return null;
     }
-    case "resume_relay": snapshot.relay_halt_marker = false; observation.relay_halted = false; xService.proof_modes = ["mpc", "relay"]; return null;
-    case "connect_codex": snapshot.login_pending = true; return null;
-    case "cancel_login": snapshot.login_pending = false; return null;
+    case "resume_relay": snapshot.relay_halt_marker = false; observation.relay_halted = false; xService.proof_modes = ["relay"]; return null;
     case "connect_x": case "reconnect_x": saveX(text(data, "id"), command === "reconnect_x", command === "connect_x" && data.aged === true); return null;
     case "browser_profiles": return [
       { id: "preview-chrome", browser: "chrome", label: "Chrome · Research profile" },
@@ -440,7 +419,7 @@ state.dataset.scenario = scenario;
 
 await import("../src/main.ts");
 if (scenario === "pending-login") {
-  // Drive the same form as a user so challenge rendering stays in main.ts.
+
   await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
   document.getElementById("add-account")!.click();
   for (const id of ["connect-accounts", "x-login-panel"]) {

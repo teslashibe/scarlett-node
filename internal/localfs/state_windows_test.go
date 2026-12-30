@@ -27,8 +27,7 @@ func privateReplacementFixture(t *testing.T) (string, *os.File) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A normal reader that denies delete sharing deterministically holds up
-	// replacement, without changing the protected fixture's ACL.
+
 	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil,
 		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
@@ -77,9 +76,7 @@ func startPrivateReplacement(t *testing.T, path string, release func()) <-chan e
 
 func waitForPrivateReplacementStage(t *testing.T, path string, result <-chan error) {
 	t.Helper()
-	// The staging handle denies all sharing until Write/Sync/Close completes.
-	// Reading the whole private staging file therefore observes publication
-	// readiness, rather than racing a sleep against initial Windows flushes.
+
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		entries, err := os.ReadDir(filepath.Dir(path))
@@ -172,8 +169,7 @@ func TestWindowsPrivateAtomicReplacementRechecksChangedTargetACL(t *testing.T) {
 	path, blocker := privateReplacementFixture(t)
 	result := startPrivateReplacement(t, path, func() { blocker.Close() })
 	waitForPrivateReplacementStage(t, path, result)
-	// The first target check has passed, but publication is still blocked.
-	// Changing its ACL now must be detected before another replacement attempt.
+
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
 	if err != nil {
 		t.Fatal(err)

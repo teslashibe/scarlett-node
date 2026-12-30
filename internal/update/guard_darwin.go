@@ -15,7 +15,7 @@ func (g *Guard) install(_ context.Context, p *Pending) error {
 	if err := SwapApp(p.Staged, p.App); err != nil {
 		return err
 	}
-	// The previous bundle now sits at the staged path, on the same volume.
+
 	p.Previous = p.Staged
 	return nil
 }
@@ -27,7 +27,7 @@ func (g *Guard) restore(_ context.Context, p *Pending) error {
 	if err := SwapApp(p.Previous, p.App); err != nil {
 		return err
 	}
-	// The failed bundle is now at Previous; it is never launched again.
+
 	return os.RemoveAll(filepath.Dir(p.Previous))
 }
 

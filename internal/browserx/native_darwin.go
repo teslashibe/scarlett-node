@@ -11,8 +11,7 @@ import (
 
 func pathProtected(string) bool { return false }
 func nativeChromeKey(ctx context.Context, _ string) ([]byte, error) {
-	// The OS enforces Keychain approval. Never use fallback passwords, ask for
-	// elevated access, or forward this command's output/errors to the UI.
+
 	cmd := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password", "-s", "Chrome Safe Storage", "-a", "Chrome", "-w")
 	cmd.WaitDelay = 2 * time.Second
 	password, err := cmd.Output()

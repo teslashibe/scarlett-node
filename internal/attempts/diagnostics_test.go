@@ -36,7 +36,7 @@ func TestContextJournalKeepsExactRecoveryAndProofTraffic(t *testing.T) {
 	store := diagnostics.New(filepath.Join(t.TempDir(), "diagnostics"))
 	attempt := diagnosticAttempt(store, r)
 	ctx, cancel := context.WithCancel(attempt.Context(context.Background()))
-	cancel() // Diagnostic context cancellation must not change durable journal work.
+	cancel()
 	if err := j.BeginContext(ctx, r); err != nil {
 		t.Fatal(err)
 	}

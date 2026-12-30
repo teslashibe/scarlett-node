@@ -20,8 +20,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// Local observations contain no credentials, prompts, outputs or proof tokens.
-// A fresh observation is not independent provider or coordinator evidence.
 type runtimeStatus struct {
 	Accounts           []accountStatus             `json:"accounts,omitempty"`
 	JournalCapacity    *attempts.Capacity          `json:"journal_capacity,omitempty"`
@@ -34,64 +32,42 @@ type runtimeStatus struct {
 	UnresolvedAttempts int                         `json:"unresolved_attempts"`
 	Services           []coordinator.ServiceHealth `json:"services"`
 	DrainRequested     bool                        `json:"drain_requested"`
-	// RelayHalted is set while this node refuses keyed relay after catching
-	// its verifier misusing a session; cleared by `scarlett-node relay-resume`.
+
 	RelayHalted bool `json:"relay_halted,omitempty"`
-	// RelayRestUntil is when a keyed-relay rest ends, present while relay
-	// sessions that ended before the verifier opened the request hold relay
-	// back. It ends on its own.
+
 	RelayRestUntil *time.Time `json:"relay_rest_until,omitempty"`
-	// JournalFull is set while the attempt journal alone stops new work:
-	// unfinished attempts, or receipts too recent to prune, fill it.
+
 	JournalFull bool `json:"journal_full,omitempty"`
-	// WebLimit is how many web pages may run at once (web's capacity, unless
-	// pages from before a lowered limit still run) and, for
-	// SCARLETT_WEB_CONCURRENCY=auto, why and when that last changed. Local
-	// only: heartbeats carry the capacity alone.
+
 	WebLimit *webLimitStatus `json:"web_limit,omitempty"`
-	// Release is this build's release version. LatestRelease is the newest
-	// release the coordinator last reported; UpdateAvailable is set when it is
-	// newer than Release, and UpdateRequired while the coordinator offers this
-	// release no new jobs.
+
 	Release         string `json:"release"`
 	LatestRelease   string `json:"latest_release,omitempty"`
 	UpdateAvailable bool   `json:"update_available,omitempty"`
 	UpdateRequired  bool   `json:"update_required,omitempty"`
-	// LastHeartbeatOKAt is when the coordinator last answered a heartbeat,
-	// absent before the first answer. HeartbeatErrorClass is the class of the
-	// last failed heartbeat (coordinator.ErrorClass: a transport class such
-	// as timeout or connection_lost, an error code such as update_required,
-	// or http_<status>), absent once a heartbeat is answered again.
+
 	LastHeartbeatOKAt   *time.Time `json:"last_heartbeat_ok_at,omitempty"`
 	HeartbeatErrorClass string     `json:"heartbeat_error_class,omitempty"`
-	// DispatchHealth is the coordinator's view of how this node takes offers,
-	// from its last answered heartbeat: missed offers in a row and, while
-	// they hold back its work, suspect_until.
+
 	DispatchHealth *coordinator.NodeHealth `json:"dispatch_health,omitempty"`
-	// HeartbeatDiagnostics are local counters for this run, never sent.
+
 	HeartbeatDiagnostics *heartbeatDiagnostics `json:"heartbeat_diagnostics,omitempty"`
 }
 
-// heartbeatDiagnostics count this run's coordinator traffic, for the operator
-// and local diagnosis only.
 type heartbeatDiagnostics struct {
-	Polls    int64 `json:"polls"`    // heartbeats sent
-	Failures int64 `json:"failures"` // heartbeats that failed, not counting the ones the node ended itself
-	// LastPollMS is how long the last answered heartbeat took, its hold
-	// included; RTTMS the last round trip of a request the coordinator
-	// answers at once, from the request written to the first response byte.
+	Polls    int64 `json:"polls"`
+	Failures int64 `json:"failures"`
+
 	LastPollMS int64 `json:"last_poll_ms"`
 	RTTMS      int64 `json:"rtt_ms"`
-	// Reconnects counts coordinator connections opened after the first.
+
 	Reconnects        int64 `json:"reconnects"`
 	AvailabilityPosts int64 `json:"availability_posts"`
 	Goodbyes          int64 `json:"goodbyes"`
 	RejectedOffers    int64 `json:"rejected_offers"`
 	Sleeps            int64 `json:"sleeps"`
 	Wakes             int64 `json:"wakes"`
-	// LastWake is what started the last wake: owner (the desktop app's wake
-	// command), clock_jump (the wall clock jumped ahead) or timeout (a sleep
-	// pause ran out).
+
 	LastWakeAt *time.Time `json:"last_wake_at,omitempty"`
 	LastWake   string     `json:"last_wake,omitempty"`
 }
@@ -113,7 +89,6 @@ func (d *heartbeatDiagnostics) valid() bool {
 	return (d.LastWake == "") == (d.LastWakeAt == nil)
 }
 
-// validHeartbeatStatus bounds the heartbeat fields of a status file.
 func validHeartbeatStatus(s runtimeStatus) bool {
 	if s.HeartbeatErrorClass != "" && !validErrorClass(s.HeartbeatErrorClass) {
 		return false
@@ -124,8 +99,6 @@ func validHeartbeatStatus(s runtimeStatus) bool {
 	return s.HeartbeatDiagnostics.valid()
 }
 
-// maxMissedStreak is the largest missed streak status.json holds; the
-// coordinator stores it as a smallint.
 const maxMissedStreak = 32767
 
 func validErrorClass(class string) bool {
@@ -140,8 +113,6 @@ func validErrorClass(class string) bool {
 	return class != ""
 }
 
-// observeRelease copies the coordinator's last release notice into status and
-// logs when this build first needs or stops needing an update.
 func (s *runtimeStatus) observeRelease(notice coordinator.ReleaseNotice, ok bool) {
 	if !ok {
 		return
@@ -156,9 +127,6 @@ func (s *runtimeStatus) observeRelease(notice coordinator.ReleaseNotice, ok bool
 	s.UpdateRequired = notice.Required
 }
 
-// observeDispatch copies the coordinator's dispatch health for this node into
-// status, bounded for status.json, and logs when the coordinator starts
-// holding back this node's work.
 func (s *runtimeStatus) observeDispatch(h coordinator.NodeHealth, now time.Time) {
 	h.MissedStreak = min(max(h.MissedStreak, 0), maxMissedStreak)
 	if h.SuspectUntil != nil {
@@ -173,10 +141,6 @@ func (s *runtimeStatus) observeDispatch(h coordinator.NodeHealth, now time.Time)
 	s.DispatchHealth = &h
 }
 
-// statusFresh is how old status.json may be before a running node reads as
-// offline. The loop writes it once per heartbeat, and a heartbeat the
-// coordinator never answers runs for the longest hold plus HeartbeatGrace
-// before the failure backoff, so the bound sits above their sum.
 const statusFresh = coordinator.HeartbeatWaitSeconds*time.Second + coordinator.HeartbeatHoldJitter + coordinator.HeartbeatGrace + 15*time.Second
 
 func localCommand(command string, output io.Writer) error {
@@ -194,7 +158,6 @@ func localCommand(command string, output io.Writer) error {
 	return localCommandDir(dir, command, output)
 }
 
-// localCommandDir runs one local command against a state directory.
 func localCommandDir(dir, command string, output io.Writer) error {
 	if err := prepareStateDir(dir); err != nil {
 		return err
@@ -218,9 +181,7 @@ func localCommandDir(dir, command string, output io.Writer) error {
 			return err
 		}
 	case "relay-resume":
-		// The operator has checked the verifier. A running node observes the
-		// removed marker on its next admission or service-health check; the
-		// returned status may still predate that observation.
+
 		if err := os.Remove(filepath.Join(dir, worker.RelayHaltFile)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -231,15 +192,13 @@ func localCommandDir(dir, command string, output io.Writer) error {
 	status := runtimeStatus{Version: coordinator.Version, State: "offline", Release: coordinator.NodeRelease, Services: []coordinator.ServiceHealth{}}
 	raw, err := readLocalFile(filepath.Join(dir, "status.json"), maxStatusBytes)
 	if err == nil && otherProtocol(raw) {
-		// Written by a build on another protocol, which is not the one
-		// running now: right after an update or a rollback, until the
-		// node this build runs rewrites it on its first heartbeat.
+
 		raw, err = nil, os.ErrNotExist
 	}
 	if err == nil {
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&status) != nil || decoder.Decode(new(any)) != io.EOF || status.Version != coordinator.Version || len(status.Services) > 4 || status.InFlight < 0 || status.InFlight > 128 || status.UnresolvedAttempts < 0 || status.UnresolvedAttempts > 1000000 || !validIdentityField(status.NodeID, 128) || (status.State != "running" && status.State != "draining" && status.State != "stopped") {
+		if decoder.Decode(&status) != nil || decoder.Decode(new(any)) != io.EOF || status.Version != coordinator.Version || len(status.Services) > 3 || status.InFlight < 0 || status.InFlight > 128 || status.UnresolvedAttempts < 0 || status.UnresolvedAttempts > 1000000 || !validIdentityField(status.NodeID, 128) || (status.State != "running" && status.State != "draining" && status.State != "stopped") {
 			return errors.New("invalid local status")
 		}
 		if !validHeartbeatStatus(status) {
@@ -254,8 +213,7 @@ func localCommandDir(dir, command string, output io.Writer) error {
 		if (status.LatestRelease != "" && !coordinator.ValidVersion(status.LatestRelease)) || (status.UpdateAvailable || status.UpdateRequired) && status.LatestRelease == "" {
 			return errors.New("invalid local release status")
 		}
-		// The status file may come from an earlier build; this build's
-		// release is what the desktop app runs.
+
 		status.Release = coordinator.NodeRelease
 		status.UpdateAvailable = status.LatestRelease != "" && coordinator.CompareVersions(status.LatestRelease, coordinator.NodeRelease) > 0
 		if c := status.JournalCapacity; c != nil && (c.Limits.Validate() != nil || c.Records < 0 || c.Records > c.Limits.MaxRecords || c.Bytes < 0 || c.Bytes > c.Limits.MaxTotalBytes || c.ReservedBytes < c.Bytes || c.TerminalRecords < 0 || c.TerminalBytes < 0 || c.AvailableRecords < 0 || c.AvailableRecords > c.Limits.MaxRecords-c.Records) {
@@ -277,8 +235,6 @@ func localCommandDir(dir, command string, output io.Writer) error {
 	return json.NewEncoder(output).Encode(status)
 }
 
-// otherProtocol reports whether a status file names another protocol than
-// this build's.
 func otherProtocol(raw []byte) bool {
 	var v struct {
 		Version string `json:"version"`
@@ -320,7 +276,6 @@ func drainRequested(dir string) (bool, error) {
 	return true, nil
 }
 
-// Bound both readers consistently, including full registries and draining rows.
 const maxStatusBytes = 64 << 10
 
 func saveRuntimeStatus(dir string, status runtimeStatus) error {

@@ -1,4 +1,3 @@
-//! A bounded local diagnostics projection. No raw node output reaches the webview.
 use serde::{Deserialize, Serialize};
 
 pub(crate) const OUTPUT_LIMIT: usize = 1024 * 1024 + 64 * 1024;
@@ -68,17 +67,13 @@ const OPERATIONS: &[&str] = &[
     "reddit_listing",
     "reddit_post",
     "reddit_comments",
-    "codex",
     "scrape",
     "other",
 ];
-/// Ten X pages, or six web hops (a page with five redirects). The node's
-/// internal/diagnostics bounds (MaxExchanges, MaxSpans, MaxAttemptBytes) are
-/// the same; a ten-page search writes about 250 spans.
 const MAX_EXCHANGE: u8 = 10;
 const MAX_SPANS: usize = 320;
 const MAX_RECORD_BYTES: usize = 48 * 1024;
-const PROOFS: &[&str] = &["relay", "mpc", "browser", "none"];
+const PROOFS: &[&str] = &["relay", "browser", "none"];
 const OUTCOMES: &[&str] = &[
     "success",
     "running",
@@ -88,11 +83,8 @@ const OUTCOMES: &[&str] = &[
     "auth_required",
     "capacity_unavailable",
     "expired",
-    "gateway_error",
-    "invalid_gateway_response",
     "invalid_lease",
     "prover_error",
-    "usage_out_of_bounds",
     "x_error",
     "x_incomplete",
     "x_rate_limited",
@@ -448,8 +440,7 @@ mod tests {
     }
     #[test]
     fn ten_page_search_records_stay_available() {
-        // As one is measured: about 20 node spans before the first page, then
-        // node and helper spans for every page, ten in all.
+
         let mut v = sample();
         v["attempts"][0]["pages"] = json!(10);
         v["summaries"][0]["pages"] = json!(10);
@@ -473,7 +464,7 @@ mod tests {
             (safe.attempts[0].pages, safe.attempts[0].spans.len()),
             (10, 250)
         );
-        // Past the node's bounds the record is refused, never cut down here.
+
         for (key, bad) in [("pages", json!(11)), ("exchange", json!(11))] {
             let mut over = v.clone();
             if key == "pages" {
@@ -510,8 +501,7 @@ mod tests {
         v["attempts"][0]["proof_mode"] = json!("chrome");
         assert!(project(&serde_json::to_vec(&v).unwrap()).is_none());
     }
-    /// Every word the node may write (internal/diagnostics/schema.go) must
-    /// project, or one such attempt hides all local history for a day.
+
     #[test]
     fn every_node_vocabulary_word_is_accepted() {
         let schema = include_str!("../../../internal/diagnostics/schema.go");

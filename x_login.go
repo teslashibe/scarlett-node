@@ -29,8 +29,6 @@ import (
 	"golang.org/x/term"
 )
 
-// Only this process owns the operation and credentials. JSON responses are a
-// fixed safe projection; no sidecar response or provider error is forwarded.
 type xLoginMessage struct {
 	Action      string `json:"action"`
 	ID          string `json:"id"`
@@ -63,15 +61,11 @@ type xLoginBackend interface {
 	Cancel(context.Context, x.BrowserLoginOperation) error
 }
 
-// Backend startup waits until browser work is needed; checking a saved session
-// never depends on Chrome or launches the local service.
 type lazyXLoginBackend struct {
 	runtime *xloginruntime.Manager
 	client  *x.BrowserLogin
 }
 
-// Browser credentials travel only to the explicitly configured local service.
-// Browser/account proxy affinity belongs to BrowserLoginOperation, not this RPC.
 func newXLoginRPCClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
@@ -130,7 +124,7 @@ type xLoginOperation struct {
 	verify         func(context.Context, x.Session, string, string) (string, error)
 	verifyImported xSessionVerifier
 	now            func() time.Time
-	request        xLoginMessage // Password/Code are never retained here.
+	request        xLoginMessage
 	operation      x.BrowserLoginOperation
 	pending        *x.BrowserLoginChallenge
 	proxyCloser    io.Closer
@@ -162,7 +156,7 @@ func verifyXLoginWithOptions(ctx context.Context, s x.Session, username, priorTw
 	if err != nil {
 		return "", err
 	}
-	// A partial Viewer profile is insufficient to bind a typed username.
+
 	if viewer == nil || viewer.ID == "" || !strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(username), "@"), viewer.ScreenName) {
 		return "", errors.New("account identity mismatch")
 	}
@@ -196,8 +190,6 @@ func (o *xLoginOperation) close() {
 	o.pending = nil
 }
 
-// A parked browser may expire before the caller's original operation budget.
-// Keep wire identity unchanged while enforcing that earlier local deadline.
 func (o *xLoginOperation) deadline() time.Time {
 	deadline := o.operation.Budget.DeadlineAt
 	if o.pending != nil && o.pending.ExpiresAt.Before(deadline) {
@@ -333,7 +325,7 @@ func (o *xLoginOperation) handle(ctx context.Context, m xLoginMessage) xLoginSta
 			return fail("verification_failed")
 		}
 	}
-	// Account profiles are opaque and stable for this local state directory.
+
 	hash := sha256.Sum256([]byte(o.dir + "\x00" + m.ID))
 	owner := opaqueLoginID()
 	if owner == "" {
@@ -341,9 +333,7 @@ func (o *xLoginOperation) handle(ctx context.Context, m xLoginMessage) xLoginSta
 		return fail("login_failed")
 	}
 	o.operation = x.BrowserLoginOperation{ProfileKey: hex.EncodeToString(hash[:]), OperationOwner: owner, ConnectionID: owner, Generation: owner, Revision: owner, RecoveryClaim: owner, Budget: x.BrowserLoginBudget{DeadlineAt: o.now().Add(4 * time.Minute), MaxBrowserAttempts: 1, MaxCredentialAttempts: 1, MaxSolverAttempts: 0}}
-	// Fresh browser logins use the same X egress proxy as later reads. The
-	// verified session keeps this URL as affinity metadata; the warm client
-	// replaces it with the node's proof-aware proxy transport.
+
 	endpoint, err := config.AccountProxyURL(o.dir, "x_read", m.ID)
 	if err != nil {
 		o.close()
@@ -374,8 +364,7 @@ func (o *xLoginOperation) handle(ctx context.Context, m xLoginMessage) xLoginSta
 	}
 	bounded, cancel := context.WithDeadline(ctx, o.deadline())
 	defer cancel()
-	// A previous browser login may already hold a valid session. Harvest it
-	// before spending another password attempt on X's anti-automation throttle.
+
 	if result, harvestErr := o.backend.Harvest(bounded, o.operation); harvestErr == nil && result != nil && result.Session != nil {
 		return o.finish(bounded, result, nil)
 	}
@@ -461,7 +450,6 @@ func safeLoginLabel(s string) string {
 	return s
 }
 
-// Bind an already-valid saved session without repeating browser or Viewer work.
 func (o *xLoginOperation) bindSavedIdentity(ctx context.Context, identity worker.VerifiedXIdentity) error {
 	if o.original == nil || !validXIdentity(identity) {
 		return errXIdentityUnverified
@@ -599,8 +587,6 @@ func ctxDeadline(now, deadline time.Time) error {
 	return nil
 }
 
-// Installers expose a launch symlink while resources live beside the versioned
-// executable. Resolve the complete executable chain before choosing resources.
 func installedXLoginResourceDir(executable string) (string, error) {
 	if !filepath.IsAbs(executable) {
 		return "", errors.New("invalid installed executable")
@@ -614,7 +600,7 @@ func installedXLoginResourceDir(executable string) (string, error) {
 		return "", errors.New("installed executable unavailable")
 	}
 	directory := filepath.Dir(canonical)
-	// A recognized desktop layout never falls back to an alternate sibling.
+
 	if filepath.Base(directory) == "MacOS" && filepath.Base(filepath.Dir(directory)) == "Contents" {
 		resources := filepath.Join(filepath.Dir(directory), "Resources")
 		if err := regularResourceDir(resources); err != nil {
@@ -649,12 +635,10 @@ func checkedXLoginResourceDir(directory string) (string, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 1048576 {
 		return "", errors.New("installed runtime manifest unavailable")
 	}
-	// Manager.Verify still checks the complete pinned inventory before execution.
+
 	return directory, nil
 }
 
-// xLoginCommand is a private JSON-lines conversation. EOF (including app quit)
-// cancels the in-flight request, disposes the hold and closes the browser service.
 func xLoginCommand(input io.Reader, output io.Writer) error {
 	dir := os.Getenv("SCARLETT_STATE_DIR")
 	if dir == "" {
@@ -686,7 +670,7 @@ func xLoginCommand(input io.Reader, output io.Writer) error {
 		defer done()
 		_ = runtime.Close(shutdown)
 	}()
-	// Startup is lazy so the pipe reader can cancel a missing/hung runtime too.
+
 	messages := make(chan xLoginMessage, 1)
 	var active atomic.Value
 	active.Store("")
@@ -723,7 +707,7 @@ func xLoginCommand(input io.Reader, output io.Writer) error {
 			case <-ctx.Done():
 				return
 			default:
-				return // Reject overlapping queued requests; bounded private owner pipe
+				return
 			}
 		}
 	}()
@@ -788,7 +772,6 @@ func xLoginEndpoint(ctx context.Context, runtime *xloginruntime.Manager) (xlogin
 	return xloginruntime.Endpoint{URL: endpoint, Bearer: strings.TrimSpace(string(raw))}, nil
 }
 
-// Native terminal flow keeps credentials off argv and never echoes code input.
 func xLoginTerminalCommand(args []string, input io.Reader, output io.Writer) error {
 	if len(args) != 2 && len(args) != 3 {
 		return errors.New("usage: accounts login-x ID CONCURRENCY [reconnect]")

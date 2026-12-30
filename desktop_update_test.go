@@ -9,10 +9,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/update"
 )
 
-// The shell writes the update state through a separate helper process per
-// read and write, so update-state-set is a compare-and-swap: a write based on
-// a state another writer changed in between is refused, never applied over
-// that change.
 func TestDesktopUpdateStateSetRefusesAWriteBasedOnAChangedState(t *testing.T) {
 	t.Setenv("SCARLETT_STATE_DIR", privateTestDir(t))
 	get := func() update.Revisioned {
@@ -40,13 +36,13 @@ func TestDesktopUpdateStateSetRefusesAWriteBasedOnAChangedState(t *testing.T) {
 		}
 		return result
 	}
-	// Two writers read the same state; the first one's change lands.
+
 	first, second := get(), get()
 	first.State.Announced = "0.1.14"
 	if result := set(first); result["conflict"] != nil || result["revision"] != first.State.Revision() {
 		t.Fatalf("first write: %v", result)
 	}
-	// The second is refused and changes nothing; read again, it applies.
+
 	second.State.Postponed = 1
 	if result := set(second); result["conflict"] != true {
 		t.Fatalf("stale write accepted: %v", result)

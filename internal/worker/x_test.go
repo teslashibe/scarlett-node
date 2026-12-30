@@ -24,7 +24,6 @@ import (
 	x "github.com/teslashibe/x-go"
 )
 
-// All transports below are synthetic and never connect to X or a provider.
 func xResponse(r *http.Request, status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: r}
 }
@@ -40,9 +39,7 @@ func xBootstrap(r *http.Request) (*http.Response, error) {
 }
 func xFixture(t *testing.T, request coordinator.XRequest) (config.Config, coordinator.Lease, xPlan) {
 	t.Helper()
-	// Synthetic fixtures all authenticate user 12. Keep their process-wide
-	// domain isolated across test cases while production retains real users'
-	// quota across separate session files and account re-registration.
+
 	t.Cleanup(func() {
 		defaultXClients.Stop()
 		defaultXClients.mu.Lock()
@@ -92,7 +89,7 @@ func xFixture(t *testing.T, request coordinator.XRequest) (config.Config, coordi
 	if !ok {
 		t.Fatal("invalid synthetic request")
 	}
-	plan := xPlan{Type: "x.read", MaxAttempts: pages}
+	plan := xPlan{Type: "x.read", ProofMode: "relay", ProofPolicy: xRelayPolicy, MaxAttempts: pages}
 	for i := range pages {
 		s := spec
 		if i > 0 {
@@ -151,7 +148,7 @@ func TestXPublicOperationsAndExactPagination(t *testing.T) {
 			})
 			run := X{Config: c, Base: roundTripFunc(xBootstrap), Proof: proof}
 			if request.Pages > 3 {
-				// Ten pages at x-go's own spacing would take some 20 s.
+
 				clients := NewXClients()
 				clients.log = io.Discard
 				clients.minGap = 5 * time.Millisecond
@@ -168,9 +165,6 @@ func TestXPublicOperationsAndExactPagination(t *testing.T) {
 	}
 }
 
-// A search asks for one to MaxXSearchPages pages. Its lease pins exactly that
-// many exchanges, each after the first chained to the one before by cursor,
-// with one attempt each; anything else reaches no transport.
 func TestXSearchPagesOneToTen(t *testing.T) {
 	for pages := 0; pages <= coordinator.MaxXSearchPages+1; pages++ {
 		_, exchanges, ok := xRequestPolicy(&coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: pages})
@@ -215,12 +209,6 @@ func TestXSearchPagesOneToTen(t *testing.T) {
 	}
 }
 
-// api/fixtures/lease-x-pages10.json is a coordinator's ten-page relay search as
-// node 0.1.16 holds it after acceptance: ten exchanges under the pinned x-go
-// request, chained by cursor with one attempt each, and the digests the
-// coordinator computes (input over Go's encoding of x_request, request over the
-// sorted-key canonical payload). Its deadline is the 298 s of a ten-page job,
-// and the node keeps only its usual report margin of it.
 func TestXTenPageWireFixture(t *testing.T) {
 	raw, e := os.ReadFile("../../api/fixtures/lease-x-pages10.json")
 	if e != nil {
@@ -245,16 +233,11 @@ func TestXTenPageWireFixture(t *testing.T) {
 		t.Fatal("fixture digests do not bind its request")
 	}
 	c, _, plan := xFixture(t, *l.XRequest)
-	if _, _, code := validateXLease(c, l); code != "invalid_lease" {
-		t.Fatal("relay lease served without the operator's opt-in", code)
-	}
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
-	c.XRelay = true
 	if _, _, code := validateXLease(c, l); code != "" {
 		t.Fatal("invalid pinned ten-page fixture", code)
 	}
-	plan.ProofMode, plan.ProofPolicy = "relay", xRelayPolicy
 	expected, _ := json.Marshal(plan)
 	a, e := uniqueJSON(l.XPayload)
 	if e != nil {
@@ -278,13 +261,18 @@ func TestXRejectedPoliciesNeverReachAnyTransport(t *testing.T) {
 	c, original, _ := xFixture(t, coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: 2})
 	cases := map[string]func(*coordinator.Lease){
 		"hash":    func(l *coordinator.Lease) { l.InputSHA256 = SHA("other") },
-		"service": func(l *coordinator.Lease) { l.ServiceType = "codex" },
+		"service": func(l *coordinator.Lease) { l.ServiceType = "web" },
 		"wrong policy": func(l *coordinator.Lease) {
-			l.XPayload = json.RawMessage(`{"type":"x.read","exchanges":[],"max_attempts":2}`)
+			l.XPayload = json.RawMessage(`{"type":"x.read","proof_mode":"relay","proof_policy":"x-relay-v1","exchanges":[],"max_attempts":2}`)
 		},
 		"duplicated JSON": func(l *coordinator.Lease) { l.XPayload = json.RawMessage(`{"type":"x.read","type":"x.read"}`) },
-		"Codex mixed in":  func(l *coordinator.Lease) { l.Prompt = "arbitrary" },
-		"expired":         func(l *coordinator.Lease) { l.LeaseDeadline = time.Now().Add(-time.Second) },
+		"missing proof mode": func(l *coordinator.Lease) {
+			var p xPlan
+			json.Unmarshal(l.XPayload, &p)
+			p.ProofMode = ""
+			l.XPayload, _ = json.Marshal(p)
+		},
+		"expired": func(l *coordinator.Lease) { l.LeaseDeadline = time.Now().Add(-time.Second) },
 		"unbounded pages": func(l *coordinator.Lease) {
 			r := *l.XRequest
 			r.Pages = coordinator.MaxXSearchPages + 1
@@ -346,7 +334,7 @@ func TestXExactRequestFenceAndNoRetries(t *testing.T) {
 			t.Fatal("accepted changed request")
 		}
 	}
-	// The exact pinned request is refused too when its context carries no job.
+
 	r, _ := http.NewRequest("GET", path+"?"+query.Encode(), nil)
 	if _, e := board.RoundTrip(r); !errors.Is(e, errUnprovenXCall) {
 		t.Fatal("unbound request reached a transport", e)
@@ -406,9 +394,9 @@ func TestXWireFixtureMatchesPinnedClientRequest(t *testing.T) {
 	}
 }
 
-// A relay lease is served only when the operator opted in, and only under the
-// one policy name this node knows. Nothing about the mode is implied.
-func TestXRelayLeaseNeedsOperatorOptInAndTheExactPolicy(t *testing.T) {
+func TestXRelayLeaseRequiresExactPolicy(t *testing.T) {
+	ResetRelayHaltForTests()
+	t.Cleanup(ResetRelayHaltForTests)
 	raw, e := os.ReadFile("../../api/fixtures/lease-x.json")
 	if e != nil {
 		t.Fatal(e)
@@ -422,99 +410,84 @@ func TestXRelayLeaseNeedsOperatorOptInAndTheExactPolicy(t *testing.T) {
 		if e := json.Unmarshal(l.XPayload, &payload); e != nil {
 			t.Fatal(e)
 		}
-		if mode != "" {
+		if mode == "" {
+			delete(payload, "proof_mode")
+		} else {
 			payload["proof_mode"] = mode
 		}
-		if policy != "" {
+		if policy == "" {
+			delete(payload, "proof_policy")
+		} else {
 			payload["proof_policy"] = policy
 		}
 		l.XPayload, _ = json.Marshal(payload)
 		return l
 	}
-	base := lease("", "")
+	base := lease("relay", xRelayPolicy)
 	c, _, _ := xFixture(t, *base.XRequest)
 	for _, tc := range []struct {
-		mode, policy string
-		optIn, relay bool
-		code         string
+		mode, policy, code string
 	}{
-		{"", "", false, false, ""},
-		{"mpc", "", false, false, ""},
-		{"mpc", "", true, false, ""},
-		{"relay", xRelayPolicy, true, true, ""},
-		{"relay", xRelayPolicy, false, false, "invalid_lease"},
-		{"relay", "", true, false, "invalid_lease"},
-		{"relay", "x-relay-v2", true, false, "invalid_lease"},
-		{"", xRelayPolicy, true, false, "invalid_lease"},
-		{"mpc", xRelayPolicy, true, false, "invalid_lease"},
-		{"proxy", "", true, false, "invalid_lease"},
+		{"relay", xRelayPolicy, ""},
+		{"", "", "invalid_lease"},
+		{"mpc", "", "invalid_lease"},
+		{"mpc", xRelayPolicy, "invalid_lease"},
+		{"relay", "", "invalid_lease"},
+		{"relay", "x-relay-v2", "invalid_lease"},
+		{"", xRelayPolicy, "invalid_lease"},
+		{"proxy", "", "invalid_lease"},
+		{"proxy", xRelayPolicy, "invalid_lease"},
 	} {
-		c.XRelay = tc.optIn
 		plan, _, code := validateXLease(c, lease(tc.mode, tc.policy))
 		if code != tc.code {
-			t.Fatalf("mode %q policy %q opt-in %v: code %q, want %q", tc.mode, tc.policy, tc.optIn, code, tc.code)
+			t.Fatalf("mode %q policy %q: code %q, want %q", tc.mode, tc.policy, code, tc.code)
 		}
-		if relay, _ := plan.relay(c); code == "" && relay != tc.relay {
-			t.Fatalf("mode %q policy %q: relay %v, want %v", tc.mode, tc.policy, relay, tc.relay)
+		if code == "" && !plan.validProof() {
+			t.Fatalf("mode %q policy %q validated invalid proof", tc.mode, tc.policy)
 		}
 	}
 }
 
-// The transport a lease gets and the pre-acceptance check both follow the
-// validated plan and the operator's opt-in, never the plan alone.
-func TestXTransportAndOfferCheckFollowPlanAndOptIn(t *testing.T) {
+func TestXTransportAndOfferCheckRequireRelayPolicy(t *testing.T) {
+	ResetRelayHaltForTests()
+	t.Cleanup(ResetRelayHaltForTests)
 	c := config.Config{Prover: "p", Verifier: "v:1", VerifierCA: "/ca"}
-	relay := xPlan{ProofMode: "relay", ProofPolicy: xRelayPolicy}
-	if got := xTransport(c, relay, "t"); got.Relay || got.Prover != "p" || got.Verifier != "v:1" || got.VerifierCA != "/ca" || got.Token != "t" {
-		t.Fatalf("relay plan without opt-in built %+v", got)
-	}
-	c.XRelay = true
-	if !xTransport(c, relay, "t").Relay || xTransport(c, xPlan{}, "t").Relay || xTransport(c, xPlan{ProofMode: "relay", ProofPolicy: "other"}, "t").Relay {
-		t.Fatal("transport relay flag does not follow the plan")
+	if got := xTransport(c, "t"); got.Prover != "p" || got.Verifier != "v:1" || got.VerifierCA != "/ca" || got.Token != "t" {
+		t.Fatalf("unexpected transport %+v", got)
 	}
 	for _, tc := range []struct {
 		payload string
-		optIn   bool
 		ok      bool
 	}{
-		{``, false, true},
-		{`{"type":"x.read"}`, false, true},
-		{`{"proof_mode":"mpc"}`, false, true},
-		{`{"proof_mode":"relay","proof_policy":"x-relay-v1"}`, false, false},
-		{`{"proof_mode":"relay","proof_policy":"x-relay-v1"}`, true, true},
-		{`{"proof_mode":"relay"}`, true, false},
-		{`{"proof_mode":"relay","proof_policy":"x-relay-v2"}`, true, false},
-		{`{"proof_policy":"x-relay-v1"}`, true, false},
-		{`not json`, true, false},
+		{``, false},
+		{`{"type":"x.read"}`, false},
+		{`{"proof_mode":"none"}`, false},
+		{`{"proof_mode":"relay","proof_policy":"x-relay-v1"}`, true},
+		{`{"proof_mode":"relay"}`, false},
+		{`{"proof_mode":"relay","proof_policy":"x-relay-v2"}`, false},
+		{`{"proof_policy":"x-relay-v1"}`, false},
+		{`not json`, false},
 	} {
-		c.XRelay = tc.optIn
 		if got := XOfferServable(c, json.RawMessage(tc.payload)); got != tc.ok {
-			t.Fatalf("offer %q opt-in %v: servable %v, want %v", tc.payload, tc.optIn, got, tc.ok)
+			t.Fatalf("offer %q: servable %v, want %v", tc.payload, got, tc.ok)
 		}
 	}
 }
 
-// A caught verifier misuse is a node-wide trust break, not an account fault:
-// it is classified on its own, halts relay for the whole process, and from
-// then on relay offers are declined while MPC-TLS keeps being served.
 func TestCaughtVerifierMisuseHaltsRelayNodeWide(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
 	ctx := context.Background()
-	c := config.Config{Prover: "p", Verifier: "v:1", XRelay: true}
+	c := config.Config{Prover: "p", Verifier: "v:1"}
 	relayOffer := json.RawMessage(`{"proof_mode":"relay","proof_policy":"x-relay-v1"}`)
-	mpcOffer := json.RawMessage(`{"proof_mode":"mpc"}`)
-	relayPlan := xPlan{ProofMode: "relay", ProofPolicy: xRelayPolicy}
 
-	// An ordinary helper failure neither halts nor is mistaken for misuse.
 	if code := xFailure(ctx, errors.New("prover: exit status 1: Error: verifier closed the connection")); code != "x_request_failed" || RelayHalted() {
 		t.Fatalf("ordinary failure: code %q halted %v", code, RelayHalted())
 	}
-	if !XOfferServable(c, relayOffer) || !xTransport(c, relayPlan, "t").Relay {
+	if !XOfferServable(c, relayOffer) {
 		t.Fatal("relay not served before any misuse")
 	}
 
-	// The marker arrives the way xproof wraps the helper's stderr.
 	wrapped := errors.New("prover: exit status 1: Error: " + relayMisuseMarker + ": the record it sealed was not this node's request")
 	if code := xFailure(ctx, wrapped); code != "relay_misuse" {
 		t.Fatalf("misuse classified as %q", code)
@@ -522,25 +495,13 @@ func TestCaughtVerifierMisuseHaltsRelayNodeWide(t *testing.T) {
 	if !RelayHalted() {
 		t.Fatal("misuse did not halt relay")
 	}
-	// From here on: relay offers declined, MPC still accepted, an in-flight
-	// relay plan falls back to the stronger mode rather than running relay.
-	if XOfferServable(c, relayOffer) {
-		t.Fatal("relay offer accepted after a halt")
+	if XOfferServable(c, relayOffer) || XOfferServable(c, nil) {
+		t.Fatal("offer accepted after a halt")
 	}
-	if !XOfferServable(c, mpcOffer) || !XOfferServable(c, nil) {
-		t.Fatal("MPC offers declined after a relay halt")
-	}
-	if xTransport(c, relayPlan, "t").Relay {
-		t.Fatal("transport still ran relay after a halt")
-	}
-	// Sticky and idempotent: a second report changes nothing and a later
-	// ordinary failure does not clear it.
 	HaltRelay("again")
 	if code := xFailure(ctx, errors.New("prover: timeout")); code != "x_request_failed" || !RelayHalted() {
 		t.Fatalf("after second report: code %q halted %v", code, RelayHalted())
 	}
-	// Misuse is recognised even when the lease has already expired; any other
-	// error under a cancelled context is expiry.
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	ResetRelayHaltForTests()
@@ -550,8 +511,6 @@ func TestCaughtVerifierMisuseHaltsRelayNodeWide(t *testing.T) {
 	if code := xFailure(cancelled, errors.New("prover: timeout")); code != "expired" {
 		t.Fatalf("expired context classified as %q", code)
 	}
-	// A relay lease is refused at validation once relay is halted, so it is
-	// never run over MPC-TLS and never spends the attempt.
 	raw, e := os.ReadFile("../../api/fixtures/lease-x.json")
 	if e != nil {
 		t.Fatal(e)
@@ -560,14 +519,7 @@ func TestCaughtVerifierMisuseHaltsRelayNodeWide(t *testing.T) {
 	if e := json.Unmarshal(raw, &l); e != nil {
 		t.Fatal(e)
 	}
-	var payload map[string]any
-	if e := json.Unmarshal(l.XPayload, &payload); e != nil {
-		t.Fatal(e)
-	}
-	payload["proof_mode"], payload["proof_policy"] = "relay", xRelayPolicy
-	l.XPayload, _ = json.Marshal(payload)
 	lc, _, _ := xFixture(t, *l.XRequest)
-	lc.XRelay = true
 	if _, _, code := validateXLease(lc, l); code != "invalid_lease" {
 		t.Fatalf("halted node validated a relay lease: %q", code)
 	}
@@ -577,19 +529,12 @@ func TestCaughtVerifierMisuseHaltsRelayNodeWide(t *testing.T) {
 	}
 }
 
-// A session that ended before the verifier opened the node's request record
-// proves nothing about the verifier: it never halts relay. The read is
-// execution_uncertain, since the request went out with the account's cookie.
-// Three within ten minutes rest relay, for a minute at first, then it
-// resumes on its own.
 func TestUnopenedRelaySessionsRestRelayAndResumeOnTheirOwn(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
 	ctx := context.Background()
-	c := config.Config{Prover: "p", Verifier: "v:1", XRelay: true}
+	c := config.Config{Prover: "p", Verifier: "v:1"}
 	relayOffer := json.RawMessage(`{"proof_mode":"relay","proof_policy":"x-relay-v1"}`)
-	mpcOffer := json.RawMessage(`{"proof_mode":"mpc"}`)
-	relayPlan := xPlan{ProofMode: "relay", ProofPolicy: xRelayPolicy}
 	unopened := errors.New("prover: exit status 1: Error: " + relayUnopenedMarker + ": the verifier connection ended first: verifier connection ended")
 	if strings.Contains(unopened.Error(), relayMisuseMarker) || strings.Contains(relayMisuseMarker, legacyRelayMisuseMarker) {
 		t.Fatal("unopened and misuse texts overlap")
@@ -597,7 +542,6 @@ func TestUnopenedRelaySessionsRestRelayAndResumeOnTheirOwn(t *testing.T) {
 	if code := xFailure(ctx, unopened); code != "execution_uncertain" || RelayPaused() {
 		t.Fatalf("first unopened session: code %q paused %v", code, RelayPaused())
 	}
-	// Also under an expired lease: the request went out all the same.
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	if code := xFailure(cancelled, unopened); code != "execution_uncertain" || RelayPaused() || !XOfferServable(c, relayOffer) {
@@ -610,18 +554,13 @@ func TestUnopenedRelaySessionsRestRelayAndResumeOnTheirOwn(t *testing.T) {
 	if left := time.Until(until); left <= relayRestFirst/2 || left > relayRestFirst || !RelayPaused() || RelayHaltReason() != "" {
 		t.Fatalf("rest %v left, paused %v", left, RelayPaused())
 	}
-	// Resting: relay offers wait and MPC is served. A relay job already
-	// running keeps its relay transport (X.Run refuses only new ones).
-	if XOfferServable(c, relayOffer) || !XOfferServable(c, mpcOffer) || !xTransport(c, relayPlan, "t").Relay {
+	if XOfferServable(c, relayOffer) {
 		t.Fatal("rest admission")
 	}
-	// Further unopened sessions neither extend the rest nor halt.
 	xFailure(ctx, unopened)
 	if !RelayRestUntil().Equal(until) || RelayHalted() {
 		t.Fatal("a session during the rest changed it")
 	}
-	// The rest ends on its own, including after a machine slept through it
-	// (wall time) or a wall clock set back past it.
 	for _, end := range []time.Time{time.Now().Add(-time.Second), time.Now().Add(2 * relayRestFirst)} {
 		relayRest.Lock()
 		relayRest.until = end.Round(0)
@@ -630,8 +569,6 @@ func TestUnopenedRelaySessionsRestRelayAndResumeOnTheirOwn(t *testing.T) {
 			t.Fatalf("rest ending %v still held relay", end)
 		}
 	}
-	// A rest that comes back soon after the last one ended is twice as long,
-	// up to relayRestMax; after relayRestCalm without one it is short again.
 	want := relayRestFirst
 	for range 6 {
 		relayRest.Lock()
@@ -650,8 +587,6 @@ func TestUnopenedRelaySessionsRestRelayAndResumeOnTheirOwn(t *testing.T) {
 	if left := time.Until(RelayRestUntil()); left <= relayRestFirst/2 || left > relayRestFirst {
 		t.Fatalf("rest after a calm hour: %v left", left)
 	}
-	// Sessions that end during a rest, such as the rest of a burst a verifier
-	// restart dropped, do not count toward the next one.
 	ResetRelayHaltForTests()
 	for range 10 {
 		xFailure(ctx, unopened)
@@ -663,7 +598,6 @@ func TestUnopenedRelaySessionsRestRelayAndResumeOnTheirOwn(t *testing.T) {
 	if RelayPaused() {
 		t.Fatal("sessions from the last burst counted toward another rest")
 	}
-	// Only sessions within the window count toward a rest.
 	ResetRelayHaltForTests()
 	relayRest.Lock()
 	old := time.Now().Add(-relayUnopenedWindow - time.Second).Round(0)
@@ -675,18 +609,76 @@ func TestUnopenedRelaySessionsRestRelayAndResumeOnTheirOwn(t *testing.T) {
 	}
 }
 
-// A relay job that starts while relay rests sends nothing and fails as the
-// node's unavailable service; an MPC job runs. A relay read that the job's
-// deadline stopped while it was with the helper may have reached X: it is
-// execution_uncertain and counts toward a rest. Under MPC it is expiry.
+func TestRolling24hUnopenedSessionsRestBelowSixAndHaltAtSix(t *testing.T) {
+	t.Run("ten_minute_rest_below_six_then_permanent_halt_on_sixth", func(t *testing.T) {
+		ResetRelayHaltForTests()
+		t.Cleanup(ResetRelayHaltForTests)
+		dir := filepath.Join(t.TempDir(), "state")
+		if err := localfs.EnsureDir(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := LoadRelayHalt(dir); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Round(0)
+		t0 := now.Add(-2 * time.Minute)
+		noteRelayUnopenedAt(t0)
+		noteRelayUnopenedAt(t0.Add(time.Minute))
+		if RelayPaused() || RelayHalted() {
+			t.Fatal("two unopened sessions rested or halted relay")
+		}
+		noteRelayUnopenedAt(now)
+		if RelayHalted() || RelayRestUntil().IsZero() {
+			t.Fatalf("third unopened session in 10m: halted %v rest %v", RelayHalted(), RelayRestUntil())
+		}
+		noteRelayUnopenedAt(now.Add(10 * time.Second))
+		relayRest.Lock()
+		dayCount := len(relayRest.unopenedDay)
+		relayRest.until = now.Add(-time.Second)
+		relayRest.Unlock()
+		if dayCount != 3 || RelayHalted() {
+			t.Fatalf("session during rest counted toward 24h window: count %d halted %v", dayCount, RelayHalted())
+		}
+		noteRelayUnopenedAt(now)
+		noteRelayUnopenedAt(now)
+		if RelayHalted() {
+			t.Fatal("five unopened sessions within 24h halted relay early")
+		}
+		noteRelayUnopenedAt(now)
+		if !RelayHalted() || RelayHaltReason() != relayUnopenedHaltText {
+			t.Fatalf("sixth unopened session within 24h: halted %v reason %q", RelayHalted(), RelayHaltReason())
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, RelayHaltFile))
+		if err != nil || string(raw) != relayUnopenedHaltText+"\n" {
+			t.Fatalf("halt marker not persisted: %q %v", raw, err)
+		}
+	})
+
+	t.Run("spaced_across_24h_without_10m_rest_halts_on_sixth_and_expires_after_24h", func(t *testing.T) {
+		ResetRelayHaltForTests()
+		t.Cleanup(ResetRelayHaltForTests)
+		t0 := time.Now().Add(-30 * time.Hour).Round(0)
+		for i := range 5 {
+			noteRelayUnopenedAt(t0.Add(time.Duration(i) * 3 * time.Hour))
+			if RelayPaused() || RelayHalted() {
+				t.Fatalf("session %d spaced 3h apart paused or halted relay", i+1)
+			}
+		}
+		noteRelayUnopenedAt(t0.Add(24*time.Hour + time.Second))
+		if RelayHalted() {
+			t.Fatal("expired 24h entry still counted toward sixth unopened session")
+		}
+		noteRelayUnopenedAt(t0.Add(25 * time.Hour))
+		if !RelayHalted() || RelayHaltReason() != relayUnopenedHaltText {
+			t.Fatalf("sixth session in rolling 24h did not halt: halted %v reason %q", RelayHalted(), RelayHaltReason())
+		}
+	})
+}
+
 func TestRelayJobsDuringARestAndRelayReadsTheDeadlineStops(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
-	c, mpc, plan := xFixture(t, coordinator.XRequest{Operation: "profile", Username: "fixture"})
-	c.XRelay = true
-	relay := mpc
-	plan.ProofMode, plan.ProofPolicy = "relay", xRelayPolicy
-	relay.XPayload, _ = json.Marshal(plan)
+	c, relay, _ := xFixture(t, coordinator.XRequest{Operation: "profile", Username: "fixture"})
 	clients := NewXClients()
 	clients.log = io.Discard
 	clients.minGap = 5 * time.Millisecond
@@ -708,33 +700,21 @@ func TestRelayJobsDuringARestAndRelayReadsTheDeadlineStops(t *testing.T) {
 	if code := run(answer, relay); code != "service_unavailable" || proofs.Load() != 0 {
 		t.Fatalf("relay job during a rest: code %q, %d proofs", code, proofs.Load())
 	}
-	if code := run(answer, mpc); code != "" || proofs.Load() != 1 {
-		t.Fatalf("MPC job during a rest: code %q, %d proofs", code, proofs.Load())
-	}
 	ResetRelayHaltForTests()
-	if code := run(answer, relay); code != "" || proofs.Load() != 2 {
+	if code := run(answer, relay); code != "" || proofs.Load() != 1 {
 		t.Fatalf("relay job after the rest: code %q, %d proofs", code, proofs.Load())
 	}
-	// The helper is stopped at the job's deadline and says nothing.
 	stopped := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		<-r.Context().Done()
 		return nil, errors.New("prover: signal: killed: ")
 	})
-	short := func(l coordinator.Lease) coordinator.Lease {
-		l.LeaseDeadline = time.Now().Add(xReportMargin + time.Second)
-		return l
-	}
-	if code := run(stopped, short(relay)); code != "execution_uncertain" || unopened() != 1 || RelayHalted() {
+	short := relay
+	short.LeaseDeadline = time.Now().Add(xReportMargin + time.Second)
+	if code := run(stopped, short); code != "execution_uncertain" || unopened() != 1 || RelayHalted() {
 		t.Fatalf("relay read stopped by the deadline: code %q, %d unopened", code, unopened())
-	}
-	if code := run(stopped, short(mpc)); code != "expired" || unopened() != 1 {
-		t.Fatalf("MPC read stopped by the deadline: code %q, %d unopened", code, unopened())
 	}
 }
 
-// A relay helper from 0.1.19 or earlier, run through SCARLETT_PROVER, said
-// misuse for both cases. What followed tells them apart, so proof of misuse
-// still halts and an unopened session is uncertain, never a plain failure.
 func TestLegacyHelperTextIsReadForWhatItProved(t *testing.T) {
 	t.Cleanup(ResetRelayHaltForTests)
 	for _, tc := range []struct{ ending, code string }{
@@ -757,8 +737,6 @@ func TestLegacyHelperTextIsReadForWhatItProved(t *testing.T) {
 	}
 }
 
-// Releases through 0.1.19 halted on unopened sessions too, under one text.
-// Such a marker is cleared at startup; a marker from a proven misuse stays.
 func TestLoadRelayHaltClearsLegacyMarkersOnly(t *testing.T) {
 	for _, tc := range []struct {
 		content string
@@ -789,7 +767,7 @@ func TestLoadRelayHaltClearsLegacyMarkersOnly(t *testing.T) {
 			t.Fatalf("%q: reason %q", tc.content, RelayHaltReason())
 		}
 	}
-	// A new misuse after a cleared legacy marker still halts and is saved.
+
 	ResetRelayHaltForTests()
 	dir := filepath.Join(t.TempDir(), "state")
 	if err := localfs.EnsureDir(dir); err != nil {
@@ -809,8 +787,6 @@ func TestLoadRelayHaltClearsLegacyMarkersOnly(t *testing.T) {
 	}
 }
 
-// A legacy marker the node cannot remove yet does not halt either. Nothing
-// reports a resume no operator made, and the next start removes it.
 func TestLegacyMarkerThatCannotBeRemovedDoesNotHalt(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("needs a directory this user cannot remove files from")
@@ -858,7 +834,7 @@ func TestRelayResumeClearsLiveAdmissionAndNewFailureRelatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(dir, RelayHaltFile)
-	c := config.Config{XRelay: true}
+	c := config.Config{}
 	offer := json.RawMessage(`{"proof_mode":"relay","proof_policy":"x-relay-v1"}`)
 	HaltRelay("first synthetic failure")
 	if XOfferServable(c, offer) {
@@ -874,8 +850,7 @@ func TestRelayResumeClearsLiveAdmissionAndNewFailureRelatches(t *testing.T) {
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
-	// Another failure wins over an earlier resume, including before any
-	// admission/status getter has observed that resume.
+
 	HaltRelay("third synthetic failure")
 	if !RelayHalted() || XOfferServable(c, offer) {
 		t.Fatal("an earlier resume cleared a new failure")
@@ -941,22 +916,19 @@ func TestTypedXQuotaCarriesOnlyCooldownIntoLocalScheduler(t *testing.T) {
 	}
 }
 
-// A paced multi-page search is bounded by its lease, less the report margin,
-// not by the provider timeout Codex uses: pages that fit in the lease are all
-// read, and a lease that cannot leave the margin spends no X quota.
 func TestXSearchRunsToItsLeaseNotTheInferenceTimeout(t *testing.T) {
 	c, l, plan := xFixture(t, coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: 3})
 	c.InferenceTimeout = 300 * time.Millisecond
 	var proofs atomic.Int32
 	proof := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		n := proofs.Add(1)
-		time.Sleep(200 * time.Millisecond) // three pages outlast InferenceTimeout; each one fits
+		time.Sleep(200 * time.Millisecond)
 		body := `{"data":{"search_by_raw_query":{"search_timeline":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[{"entryId":"cursor-bottom-1","content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"cursor-` + string(rune('0'+n)) + `"}}]}]}}}}}`
 		return xResponse(r, 200, body), nil
 	})
 	clients := NewXClients()
 	clients.log = io.Discard
-	clients.minGap = 5 * time.Millisecond // x-go's 1 s gap would outlast the short build timeout
+	clients.minGap = 5 * time.Millisecond
 	t.Cleanup(clients.Stop)
 	c.LocalAccountID = "fixture-account"
 	run := X{Config: c, Base: &xFakeX{}, Proof: proof, Clients: clients}

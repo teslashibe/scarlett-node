@@ -42,8 +42,6 @@ func validAccountStatusUsername(service, name string) bool {
 	return true
 }
 
-// Identity cooldowns outlive a local nickname or session. They contain no
-// credentials and are independent of account-health's credential-local errors.
 func (p *servicePool) loadXCooldowns(now time.Time) {
 	if p.xCooldowns != nil {
 		return
@@ -121,9 +119,6 @@ func (p *servicePool) recordXCooldown(id string, until time.Time, blocked bool) 
 	}
 }
 
-// refreshXIdentities binds each current session to authenticated, stamp-bound
-// metadata. Unknown or malformed identity cannot add an independent X slot.
-// Caller holds p.mu and has refreshed credential-local health first.
 func (p *servicePool) refreshXIdentities(now time.Time) {
 	p.loadXCooldowns(now)
 	p.loadXWarmup(now)
@@ -138,7 +133,7 @@ func (p *servicePool) refreshXIdentities(now time.Time) {
 		}
 		a.duplicate = false
 		if a.removed {
-			continue // Already selected attempts retain their authenticated identity.
+			continue
 		}
 		identity, err := verifiedXIdentity(p.config.StateDir, a.spec.Path)
 		if err != nil || worker.XSessionStamp(a.spec.Path) != identity.Stamp {
@@ -148,8 +143,7 @@ func (p *servicePool) refreshXIdentities(now time.Time) {
 		p.applyXIdentity(a, identity, now)
 		keys = append(keys, key)
 	}
-	// Prefer a currently usable session, then a stable local nickname. Aliases
-	// remain visible, but only one can provide the identity's admission lane.
+
 	sort.Slice(keys, func(i, j int) bool {
 		a, b := p.accounts[keys[i]], p.accounts[keys[j]]
 		usable := func(a *pooledAccount) bool { return a.entry.state == "ready" || a.entry.state == "configured" }
@@ -166,8 +160,6 @@ func (p *servicePool) refreshXIdentities(now time.Time) {
 	}
 }
 
-// Caller holds p.mu. A newly authenticated legacy session can bind attempts
-// admitted before the keeper knew its user, but only for their exact snapshot.
 func (p *servicePool) bindXLeases(a *pooledAccount, path string, identity worker.VerifiedXIdentity) {
 	for lease := range a.xLeases {
 		if lease.xIdentity == "" && lease.config.XSession == path && lease.xStamp == identity.Stamp {
@@ -198,7 +190,7 @@ func (p *servicePool) trackXLease(lease *accountLease) {
 
 func (p *servicePool) applyXIdentity(a *pooledAccount, identity worker.VerifiedXIdentity, now time.Time) {
 	if a.entry.xRestIdentity != "" && a.entry.xRestIdentity != identity.ID {
-		// A different authenticated user must not inherit the old user's rest.
+
 		if a.entry.lastError == "x_rate_limited" || a.entry.lastError == "capacity_unavailable" {
 			a.entry.restUntil = time.Time{}
 			a.entry.xRestIdentity = ""
@@ -229,8 +221,7 @@ func (p *servicePool) xGroupAvailable(a *pooledAccount) int {
 	limit, occupied := p.xGroupLimit(a), p.xInFlight[a.identity.ID]
 	for _, other := range p.accounts {
 		if other.spec.Service == "x_read" && other.removed && other.identity.ID == "" && other.entry.inFlight > 0 {
-			// A legacy attempt admitted before identity binding must drain before
-			// a managed registration can safely claim an independent identity lane.
+
 			return 0
 		}
 	}
@@ -264,7 +255,7 @@ func (p *servicePool) xIdentityValidated(path string, identity worker.VerifiedXI
 		}
 		p.bindXLeases(a, path, identity)
 		if a.removed {
-			continue // Bind accepted work without restoring a retired registration.
+			continue
 		}
 		if p.config.StateDir == "" || !p.accountMode {
 			p.loadXCooldowns(time.Now())
@@ -272,12 +263,11 @@ func (p *servicePool) xIdentityValidated(path string, identity worker.VerifiedXI
 			return
 		}
 		if a.identity == identity {
-			// Keeper checks of unchanged warm clients do not add a synced write
-			// under the admission mutex for each account on every tick.
+
 			return
 		}
 		if err := saveXIdentity(p.config.StateDir, path, identity); err != nil {
-			// The worker cannot turn a memory-only validation into advertised supply.
+
 			p.xIdentityError = true
 			return
 		}

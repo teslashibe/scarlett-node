@@ -3,8 +3,8 @@
 This is the contract between the Scarlett verifier (`scarlett-prover verifier`),
 the app that registers and reads web jobs, and the node's `scarlett-prover
 relay-web`. It covers what the large-pages release (verifier with node 0.1.13)
-changed for `web.fetch` jobs. Codex and X sessions, receipts and limits are
-unchanged. Fixtures are in `api/fixtures/verifier/`; the prover tests read them,
+changed for `web.fetch` jobs. X and Reddit sessions, receipts and limits run over
+keyed relay (`x-relay-v1` and `reddit-relay-v1`). Fixtures are in `api/fixtures/verifier/`; the prover tests read them,
 so a change here that the code does not make fails the build.
 
 Pre-launch rule: these shapes replace the old ones directly. There is no
@@ -34,8 +34,8 @@ New variables, validated at startup (the verifier refuses to start otherwise):
 
 | Variable | Default | Range | Rule |
 |---|---|---|---|
-| `SCARLETT_VERIFIER_MAX_WEB_BYTES` | 201,326,592 | 67,767,188 to 1,099,511,627,776 | `MAX_WEB_BYTES + MAX_RECORD_BYTES <= MAX_TOTAL_BYTES`, so one full X or Codex receipt always fits beside the web pool |
-| `SCARLETT_VERIFIER_WEB_CONCURRENCY` | 48 | 1 to 240 | `WEB_CONCURRENCY <= CONCURRENCY - 16`, so X and Codex always keep 16 session slots |
+| `SCARLETT_VERIFIER_MAX_WEB_BYTES` | 201,326,592 | 67,767,188 to 1,099,511,627,776 | `MAX_WEB_BYTES + MAX_RECORD_BYTES <= MAX_TOTAL_BYTES`, so one full X or Reddit receipt always fits beside the web pool |
+| `SCARLETT_VERIFIER_WEB_CONCURRENCY` | 48 | 1 to 240 | `WEB_CONCURRENCY <= CONCURRENCY - 16`, so X and Reddit always keep 16 session slots |
 
 Connections waiting for a token are capped by
 `SCARLETT_VERIFIER_PRE_TOKEN_LIMIT` and `SCARLETT_VERIFIER_PRE_TOKEN_PER_ADDRESS`
@@ -46,7 +46,7 @@ Unchanged: `SCARLETT_VERIFIER_MAX_RECORDS` (1024), `SCARLETT_VERIFIER_MAX_RECORD
 `SCARLETT_VERIFIER_CONCURRENCY` (64). The defaults (256 MiB total, 64 MiB record,
 192 MiB web) hold two web reservations, enough for fixtures. Production: total
 34,359,738,368 (32 GiB), web 25,769,803,776 (24 GiB, 380 web reservations), an
-8 GiB X/Codex floor, web concurrency 48.
+8 GiB X/Reddit floor, web concurrency 48.
 
 ## 3. Store accounting
 
@@ -62,11 +62,11 @@ receipt that says `body_stored: true` is committed.
   while it plus the new reservation stays within `max_total_bytes`.
 - The **web pool** is the part of those charges that belongs to web receipts
   (their charges and their bodies). A web registration also needs the pool plus
-  `web_reservation` to stay within `max_web_bytes`. X and Codex registrations
+  `web_reservation` to stay within `max_web_bytes`. X and Reddit registrations
   check the total only, and the pool rule above means web can never use the
-  last X/Codex receipt's room.
+  last X/Reddit receipt's room.
 - `GET /v1/capacity`'s `storage.can_register` keeps its meaning: one more
-  worst-case X or Codex receipt fits.
+  worst-case X or Reddit receipt fits.
 
 At startup the verifier:
 
@@ -102,6 +102,8 @@ A web receipt (`status: "web_read"`) changes as follows (fixtures
   `web-browser-v1`.
 - `body_released_at_ms` (integer or `null`): when the body file was released by
   `DELETE …/body`. Set only on a complete receipt.
+- `attestation` (object, present on complete `web_read` receipts, omitted while incomplete or rejected):
+  Ed25519 receipt attestation signed by the verifier (`type: "scarlett-verifier-receipt/1"`); see section 15.
 - `rejection` (object or `null`): present exactly when `rejections` is not
   empty, with the same reason:
   `{"reason":"page_too_large","received_bytes":67174401,"entity_bytes":67108865,"declared_bytes":null}`.
@@ -195,7 +197,7 @@ takes one of `SCARLETT_VERIFIER_WEB_CONCURRENCY` web slots. When none is free
 the verifier sends one `FAILED` frame `{"reason":"verifier_busy"}`
 (`relay-failed-busy.json`) and closes. Nothing is spent: the token, the
 session count and the receipt are unchanged, and the connection slot is
-released at once. X and Codex sessions never take a web slot.
+released at once. X and Reddit sessions never take a web slot.
 
 ### 8.2 Hop timing
 All limits end the hop as `session_timeout` and are enforced inside the
@@ -256,8 +258,8 @@ Authorization: Bearer <SCARLETT_VERIFIER_KEY>
 204 No Content                               revoked now, or nothing left to revoke
 404 {"error":"unknown session"}              no such receipt (never registered, or purged)
 409 {"error":"session in flight"}            a hop or proof is running under it now
-409 {"error":"session complete"}             it holds its result: a complete web chain,
-                                             a complete X read or an accepted Codex proof
+409 {"error":"session complete"}             it holds its result: a complete web chain
+                                             or a complete X/Reddit read
 401, 503                                     as on every route
 ```
 
@@ -314,7 +316,7 @@ Fixtures: `events.json`, `events-reset.json`.
   final hop's receipt and its body file are durable (the page can be read
   with `GET …/body` at once), `rejected` once a hop's rejection is
   committed. A followable redirect hop, a `verifier_busy` refusal (nothing
-  spent), a revocation and expiry are not events. X and Codex sessions
+  spent), a revocation and expiry are not events. X and Reddit sessions
   have none in this release.
 - **Positions.** `seq` counts from 1 in each epoch. A reply carries the
   events with `seq > after`, oldest first, at most 1000; `next` is the last
@@ -357,8 +359,8 @@ lowercase hex digit, so the first byte tells a token from a frame.
 - **keep.** After a verified web hop the verifier sends `OUTCOME` and then
   `DONE` with `"keep":true` when the connection may wait for the
   supplier's next token, which takes it back to the waiting state of 12.3.
-  With `"keep":false` it closes. X relay sessions always end with
-  `"keep":false`; Codex and MPC sessions are TLSNotary and close as before.
+  With `"keep":false` it closes. X and Reddit relay sessions always end with
+  `"keep":false`.
 - **Fail-closed.** After `FAILED` (including `verifier_busy`), or any
   framing or protocol error, the verifier closes the connection. A supplier
   reuses a connection only after an explicit `"keep":true` and never after
@@ -393,7 +395,7 @@ lowercase hex digit, so the first byte tells a token from a frame.
   session slots only when its token arrives (it used to take one at TCP
   accept), and gives it back when the session ends. A web session that
   finds no session slot or web slot gets `FAILED {"reason":"verifier_busy"}`
-  and nothing is spent; an X or Codex session that finds no session slot is
+  and nothing is spent; an X or Reddit session that finds no session slot is
   closed unspent.
 
 | Variable | Default | Range |
@@ -497,3 +499,35 @@ in its session). With `SCARLETT_WEB_DAEMON_LOG=1` on the node (which sets
 `SCARLETT_SERVE_LOG=1` for the daemon) both sides log every hop's steps.
 Lines carry hop ids, steps, classes and times: never a token, job URL or
 target address.
+
+## 15. Verifier Receipt Attestation (`scarlett-verifier-receipt/1`)
+
+Every completed `web_read` receipt (and completed `x_read` receipt) carries an
+`"attestation"` object signed with the verifier's Ed25519 signing key
+(`SCARLETT_VERIFIER_SIGNING_KEY` or `SCARLETT_VERIFIER_SIGNING_KEY_FILE`,
+published via `GET /v1/keys`):
+
+```json
+{
+  "type": "scarlett-verifier-receipt/1",
+  "key_id": "verifier-<16 lowercase hex>",
+  "receipt_sha256": "<64 lowercase hex>",
+  "signed_at_ms": 1791400001540,
+  "signature": "<base64url no padding>"
+}
+```
+
+- **`key_id`**: `"verifier-" + hex(sha256(raw_32byte_ed25519_pubkey))[:16]`.
+- **`receipt_sha256`** (for `status: "web_read"`): 64 lowercase hex SHA-256 of
+  the compact sorted-key UTF-8 JSON (no HTML escaping):
+  `{"attempt":<attempt>,"expires_at_ms":<expires_at_ms>,"fence":<fence>,"hops":[{"body_bytes":<body_bytes>,"body_sha256":<body_sha256>,"cert_chain_sha256":<cert_chain_sha256>,"index":<index>,"leaf_cert_sha256":<leaf_cert_sha256>,"response_sha256":<response_sha256>,"server_name":<server_name>,"status_code":<status_code>,"url":<url>},...],"job_id":<job_id>,"request_sha256":<request_sha256>,"status":"web_read"}`.
+  Releasing the body file (`body_released_at_ms`) does not change
+  `receipt_sha256` or `attestation`.
+- **`signature`**: `base64url` without padding of
+  `Ed25519.Sign(priv, "scarlett-verifier-receipt/1\x00" || canonicalEnvelope)`,
+  where `canonicalEnvelope` is the compact sorted-key UTF-8 JSON
+  `{"key_id":<key_id>,"receipt_sha256":<receipt_sha256>,"signed_at_ms":<signed_at_ms>,"type":"scarlett-verifier-receipt/1"}`.
+- **Fixture vector** (`session-web-complete.json` and `session-web-released.json`):
+  uses the deterministic 32-byte test Ed25519 seed of `0x77` repeated 32 times
+  (`7777777777777777777777777777777777777777777777777777777777777777`) and
+  `signed_at_ms = 1791400001540`.

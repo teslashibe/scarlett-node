@@ -63,9 +63,6 @@ func hexSHA(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// The manifest fixtures are self-consistent: the dom ok one's part file
-// hashes to its part and upload sha256 and gunzips to the DOM it describes;
-// every fixture passes the node's own manifest checks.
 func TestBrowserResultFixtures(t *testing.T) {
 	ok := browserResultFixture(t, "browser-result.json")
 	part, err := os.ReadFile("../../api/fixtures/browser-result-part-1.gz")
@@ -118,7 +115,6 @@ func randomBytes(t *testing.T, n int) []byte {
 	return b
 }
 
-// incompressible is n bytes of valid UTF-8 that gzip cannot shrink much.
 func incompressible(t *testing.T, n int) []byte {
 	t.Helper()
 	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<>/=\" "
@@ -129,15 +125,11 @@ func incompressible(t *testing.T, n int) []byte {
 	return b
 }
 
-// PrepareBrowserUpload: 2 MiB parts with per-part hashes, the upload sha256
-// over the whole stream, the DOM's own hash, and a gzip stream that
-// decompresses to the DOM exactly. A DOM at the ceiling that does not
-// compress fits 33 parts; one byte over is refused and leaves no file.
 func TestPrepareBrowserUpload(t *testing.T) {
 	for _, size := range []int{0, 1, 5 << 20, PageMax} {
 		html := incompressible(t, size)
 		if size == PageMax {
-			html = randomBytes(t, size) // gzip cannot shrink it at all
+			html = randomBytes(t, size)
 		}
 		dir := t.TempDir()
 		up, err := PrepareBrowserUpload(writeDOM(t, html), filepath.Join(dir, "dom.gz"))
@@ -218,10 +210,6 @@ func TestEncodeBrowserResultChecksTheDOMFields(t *testing.T) {
 	}
 }
 
-// fakeBrowserCoordinator is the coordinator side of the parts protocol, as
-// the node contract states it: bound to the lease headers, one uncommitted
-// part set per attempt replaced by a new upload sha256, a manifest that
-// checks every part, the stream hash and the gunzipped DOM.
 type fakeBrowserCoordinator struct {
 	*httptest.Server
 	t        *testing.T
@@ -230,7 +218,7 @@ type fakeBrowserCoordinator struct {
 	parts    map[int][]byte
 	manifest []byte
 	log      []string
-	// fail answers a request instead of handling it when it returns true.
+
 	fail func(method, route string, n int, w http.ResponseWriter) bool
 }
 
@@ -360,8 +348,6 @@ func uploadClient(origin string) *Client {
 	return c
 }
 
-// preparedManifest compresses html and returns the manifest for it and its
-// gzip file.
 func preparedManifest(t *testing.T, html []byte) (BrowserResult, string) {
 	t.Helper()
 	up, err := PrepareBrowserUpload(writeDOM(t, html), filepath.Join(t.TempDir(), "dom.gz"))
@@ -375,8 +361,6 @@ func preparedManifest(t *testing.T, html []byte) (BrowserResult, string) {
 
 func report() time.Time { return time.Now().Add(time.Minute) }
 
-// A multi-part DOM goes up part by part, in order, then the manifest; the
-// coordinator reassembles exactly the stream the node hashed.
 func TestUploadBrowserResultSendsPartsThenTheManifest(t *testing.T) {
 	m, gz := preparedManifest(t, randomBytes(t, 5<<20))
 	f := newFakeBrowserCoordinator(t, m)
@@ -392,17 +376,13 @@ func TestUploadBrowserResultSendsPartsThenTheManifest(t *testing.T) {
 	if !bytes.Equal(f.stream(), stream) {
 		t.Fatal("reassembled stream differs")
 	}
-	// The same upload again sends no part and replays the manifest.
+
 	stats, err = uploadClient(f.URL).UploadBrowserResult(context.Background(), testJob, m, gz, report())
 	if err != nil || stats != (UploadStats{PartsSkipped: 3}) {
 		t.Fatal("replay", err, stats)
 	}
 }
 
-// Transient failures (503 with Retry-After, 502, a transport error) are
-// retried per part, as often as the time left allows; a later upload resumes
-// from the stored set and skips what is already there under the same upload
-// sha256.
 func TestUploadBrowserResultRetriesAndResumes(t *testing.T) {
 	m, gz := preparedManifest(t, randomBytes(t, 5<<20))
 	f := newFakeBrowserCoordinator(t, m)
@@ -417,8 +397,7 @@ func TestUploadBrowserResultRetriesAndResumes(t *testing.T) {
 			return true
 		}
 		if route == "part" && n == 3 {
-			// Part 3 fails five times, more than the three tries an upload
-			// once had, and then with a final answer that ends the upload.
+
 			if part3++; part3 <= 5 {
 				w.WriteHeader(http.StatusBadGateway)
 			} else {
@@ -450,9 +429,6 @@ func TestUploadBrowserResultRetriesAndResumes(t *testing.T) {
 	}
 }
 
-// A coordinator that keeps limiting the node is asked again until the next
-// try could not start in time before the report deadline, and the last
-// answer is returned.
 func TestUploadBrowserResultRetriesUntilTheReportDeadline(t *testing.T) {
 	m := browserResultFixture(t, "browser-result-memory.json")
 	f := newFakeBrowserCoordinator(t, m)
@@ -473,14 +449,11 @@ func TestUploadBrowserResultRetriesUntilTheReportDeadline(t *testing.T) {
 	}
 }
 
-// A coordinator that keeps refusing an upload with minutes left before the
-// report deadline is waited for only as long as the upload's retry budget,
-// counted over parts and manifest together.
 func TestUploadBrowserResultKeepsToItsRetryBudget(t *testing.T) {
 	m, gz := preparedManifest(t, randomBytes(t, 3<<20))
 	f := newFakeBrowserCoordinator(t, m)
 	f.fail = func(method, route string, n int, w http.ResponseWriter) bool {
-		// Part 1 is stored after two refusals; part 2 never is.
+
 		if route == "part" && (n == 2 || len(f.log) <= 3) {
 			writeError(w, http.StatusServiceUnavailable, "network_unavailable")
 			return true
@@ -493,7 +466,7 @@ func TestUploadBrowserResultKeepsToItsRetryBudget(t *testing.T) {
 	started := time.Now()
 	stats, err := c.UploadBrowserResult(context.Background(), testJob, m, gz, time.Now().Add(time.Hour))
 	var status *StatusError
-	// Each wait is 20-25 ms: four or five fit the budget, two of them part 1's.
+
 	if !errors.As(err, &status) || status.Status != http.StatusServiceUnavailable || stats.PartsSent != 1 || stats.Retries < 4 || stats.Retries > 5 {
 		t.Fatalf("err %v stats %+v log %v", err, stats, f.requests())
 	}
@@ -502,8 +475,6 @@ func TestUploadBrowserResultKeepsToItsRetryBudget(t *testing.T) {
 	}
 }
 
-// The schedule is 1, 2, 4 and then every 8 seconds with up to a quarter
-// more, within a minute of waits per upload, and a longer Retry-After wins.
 func TestBrowserUploadBackoff(t *testing.T) {
 	if !reflect.DeepEqual(browserUploadBackoff, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}) || browserUploadRetryBudget != time.Minute {
 		t.Fatal(browserUploadBackoff, browserUploadRetryBudget)
@@ -527,12 +498,10 @@ func TestBrowserUploadBackoff(t *testing.T) {
 	}
 }
 
-// A node that rebuilt its gzip stream (a different upload sha256) sends
-// every part again and the coordinator replaces the old set.
 func TestUploadBrowserResultReplacesAnOldSet(t *testing.T) {
 	old, oldGz := preparedManifest(t, randomBytes(t, 3<<20))
 	f := newFakeBrowserCoordinator(t, old)
-	// The manifest is refused until the upload is given up on.
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	manifests := 0
@@ -564,8 +533,6 @@ func TestUploadBrowserResultReplacesAnOldSet(t *testing.T) {
 	}
 }
 
-// A manifest answered 409 parts_incomplete sends the missing parts once
-// more and posts again.
 func TestUploadBrowserResultRefillsMissingParts(t *testing.T) {
 	m, gz := preparedManifest(t, randomBytes(t, 3<<20))
 	f := newFakeBrowserCoordinator(t, m)
@@ -573,7 +540,7 @@ func TestUploadBrowserResultRefillsMissingParts(t *testing.T) {
 	f.fail = func(method, route string, n int, w http.ResponseWriter) bool {
 		if route == "manifest" && !dropped {
 			dropped = true
-			delete(f.parts, 1) // lost on the coordinator's side
+			delete(f.parts, 1)
 		}
 		return false
 	}
@@ -584,7 +551,6 @@ func TestUploadBrowserResultRefillsMissingParts(t *testing.T) {
 	}
 }
 
-// dom too_large and dom memory send the manifest alone.
 func TestUploadBrowserResultWithoutADOM(t *testing.T) {
 	for _, name := range []string{"browser-result-too-large.json", "browser-result-memory.json"} {
 		m := browserResultFixture(t, name)
@@ -622,12 +588,12 @@ func TestUploadBrowserResultFinalAnswersAndTime(t *testing.T) {
 			t.Fatal(final, err, f.requests())
 		}
 	}
-	// A 2 MiB part needs max(10 s, 8.4 s + 5 s): with 12 s left none starts.
+
 	f := newFakeBrowserCoordinator(t, m)
 	if _, err := uploadClient(f.URL).UploadBrowserResult(context.Background(), testJob, m, gz, time.Now().Add(12*time.Second)); !errors.Is(err, ErrBrowserUploadTooLate) || len(f.requests()) != 1 {
 		t.Fatal("late part started", err, f.requests())
 	}
-	// A gzip file that does not match the manifest is never sent.
+
 	other, _ := preparedManifest(t, []byte("<p>other</p>"))
 	if _, err := uploadClient(f.URL).UploadBrowserResult(context.Background(), testJob, other, gz, report()); err == nil {
 		t.Fatal("mismatched gzip file sent")

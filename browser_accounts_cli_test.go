@@ -14,8 +14,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// Fixtures replace the browser home with a disposable directory. No test reads
-// a user's browser, Keychain, DPAPI key, copied identity or real provider token.
 func browserHomeFixture(t *testing.T) (string, string) {
 	t.Helper()
 	home, err := filepath.EvalSymlinks(t.TempDir())
@@ -161,7 +159,7 @@ func TestBrowserAccountReimportReplacesSessionForTheSameID(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := filepath.Join(dir, "accounts", "x_read-browser-one", "session.json")
-	// A busy store reports its fixed code and leaves the old session alone.
+
 	if err := os.WriteFile(path+"-wal", []byte("synthetic active journal"), 0600); err != nil {
 		t.Fatal(err)
 	}

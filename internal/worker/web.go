@@ -16,46 +16,26 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/diagnostics"
 )
 
-// Web serves web leases: one public https page per job, fetched from this
-// node's own address while the operator's verifier is the TLS client. The
-// node never sees the page; it resolves each hop host, checks every address
-// against the egress guard and has the helper open the connection to the
-// checked address or a pinned public gateway. Resolver and Egress replace the system resolver and
-// the node-wide guard in tests.
-//
-// A browser job (web_request.mode "browser") first renders the page in the
-// node's hidden browser (Browser), uploads that copy to the coordinator
-// (Upload) and re-fetches the page through the same verified relay, sending
-// the browser's User-Agent and only its anti-bot clearance cookies.
 type Web struct {
 	Config   config.Config
 	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	Egress   *WebEgress
-	// Browser is the browser tier; nil when this node has none.
+
 	Browser BrowserTier
-	// busyWait overrides webBusyBackoff; tests shorten it.
+
 	busyWait func(try int) time.Duration
-	// hopTime overrides webHopLimit; tests shorten it.
+
 	hopTime time.Duration
-	// Upload stores a browser result before report: the DOM's gzip parts
-	// from gzipPath (with manifest.DOM "ok") and then the manifest. nil never
-	// stores one.
+
 	Upload func(ctx context.Context, jobID string, manifest coordinator.BrowserResult, gzipPath string, report time.Time) error
 }
 
-// WebReport is a web job's outcome: Code is "" when proven, else its failure
-// code; with page_too_large, Stage ("wire" or "dom") and ObservedBytes (a
-// lower bound) say where and how large.
 type WebReport struct {
 	Code          string
 	Stage         string
 	ObservedBytes int64
 }
 
-// The web proof policies: keyed relay with no hidden bits, so the verifier
-// holds every session key. web-browser-v1 adds two node-supplied request
-// headers, the browser's pinned User-Agent and its clearance cookies, which
-// the verifier checks against the same pins and allowlist.
 const (
 	webRelayPolicy   = "web-relay-v1"
 	webBrowserPolicy = "web-browser-v1"
@@ -63,26 +43,18 @@ const (
 
 const (
 	maxWebRedirects = 5
-	// maxWebResponseBytes is the page ceiling, the final hop's entity bytes;
-	// every web payload carries exactly this.
+
 	maxWebResponseBytes = coordinator.PageMax
 	maxWebHeaderValue   = 512
 	maxWebPayloadBytes  = 65536
-	// webReportMargin is the part of a web lease kept for after the last hop:
-	// the journal writes, the proven report and the coordinator's verifier read.
+
 	webReportMargin = 10 * time.Second
-	// webHopLimit bounds one relay session, as the verifier does: a 64 MiB
-	// page at 1.92 Mbit/s.
+
 	webHopLimit = 280 * time.Second
-	// webLookupLimit bounds one hop's DNS lookup.
+
 	webLookupLimit = 5 * time.Second
 )
 
-// ReportMargin is the part of a lease of service that its worker leaves for
-// the report, which the node's report retries stay out of so that the
-// coordinator's verifier read still fits: xReportMargin for x_read and
-// webReportMargin for web. A Codex worker keeps no margin of its own, and its
-// retries keep the web one.
 func ReportMargin(service string) time.Duration {
 	if service == "x_read" || service == "reddit_read" {
 		return xReportMargin
@@ -90,23 +62,15 @@ func ReportMargin(service string) time.Duration {
 	return webReportMargin
 }
 
-// webBusyBackoff is the wait before each repeat of a hop the verifier turned
-// away as busy (at its web session limit): 1, 2, 4, then every 5 seconds,
-// while at least a second of the hop budget would remain.
 var webBusyBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second}
 
-// webHeaderOrder is the allowlist of buyer-visible request headers, in the
-// only order they may appear.
 var webHeaderOrder = []string{"user-agent", "accept", "accept-language"}
 
-// webBrowserHeaders are the only headers a web-browser-v1 payload carries,
-// exactly and in this order; the User-Agent is the node's.
 var webBrowserHeaders = []webHeader{
 	{"accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
 	{"accept-language", "en-US,en;q=0.9"},
 }
 
-// webNodeHeaderNames is the exact node_headers list of web-browser-v1.
 var webNodeHeaderNames = []string{"user-agent", "cookie"}
 
 type webHeader struct {
@@ -122,17 +86,10 @@ type webPlan struct {
 	MaxResponseBytes int         `json:"max_response_bytes"`
 	Headers          []webHeader `json:"headers"`
 	NodeHeaders      []string    `json:"node_headers,omitempty"`
-	// raw is the exact lease payload, handed to the helper unchanged.
+
 	raw json.RawMessage
 }
 
-// WebOfferServable reports whether this node could serve a web offer: its
-// proof mode and policy, and for a browser offer a ready browser tier. A
-// halted or resting relay serves no web: web has no MPC mode to fall back
-// to, and a browser job's re-fetch is relay too. A servable browser offer, or a relay
-// offer carrying the pre-warm hint while the browser is ready, starts the
-// browser in the background while the node accepts. The service pool has
-// already reserved the browser slot; this checks only readiness.
 func WebOfferServable(c config.Config, l coordinator.Lease, browser BrowserTier) bool {
 	var plan struct {
 		ProofMode   string `json:"proof_mode"`
@@ -155,9 +112,6 @@ func WebOfferServable(c config.Config, l coordinator.Lease, browser BrowserTier)
 	return false
 }
 
-// decodeWebPlan applies the verifier's web.fetch rules to the exact payload:
-// unique keys, integers only, every field present and no unknown field. The
-// URL is checked apart, by webURLAllowed.
 func decodeWebPlan(raw []byte) (webPlan, bool) {
 	var plan webPlan
 	if len(raw) == 0 || len(raw) > maxWebPayloadBytes {
@@ -193,8 +147,7 @@ func decodeWebPlan(raw []byte) (webPlan, bool) {
 			return plan, false
 		}
 	case webBrowserPolicy:
-		// Exactly the two default headers, the node's two headers, and the
-		// app's fixed limits.
+
 		if len(fields) != 8 || !slices.Equal(plan.Headers, webBrowserHeaders) || !slices.Equal(plan.NodeHeaders, webNodeHeaderNames) || plan.MaxRedirects != maxWebRedirects {
 			return plan, false
 		}
@@ -221,14 +174,11 @@ func decodeWebPlan(raw []byte) (webPlan, bool) {
 	return plan, true
 }
 
-// webURLAllowed reports whether url is canonical under the shared strict
-// rules, which also refuse IP literals, reserved names and X hosts.
 func webURLAllowed(url string) bool {
 	canonical, _, err := canonicalWebURL(url)
 	return err == nil && canonical == url
 }
 
-// webHeaderValue is 1-512 printable ASCII bytes without surrounding spaces.
 func webHeaderValue(v string) bool {
 	if len(v) < 1 || len(v) > maxWebHeaderValue || v[0] == ' ' || v[len(v)-1] == ' ' {
 		return false
@@ -244,21 +194,19 @@ func webHeaderValue(v string) bool {
 func validateWebLease(c config.Config, l coordinator.Lease) (webPlan, time.Time, string) {
 	var plan webPlan
 	request, err := json.Marshal(l.WebRequest)
-	if err != nil || l.WebRequest == nil || l.WebRequest.Operation != "scrape" || l.ServiceType != "web" || l.Version != coordinator.Version || l.JobID == "" || l.SignedJobID == "" || l.Attempt == "" || l.Fence == "" || l.Profile != c.Profile || SHA(string(request)) != l.InputSHA256 || len(request) > c.MaxInputBytes || l.ModelID != "" || l.Prompt != "" || l.MaxInputTokens != 0 || l.MaxOutputTokens != 0 || len(l.CodexPayload) != 0 || l.XRequest != nil || len(l.XPayload) != 0 || len(l.VerifierToken) != 64 || !isHex(l.VerifierToken) {
+	if err != nil || l.WebRequest == nil || l.WebRequest.Operation != "scrape" || l.ServiceType != "web" || l.Version != coordinator.Version || l.JobID == "" || l.SignedJobID == "" || l.Attempt == "" || l.Fence == "" || l.Profile != c.Profile || SHA(string(request)) != l.InputSHA256 || len(request) > c.MaxInputBytes || l.XRequest != nil || len(l.XPayload) != 0 || l.RedditRequest != nil || len(l.RedditPayload) != 0 || len(l.VerifierToken) != 64 || !isHex(l.VerifierToken) {
 		return plan, time.Time{}, "invalid_lease"
 	}
 	plan, ok := decodeWebPlan(l.WebPayload)
 	if !ok || plan.URL != l.WebRequest.URL || RelayHalted() {
 		return plan, time.Time{}, "invalid_lease"
 	}
-	// Mode, policy, browser options and node headers go together, and the
-	// pre-warm hint belongs to relay jobs only.
+
 	browser := l.WebRequest.Mode == "browser"
 	if l.WebRequest.Mode != "" && !browser || browser != (plan.ProofPolicy == webBrowserPolicy) || browser != (l.WebRequest.Browser != nil) || browser && l.WebPrewarmBrowser || browser && !validWebBrowser(*l.WebRequest.Browser) {
 		return plan, time.Time{}, "invalid_lease"
 	}
-	// Well-formed terms for a page this node will not fetch: the buyer learns
-	// the URL is not allowed rather than that the node failed.
+
 	if !webURLAllowed(plan.URL) {
 		return plan, time.Time{}, "web_egress_denied"
 	}
@@ -277,7 +225,6 @@ func validateWebLease(c config.Config, l coordinator.Lease) (webPlan, time.Time,
 	return plan, deadline, ""
 }
 
-// validWebBrowser applies the browser option bounds of contract §1.
 func validWebBrowser(b coordinator.WebBrowser) bool {
 	if b.Wait != "load" && b.Wait != "networkidle" || b.WaitMS < 0 || b.WaitMS > 15000 || b.TimeoutMS < 5000 || b.TimeoutMS > 45000 || len(b.WaitSelector) > 256 {
 		return false
@@ -290,19 +237,13 @@ func validWebBrowser(b coordinator.WebBrowser) bool {
 	return true
 }
 
-// Run is Report's code.
 func (w Web) Run(ctx context.Context, l coordinator.Lease) string {
 	return w.Report(ctx, l).Code
 }
 
-// Report fetches the lease's page, following redirects only as the verifier
-// authorizes them, and returns code "" once at least the first hop was
-// proven. The verifier holds every verified hop; the coordinator reads them
-// there. A browser job is run by runBrowser.
 func (w Web) Report(ctx context.Context, l coordinator.Lease) WebReport {
 	plan, deadline, code := validateWebLease(w.Config, l)
-	// Every web job is relay. One that starts while relay rests was accepted
-	// during the rest or just before it began; it sends nothing.
+
 	if code == "" && !RelayRestUntil().IsZero() {
 		code = "service_unavailable"
 	}
@@ -319,22 +260,17 @@ func (w Web) Report(ctx context.Context, l coordinator.Lease) WebReport {
 		code, _ = w.relay(ctx, plan, l.VerifierToken, nil)
 		report = wireReport(code)
 	}
-	// A page that ran into its deadline timed out, whatever it reports.
+
 	w.observePage(report.Code, errors.Is(ctx.Err(), context.DeadlineExceeded))
 	return report
 }
 
-// observePage and observeHop pass the page's relay outcomes to the adaptive
-// web limit, when the service pool gave the lease an observer.
 func (w Web) observePage(code string, timedOut bool) {
 	if o := w.Config.WebObserver; o != nil {
 		o.Done(code, timedOut)
 	}
 }
 
-// observeHop passes one relay helper run that started at started. A failed
-// run timed out when the page's deadline ended it, or when it lasted its
-// whole budget or webTimeoutWall; a cancelled one never did.
 func (w Web) observeHop(ctx context.Context, code string, started time.Time) {
 	o := w.Config.WebObserver
 	if o == nil {
@@ -354,9 +290,6 @@ func (w Web) observeHop(ctx context.Context, code string, started time.Time) {
 	o.Hop(code, wall, timedOut)
 }
 
-// wireReport is a relay outcome as a report: page_too_large there is the
-// wire stage, at least one byte over the ceiling (the coordinator reads the
-// verifier's own count).
 func wireReport(code string) WebReport {
 	if code == "page_too_large" {
 		return WebReport{Code: code, Stage: "wire", ObservedBytes: maxWebResponseBytes + 1}
@@ -387,10 +320,6 @@ func (w Web) resolver() func(context.Context, string) ([]netip.Addr, error) {
 	return w.Resolver
 }
 
-// relay runs the hop loop and returns the job's code and how many hops the
-// verifier holds. One verified hop already makes the job: a later hop failing
-// for any reason but relay misuse still reports proven. nodeHeaders, set for
-// browser jobs, gives each hop's node-supplied User-Agent and Cookie.
 func (w Web) relay(ctx context.Context, plan webPlan, token string, nodeHeaders func(hopURL string) *webNodeHeaders) (string, int) {
 	resolve, egress := w.resolver(), w.egress()
 	target := plan.URL
@@ -414,8 +343,7 @@ func (w Web) relay(ctx context.Context, plan webPlan, token string, nodeHeaders 
 		}
 		target = outcome.next
 	}
-	// The verifier marks the last allowed hop final; a helper that says
-	// otherwise is not trusted for anything more.
+
 	return "", plan.MaxRedirects + 1
 }
 
@@ -435,9 +363,6 @@ type webHopOutcome struct {
 	next  string
 }
 
-// hop runs one relay session for target, the job URL or the previous hop's
-// verified redirect. Its failure codes describe this hop; Run decides what a
-// failure after a verified hop means for the job.
 func (w Web) hop(ctx context.Context, plan webPlan, token string, hop int, target string, resolve func(context.Context, string) ([]netip.Addr, error), egress *WebEgress, headers *webNodeHeaders) webHopOutcome {
 	if ctx.Err() != nil {
 		return webHopOutcome{code: "expired"}
@@ -466,8 +391,7 @@ func (w Web) hop(ctx context.Context, plan webPlan, token string, hop int, targe
 		if outcome.code != "verifier_busy" {
 			return outcome
 		}
-		// The verifier is at its web session limit; it closed before relaying
-		// anything. Repeat the session while the hop budget allows.
+
 		wait := webBusyBackoff[min(try, len(webBusyBackoff)-1)]
 		if w.busyWait != nil {
 			wait = w.busyWait(try)
@@ -486,9 +410,7 @@ func (w Web) hop(ctx context.Context, plan webPlan, token string, hop int, targe
 		case <-timer.C:
 			end("verifier_busy")
 		}
-		// A wait that overran by a few milliseconds leaves less than the
-		// second prove needs; the hop failed on a busy verifier, it did not
-		// run out of time.
+
 		if time.Until(deadline) < time.Second {
 			return webHopOutcome{code: "web_fetch_failed"}
 		}

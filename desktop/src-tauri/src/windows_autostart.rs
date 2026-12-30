@@ -1,5 +1,3 @@
-//! Handle absent startup keys and quote only the app-owned Windows Run value.
-//! auto-launch 0.5.0 assumes the key exists and leaves paths unquoted.
 use crate::node::{Error, Result};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -33,7 +31,6 @@ pub fn registration_present(name: &str) -> Result<bool> {
     registered(&RegKey::predef(HKEY_CURRENT_USER), RUN_KEY, name)
 }
 
-// Create the standard key only after the operator enables start at login.
 pub fn prepare_registration() -> Result<()> {
     ensure_key(&RegKey::predef(HKEY_CURRENT_USER), RUN_KEY)
 }
@@ -54,7 +51,7 @@ pub fn quote_registered_command(name: &str, executable: &Path) -> Result<()> {
     let registered: String = key
         .get_value(name)
         .map_err(|_| Error::AutostartUnavailable)?;
-    // Do not overwrite a different command, arguments, or another app's value.
+
     if registered.trim_end() != executable.to_str().ok_or(Error::AutostartUnavailable)? {
         return Err(Error::AutostartUnavailable);
     }
@@ -89,8 +86,7 @@ mod tests {
 
     #[test]
     fn fresh_profile_is_disabled_without_creating_a_run_key() {
-        // Exercise native registry behavior below a disposable subtree, never
-        // the operator's actual Windows startup registrations.
+
         let path = format!(
             r"Software\Scarlett Acceptance\Autostart\{}-{}",
             std::process::id(),

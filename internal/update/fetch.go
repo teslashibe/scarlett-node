@@ -18,7 +18,6 @@ import (
 	"time"
 )
 
-// Error codes shown to operators. Raw tool output is never shown.
 const (
 	CodeNetwork            = "network"
 	CodeSignatureInvalid   = "signature_invalid"
@@ -35,7 +34,6 @@ const (
 	CodeNotInstalledLayout = "not_installed_layout"
 )
 
-// Error is a refusal with a fixed operator-facing code.
 type Error struct {
 	Code string
 	Err  error
@@ -51,7 +49,6 @@ func (e *Error) Unwrap() error { return e.Err }
 
 func fail(code string, err error) error { return &Error{Code: code, Err: err} }
 
-// CodeOf returns an error's fixed code, or install_failed.
 func CodeOf(err error) string {
 	var e *Error
 	if errors.As(err, &e) {
@@ -60,17 +57,13 @@ func CodeOf(err error) string {
 	return CodeInstallFailed
 }
 
-// DefaultOrigin is the release download origin.
 const DefaultOrigin = "https://network.scarlett.ai"
 
-// Client reads the manifest and artifacts from one HTTPS origin.
 type Client struct {
 	origin string
 	http   *http.Client
 }
 
-// NewClient accepts only an https origin without path, query or credentials.
-// caFile adds a private CA (loopback rehearsals); empty uses system roots.
 func NewClient(origin, caFile string) (*Client, error) {
 	u, err := url.Parse(strings.TrimSuffix(origin, "/"))
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
@@ -98,12 +91,11 @@ func NewClient(origin, caFile string) (*Client, error) {
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	return &Client{
 		origin: u.Scheme + "://" + u.Host,
-		// Redirects are refused: every path is derived and same-origin.
+
 		http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
 
-// Origin is the client's origin.
 func (c *Client) Origin() string { return c.origin }
 
 func (c *Client) get(ctx context.Context, path string, header http.Header) (*http.Response, error) {
@@ -118,12 +110,10 @@ func (c *Client) get(ctx context.Context, path string, header http.Header) (*htt
 	return c.http.Do(req)
 }
 
-// Manifest reads the selected manifest.
 func (c *Client) Manifest(ctx context.Context) (*Manifest, error) {
 	return c.manifest(ctx, "/downloads/manifest.json")
 }
 
-// VersionedManifest reads one retained release's immutable manifest.
 func (c *Client) VersionedManifest(ctx context.Context, version string) (*Manifest, error) {
 	m, err := c.manifest(ctx, "/downloads/v"+version+"/manifest.json")
 	if err == nil && m.Version != version {
@@ -154,21 +144,13 @@ func (c *Client) manifest(ctx context.Context, path string) (*Manifest, error) {
 	return m, nil
 }
 
-// Progress reports downloaded bytes.
 type Progress func(received, total int64)
 
-// DownloadOptions tune one download.
 type DownloadOptions struct {
-	// RateLimit caps bytes per second; zero is unlimited.
 	RateLimit int64
 	Progress  Progress
 }
 
-// Download fetches t into dir (a private directory) with resume, then checks
-// length, SHA-256 and, when signed, the minisign signature from one of keys
-// before the file takes its final name. It returns the verified file's path.
-// Unsigned downloads are only rollback sources that the OS signature check
-// verifies again.
 func (c *Client) Download(ctx context.Context, t Target, dir string, keys []PublicKey, signed bool, opts DownloadOptions) (string, error) {
 	if t.Filename == "" || strings.ContainsAny(t.Filename, `/\`) || t.Path != versionedPath(t.Version, t.Filename) {
 		return "", fail(CodeNetwork, errors.New("invalid download target"))
@@ -287,8 +269,6 @@ func (c *Client) fetch(ctx context.Context, t Target, part string, opts Download
 	return f.Sync()
 }
 
-// VerifyFile checks a file's length and SHA-256 against t and, when signed,
-// its minisign signature from one of keys, bound to t's file name and version.
 func VerifyFile(path string, t Target, keys []PublicKey, signed bool) error {
 	if signed && len(keys) == 0 {
 		return fail(CodeNoKey, errors.New("this build trusts no update key"))

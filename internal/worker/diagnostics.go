@@ -87,8 +87,6 @@ func diagnosticOutcome(ctx context.Context, err error) string {
 	return "error"
 }
 
-// helperDiagnostics is deliberately independent of the proof summary parser.
-// Optional operational measurements cannot determine proof success or failure.
 func helperDiagnostics(ctx context.Context, exchange int, raw []byte) {
 	if !diagnostics.Enabled(ctx) {
 		return
@@ -105,7 +103,7 @@ func helperDiagnostics(ctx context.Context, exchange int, raw []byte) {
 		diagnostics.AddHelper(ctx, exchange, summary.Diagnostics)
 		return
 	}
-	// Older helpers already supplied a coarse duration without nested spans.
+
 	if len(summary.Duration) > 0 && summary.Status == "proof_sent" {
 		value, err := json.Marshal(struct {
 			Version  int             `json:"version"`
@@ -119,8 +117,6 @@ func helperDiagnostics(ctx context.Context, exchange int, raw []byte) {
 	}
 }
 
-// Failed helpers emit one bounded diagnostic line. Remove only those lines
-// before applying the existing stderr classification and local error handling.
 func helperStderr(ctx context.Context, exchange int, stderr string) string {
 	const prefix = "SCARLETT_DIAGNOSTICS="
 	lines := strings.Split(stderr, "\n")
@@ -133,8 +129,7 @@ func helperStderr(ctx context.Context, exchange int, stderr string) string {
 		}
 	}
 	detail := strings.Join(kept, "\n")
-	// The extra stderr capacity belongs only to optional diagnostics. Existing
-	// error text keeps its original 4 KiB bound after the marker is removed.
+
 	if len(detail) > 4096 {
 		detail = detail[:4096]
 	}

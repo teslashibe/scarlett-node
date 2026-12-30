@@ -16,7 +16,7 @@ test("pending login expires at its browser deadline and expiry is cancelled afte
 test("queued expiry cannot cancel a completed or replacement login", (t) => {
  const queued: (()=>void)[]=[];
  t.mock.method(globalThis,"setTimeout",(callback: ()=>void)=>{queued.push(callback);return 1;});
- // Model a callback already queued when clearTimeout can no longer remove it.
+
  t.mock.method(globalThis,"clearTimeout",()=>{});
  let expired=0;
  const completed=scheduleXLoginExpiry("2026-10-05T16:00:30Z",()=>expired++);

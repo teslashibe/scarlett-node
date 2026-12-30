@@ -12,19 +12,8 @@ import (
 
 func OpenPrivate(path string) (*os.File, error) { return privateFile(path, false, false) }
 
-// OpenPrivateInherited reads a provider credential that another local program
-// rewrites, such as Codex auth.json from codex-cli or open-agent-api. Both
-// create the file without a security descriptor, so it carries only ACEs
-// inherited from its directory and no SE_DACL_PROTECTED. Such a DACL is
-// accepted only below a pinned parent whose own DACL passes the protected
-// private-directory check, and the file must still belong to the current user
-// and grant only the current user and SYSTEM. Node-owned state keeps
-// OpenPrivate, which also guards WriteAtomic replacement. Neither open repairs
-// an ACL.
 func OpenPrivateInherited(path string) (*os.File, error) { return privateFile(path, false, true) }
 
-// Parent handles deny delete/rename while resolving the final file. No component
-// may be a reparse point. Device/UNC paths and alternate data streams are closed.
 func parentHandles(path string) ([]windows.Handle, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(filepath.VolumeName(path)) != 2 || strings.Contains(path[2:], ":") {
 		return nil, errors.New("private files require a clean local absolute path")
@@ -37,7 +26,7 @@ func parentHandles(path string) ([]windows.Handle, error) {
 			break
 		}
 	}
-	// Pin from the volume root downward, before a child path is resolved.
+
 	for i := len(directories) - 1; i >= 0; i-- {
 		directory := directories[i]
 		name, err := windows.UTF16PtrFromString(directory)
@@ -99,8 +88,7 @@ func privateFile(path string, create, inherited bool) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	f := os.NewFile(uintptr(h), path)
-	// An inherited DACL is only as private as the directory it came from. The
-	// parent stays pinned by a handle that denies its rename or delete.
+
 	inherited = inherited && validateACL(parents[len(parents)-1], user.User.Sid, false) == nil
 	if err = validatePrivate(h, user.User.Sid, inherited); err != nil {
 		f.Close()
@@ -118,9 +106,6 @@ func validatePrivate(h windows.Handle, user *windows.SID, inherited bool) error 
 	return validateACL(h, user, inherited)
 }
 
-// validateACL requires the current user as owner and only ACCESS_ALLOWED ACEs,
-// explicit or inherited, for the current user or SYSTEM. inherited only waives
-// SE_DACL_PROTECTED; every ACE is still checked.
 func validateACL(h windows.Handle, user *windows.SID, inherited bool) error {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {

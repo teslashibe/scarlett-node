@@ -2,8 +2,6 @@ package diagnostics
 
 import "context"
 
-// ObserveQuota retains at most one private numerical snapshot per exchange.
-// There is no I/O and no opaque response/header text in this provider path.
 const quotaSnapshotBytes = 512
 
 func ObserveQuota(ctx context.Context, q QuotaSnapshot) {

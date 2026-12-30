@@ -9,15 +9,13 @@ import { scheduleXLoginExpiry } from "./x-login-expiry.ts";
 import { accountRemovalConfirmation } from "./account-removal.ts";
 import { relayResumeConfirmation } from "./relay-resume.ts";
 import { failureNotice, updatedBanner, updateSummary, updateToast, validVersion, type UpdateAction, type UpdateStatus } from "./update.ts";
-import { availableNetworkSlots, diagnosticsNote, localCapacity, renderDiagnostics, webPagesServed, xDiagnostics, type Diagnostics } from "./diagnostics.ts";
+import { availableNetworkSlots, diagnosticsNote, localCapacity, renderDiagnostics, webPagesServed, type Diagnostics } from "./diagnostics.ts";
 import {
   searchSummary,
   validWebConcurrency,
   validWebBrowserConcurrency,
-  canConnectCodex,
   canStart,
   claudeStatusText,
-  codexNote,
   errorMessage,
   statusText,
   externalRuntime,
@@ -70,7 +68,7 @@ const relayResume = relayResumeConfirmation({
   prompt: $("relay-confirm-detail"),
   onConfirm: () => {
     void act(() => api.resumeRelay(), "Relay resume saved").then(() => {
-      // The buttons are gone once the resume is saved; keep keyboard focus in the banner.
+
       if ($("relay-resume").hidden && !$("relay-banner").hidden) $("relay-detail").focus();
     });
   },
@@ -89,11 +87,9 @@ let updateStatus: UpdateStatus | undefined;
 let updatePolling = false;
 let acknowledged = false;
 let autostartAvailable = false;
-// The X account being re-imported through the form below, if any, and the
-// form values it replaced.
+
 let reimport: { id: string; id_before: string; capacity_before: string } | undefined;
-// When each X re-import finished. Until the node writes a newer status, its
-// account state predates the new session.
+
 const reimported = new Map<string, number>();
 const REIMPORTED =
   "X account re-imported. The node checks the new login before it serves work";
@@ -101,10 +97,10 @@ let redditReconnect: { id: string; id_before: string } | undefined;
 const REDDIT_RECONNECTED =
   "Reddit account reconnected. The node checks the new login before it serves work";
 const setText = (el: HTMLElement, text: string) => {
-  // Live regions re-announce on every write; only write changes.
+
   if (el.textContent !== text) el.textContent = text;
 };
-// A tile whose note changes with its value; the note element is `${id}-note`.
+
 const setMetric = (id: string, metric: Metric) => {
   setText($(id), metric.value);
   setText($(`${id}-note`), metric.note);
@@ -126,8 +122,7 @@ const requestQuit = () => {
   void api.quit().catch((error) => notice(errorMessage(error), true));
 };
 $("quit").addEventListener("click", requestQuit);
-// WebView2 can retain accelerator input while a web control has focus.
-// Delegate to the same native drain handler used by the menu and tray.
+
 document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "q") {
     event.preventDefault();
@@ -182,7 +177,7 @@ function render(s: Snapshot) {
   $("x-consent").toggleAttribute("disabled", busy || !browserProfilesAvailable);
   $("x-import").toggleAttribute("disabled", busy || !s.accounts_available || !browserProfilesAvailable || !$<HTMLSelectElement>("x-profile").value || !$<HTMLInputElement>("x-consent").checked);
   for (const id of ["background", "saved-api-port", "x-concurrency", "web-concurrency"]) $(id).toggleAttribute("disabled", busy || !preferencesAvailable);
-  // A device whose browser is off (Windows in this release) has no browser pages to set.
+
   $("web-browser-concurrency").toggleAttribute("disabled", busy || !preferencesAvailable || s.web_browser === false);
   for (const id of ["save-web", "web-preset"]) $(id).toggleAttribute("disabled", busy || !preferencesAvailable);
   $("preferences-form").querySelector("button")!.toggleAttribute("disabled", busy || !preferencesAvailable);
@@ -193,7 +188,7 @@ function render(s: Snapshot) {
   $("web-note").hidden = !webNote;
   const local = s.local_api;
   setText($("api-summary"), !local?.available ? "Unavailable" : local.running ? (local.ready ? "Ready" : "Not ready") : "Stopped");
-  $("api-status").textContent = local?.running ? `${local.ready ? "Ready" : "Not ready"} · ${local.base_url ?? ""} · ${local.claude_enabled ? "Codex and Claude" : "Codex"}` : local?.available ? "Stopped · listens only on this device" : "Local API controls are unavailable in this build";
+  $("api-status").textContent = local?.running ? `${local.ready ? "Ready" : "Not ready"} · ${local.base_url ?? ""}${local.claude_enabled ? " · Claude" : ""}` : local?.available ? "Stopped · listens only on this device" : "Local API controls are unavailable in this build";
   $("api-start").toggleAttribute("disabled", busy || !local?.available || local.running || s.supervised || externalRuntime(s));
   $("api-stop").toggleAttribute("disabled", busy || !local?.running);
   $("api-show-key").toggleAttribute("disabled", busy || !local?.available);
@@ -215,7 +210,7 @@ function render(s: Snapshot) {
   setText(
     $("relay-detail"),
     relay === "halted"
-      ? "The verifier sealed a request this node did not authorize, so the node stopped serving keyed relay. MPC-TLS work continues. Check with the operator before resuming."
+      ? "The verifier failed its relay request check, so the node stopped serving keyed relay. Check with the operator before resuming."
       : "Resume saved. Waiting for the node to confirm relay is available again.",
   );
   relayResume.render(relay === "halted");
@@ -270,9 +265,6 @@ function render(s: Snapshot) {
   $("search-summary").hidden = !summary;
   $("draining").textContent = draining.map(a => `${a.id} · removed from new work · ${a.in_flight ?? 0} jobs finishing`).join(" · ");
   operator.render(s, busy, reimported);
-  $("codex-form")
-    .querySelector("button[type=submit]")!
-    .toggleAttribute("disabled", busy || !canConnectCodex(s));
   $("x-form")
     .querySelector("button[type=submit]")!
     .toggleAttribute("disabled", busy || !s.accounts_available);
@@ -280,11 +272,9 @@ function render(s: Snapshot) {
   $("reddit-form")
     .querySelector("button[type=submit]")!
     .toggleAttribute("disabled", busy || !s.accounts_available);
-  $("cancel-login").hidden = !s.login_pending;
-  $("codex-note").textContent = codexNote(s);
 }
 async function refresh(afterMutation = false) {
-  // Model connection controls are hidden in the account workspace.
+
   if (!$("local-api-panel").closest<HTMLElement>("section")!.hidden) void refreshClaude();
   void refreshDiagnostics();
   void refreshUpdate();
@@ -296,9 +286,9 @@ async function refresh(afterMutation = false) {
   const request = (async () => {
     try {
       const status = await api.status();
-      // A poll begun before a mutation must not restore the old registry rows.
+
       if (epoch === mutationEpoch) render(status);
-      // The first full render tells the updater this version's window works.
+
       if (!acknowledged) {
         acknowledged = true;
         void api.updateAck().catch(() => undefined);
@@ -311,10 +301,7 @@ async function refresh(afterMutation = false) {
   try { await request; }
   finally { if (polling === request) polling = undefined; }
 }
-// Claude status verifies the bundled runtime and launches its CLI. Poll it on
-// its own so that cost never delays node status, such as a paired identity.
-// Its result re-renders through render(), which swaps account rows only when
-// they changed, so it never drops focus between the two polls either.
+
 async function refreshClaude() {
   if (claudePolling) return;
   claudePolling = true;
@@ -327,8 +314,7 @@ async function refreshClaude() {
     claudePolling = false;
   }
 }
-// Diagnostics are optional and poll independently. A slow or older node must
-// not delay account actions, node status, or replace their feedback.
+
 async function refreshDiagnostics() {
   if (diagnosticsPolling) return;
   diagnosticsPolling = true;
@@ -336,9 +322,8 @@ async function refreshDiagnostics() {
   try { history = await api.diagnostics(); }
   catch { history = { available: false }; }
   finally { diagnosticsPolling = false; }
-  // Count web pages from the whole history: model attempts share its limit.
   setMetric("metric-web-served", webPagesServed(history));
-  diagnostics = xDiagnostics(history);
+  diagnostics = history;
   setText($("diagnostics-note"), diagnosticsNote(diagnostics));
   renderDiagnostics($("diagnostics-history"), diagnostics);
 }
@@ -360,9 +345,7 @@ async function act(fn: () => Promise<void>, success: string) {
     await refresh(true);
   }
 }
-// "Later" hides an available update (for 24 hours, saved natively). A
-// required update cannot be dismissed: the node gets no new jobs until it is
-// installed. All update text is inserted with textContent.
+
 let dismissedUpdate = "";
 let toastVersion: string | undefined;
 function renderUpdate(s: Snapshot) {
@@ -445,9 +428,7 @@ function updateAction(action: UpdateAction) {
     case "later":
       dismissedUpdate = version ?? "";
       $("update-toast").hidden = true;
-      // With the native updater, its saved snooze decides when to remind
-      // again (24 hours), so the session-only dismissal is dropped once that
-      // is saved; it remains only if saving failed.
+
       if (updateStatus)
         void api.updateLater().then(() => {
           if (updateStatus?.phase === "available" && updateStatus.latest === version) updateStatus = { ...updateStatus, snoozed: true };
@@ -456,13 +437,12 @@ function updateAction(action: UpdateAction) {
       break;
   }
 }
-// Update status polls on its own, like diagnostics, and also arrives as an
-// event whenever it changes.
+
 async function refreshUpdate() {
   if (updatePolling) return;
   updatePolling = true;
   try { updateStatus = await api.updateStatus(); }
-  catch { /* an older shell without the updater keeps the download link */ }
+  catch {  }
   finally { updatePolling = false; }
   if (snapshot) render(snapshot);
 }
@@ -529,16 +509,6 @@ $("pair-form").addEventListener("submit", (event) => {
   const code = input.value;
   input.value = "";
   void act(() => api.pair(code), "Node paired");
-});
-$("codex-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  void act(
-    () => api.connectCodex(),
-    "Finish Codex login in your browser",
-  );
-});
-$("cancel-login").addEventListener("click", () => {
-  void act(() => api.cancelLogin(), "Login cancelled");
 });
 $("x-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -695,7 +665,7 @@ $("serve-web").addEventListener("change", () => {
   void act(async () => {
     try { await api.setWebServing(enabled); }
     finally {
-      // Show what is saved, whether or not the change was.
+
       const saved = await api.preferences().catch(() => undefined);
       if (saved) input.checked = saved.serve_web;
     }
@@ -724,7 +694,7 @@ void listen<UpdateStatus>("update-status", (event) => {
 void listen<string>("autostart-error", (event) =>
   notice("Scarlett could not start the node again. " + errorMessage(event.payload), true),
 );
-// A scheduled automatic install counts down each second.
+
 setInterval(() => {
   if (snapshot && updateStatus?.phase === "scheduled") renderUpdate(snapshot);
 }, 1000);
@@ -790,8 +760,6 @@ $("x-import").addEventListener("click", () => {
 });
 void loadBrowserProfiles();
 
-// Re-import reuses the X form above for the same local account ID: the ID and
-// job limit stay fixed and only the saved session is replaced.
 function startReimport(a: Account) {
   const id = $<HTMLInputElement>("x-id");
   const capacity = $<HTMLInputElement>("x-capacity");

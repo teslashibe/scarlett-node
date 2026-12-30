@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,11 +34,82 @@ func testJournal(t *testing.T, dir string) *attempts.Journal {
 	t.Cleanup(func() { j.Close() })
 	return j
 }
-func testLease() coordinator.Lease {
-	return coordinator.Lease{Version: coordinator.Version, JobID: "synthetic", SignedJobID: "committed", Profile: "standard", ModelID: "gpt-5.6-luna", Prompt: "hello", InputSHA256: worker.SHA("hello"), MaxInputTokens: 100, MaxOutputTokens: 20, Attempt: "1", Fence: "f1", LeaseDeadline: time.Now().Add(time.Minute).UTC(), SettlementDeadline: time.Now().Add(time.Minute).UTC()}
+
+func syntheticRedditHTTPResponseBase64() string {
+	const body = `{"kind":"Listing","data":{"after":null,"children":[]}}`
+	raw := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	return base64.StdEncoding.EncodeToString([]byte(raw))
 }
 
-// fastReportRetries shortens the in-place report retries for one test.
+func writeSyntheticRedditSession(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "reddit-session.json")
+	if err := writePrivateFixture(path, []byte(redditCredential("synthetic")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeSyntheticRedditProver(t *testing.T, dir, markerPath string, delayMS int) string {
+	t.Helper()
+	resp := syntheticRedditHTTPResponseBase64()
+	if runtime.GOOS != "windows" {
+		prover := filepath.Join(dir, "synthetic-prover")
+		var script strings.Builder
+		script.WriteString("#!/bin/sh\n")
+		if markerPath != "" {
+			fmt.Fprintf(&script, "printf 'called\\n' >> '%s'\n", markerPath)
+		}
+		if delayMS > 0 {
+			fmt.Fprintf(&script, "sleep %.3f\n", float64(delayMS)/1000)
+		}
+		fmt.Fprintf(&script, "printf '{\"status\":\"proof_sent\",\"response\":\"%s\",\"verifier_sent_bytes\":19,\"verifier_received_bytes\":31,\"verifier_transport_layer\":\"tcp_payload\"}\\n'\n", resp)
+		if err := os.WriteFile(prover, []byte(script.String()), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return prover
+	}
+	src := filepath.Join(dir, "prover_helper.go")
+	program := fmt.Sprintf(`package main
+import ("fmt"; "os"; "time")
+func main() {
+	if %q != "" {
+		f, _ := os.OpenFile(%q, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if f != nil { f.WriteString("called\n"); f.Close() }
+	}
+	if %d > 0 { time.Sleep(%d * time.Millisecond) }
+	fmt.Printf("{\"status\":\"proof_sent\",\"response\":%q,\"verifier_sent_bytes\":19,\"verifier_received_bytes\":31,\"verifier_transport_layer\":\"tcp_payload\"}\n")
+}
+`, markerPath, markerPath, delayMS, delayMS, resp)
+	if err := os.WriteFile(src, []byte(program), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prover := filepath.Join(dir, "synthetic-prover.exe")
+	if out, err := exec.Command("go", "build", "-o", prover, src).CombinedOutput(); err != nil {
+		t.Fatalf("build helper: %v %s", err, out)
+	}
+	return prover
+}
+
+func testLease() coordinator.Lease {
+	req := coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 25}
+	rawReq, _ := json.Marshal(req)
+	payload := json.RawMessage(`{"type":"reddit.read","proof_mode":"relay","proof_policy":"reddit-relay-v1","exchanges":[{"operation":"search","host":"www.reddit.com","target":"/search.json?limit=25&q=bitcoin&raw_json=1"}],"max_attempts":2}`)
+	deadline := time.Now().Add(time.Minute).UTC().Truncate(time.Second)
+	return coordinator.Lease{Version: coordinator.Version, ServiceType: "reddit_read", JobID: "synthetic", SignedJobID: strings.Repeat("a", 64), Profile: "standard", InputSHA256: worker.SHA(string(rawReq)), Attempt: "1", Fence: "f1", LeaseDeadline: deadline, SettlementDeadline: deadline, VerifierToken: strings.Repeat("ab", 32), RedditRequest: &req, RedditPayload: payload}
+}
+
+func communityRedditOffer() coordinator.Lease {
+	l := testLease()
+	l.AcceptanceRequired = true
+	l.JobID = "00000000-0000-4000-8000-000000000001"
+	l.Attempt = "00000000-0000-4000-8000-000000000002"
+	l.Fence = "00000000-0000-4000-8000-000000000003"
+	l.VerifierToken = ""
+	l.RequestSHA256 = strings.Repeat("b", 64)
+	return l
+}
+
 func fastReportRetries(t *testing.T) {
 	t.Helper()
 	saved := reportRetryBackoff
@@ -42,17 +117,14 @@ func fastReportRetries(t *testing.T) {
 	t.Cleanup(func() { reportRetryBackoff = saved })
 }
 
-// Every answer to the report is lost: the worker sends the same journal body
-// again in place, never the provider call, and then leaves the record to
-// recovery, which finds the report accepted and posts nothing more.
 func TestLostSubmitAcknowledgementReconcilesWithoutProviderReplay(t *testing.T) {
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
 	fastReportRetries(t)
-	var providerCalls atomic.Int32
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		providerCalls.Add(1)
-		io.WriteString(w, `{"model":"gpt-5.6-luna","choices":[{"message":{"content":"synthetic answer"},"finish_reason":"stop"}],"usage_source":"upstream","usage":{"prompt_tokens":8,"completion_tokens":4}}`)
-	}))
-	defer provider.Close()
+	fixtureDir := privateTestDir(t)
+	marker := filepath.Join(fixtureDir, "prover-calls")
+	prover := writeSyntheticRedditProver(t, fixtureDir, marker, 0)
+	session := writeSyntheticRedditSession(t, fixtureDir)
 	var submissions atomic.Int32
 	var committed atomic.Value
 	l := testLease()
@@ -84,11 +156,11 @@ func TestLostSubmitAcknowledgementReconcilesWithoutProviderReplay(t *testing.T) 
 	client := coordinator.New(server.URL, "synthetic-token")
 	dir := filepath.Join(t.TempDir(), "attempts")
 	j := testJournal(t, dir)
-	cfg := config.Config{Executor: config.ExecutorGateway, Profile: l.Profile, Gateway: provider.URL, MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: time.Second}
-	if code, e := submitLease(context.Background(), client, cfg, l, nil, j); e == nil || code != "" {
+	cfg := config.Config{Executor: config.ExecutorServices, Services: []string{"reddit_read"}, RedditSession: session, Verifier: "verifier:7047", Prover: prover, Profile: l.Profile, MaxInputBytes: 1024, InferenceTimeout: time.Second, LocalFixture: true}
+	if code, e := submitLease(context.Background(), client, cfg, l, j); e == nil || code != "" {
 		t.Fatal("did not preserve lost acknowledgement", code, e)
 	}
-	if _, e := submitLease(context.Background(), client, cfg, l, nil, j); e == nil {
+	if _, e := submitLease(context.Background(), client, cfg, l, j); e == nil {
 		t.Fatal("duplicate lease executed")
 	}
 	j.Close()
@@ -104,8 +176,9 @@ func TestLostSubmitAcknowledgementReconcilesWithoutProviderReplay(t *testing.T) 
 	if e != nil || len(pending) != 0 {
 		t.Fatal(e)
 	}
-	if providerCalls.Load() != 1 || submissions.Load() != int32(1+len(reportRetryBackoff)) {
-		t.Fatal("provider or accepted report replayed", providerCalls.Load(), submissions.Load())
+	calls, err := os.ReadFile(marker)
+	if err != nil || string(calls) != "called\n" || submissions.Load() != int32(1+len(reportRetryBackoff)) {
+		t.Fatal("provider or accepted report replayed", string(calls), err, submissions.Load())
 	}
 }
 func TestRecoveryLiveUsesExactBodyAndUncertainCallsNeverRerun(t *testing.T) {
@@ -211,22 +284,28 @@ func TestRecoveryRejectsWrongIdentityOldContractAndDifferentReceipt(t *testing.T
 	}
 }
 func TestInvalidJournalOrJobDoesNotCallProvider(t *testing.T) {
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
 	defer server.Close()
+	fixtureDir := privateTestDir(t)
+	marker := filepath.Join(fixtureDir, "prover-calls")
+	prover := writeSyntheticRedditProver(t, fixtureDir, marker, 0)
+	session := writeSyntheticRedditSession(t, fixtureDir)
 	j := testJournal(t, filepath.Join(t.TempDir(), "attempts"))
 	j.Close()
 	l := testLease()
-	cfg := config.Config{Executor: config.ExecutorGateway, Profile: l.Profile, Gateway: server.URL, MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: time.Second}
-	if _, e := submitLease(context.Background(), coordinator.New(server.URL, "synthetic"), cfg, l, nil, j); e == nil {
+	cfg := config.Config{Executor: config.ExecutorServices, Services: []string{"reddit_read"}, RedditSession: session, Verifier: "verifier:7047", Prover: prover, Profile: l.Profile, MaxInputBytes: 1024, InferenceTimeout: time.Second, LocalFixture: true}
+	if _, e := submitLease(context.Background(), coordinator.New(server.URL, "synthetic"), cfg, l, j); e == nil {
 		t.Fatal("ran with closed journal")
 	}
 	j = testJournal(t, filepath.Join(t.TempDir(), "attempts"))
 	l.JobID = "unsafe/job"
-	if _, e := submitLease(context.Background(), coordinator.New(server.URL, "synthetic"), cfg, l, nil, j); e == nil {
+	if _, e := submitLease(context.Background(), coordinator.New(server.URL, "synthetic"), cfg, l, j); e == nil {
 		t.Fatal("ran invalid job")
 	}
-	if calls.Load() != 0 {
+	if _, err := os.Stat(marker); !os.IsNotExist(err) || calls.Load() != 0 {
 		t.Fatal("unsafe lease reached provider")
 	}
 }
@@ -265,10 +344,6 @@ func TestProofIngestionCanStayPendingWithoutRerun(t *testing.T) {
 	}
 }
 
-// The coordinator completed a relay web job from the verifier's event feed
-// (design C2) and the node's report never reached it: the attempt reads
-// accepted, or failed for a rejection, with no receipt. Recovery ends the
-// record without reposting, rather than retrying it until the journal purges it.
 func TestRecoveryEndsAnAttemptTheVerifierDecidedWithoutTheReport(t *testing.T) {
 	for _, tc := range []struct{ state, kind string }{{"accepted", "proven"}, {"failed", "fail"}, {"accepted", "fail"}} {
 		t.Run(tc.state+"-"+tc.kind, func(t *testing.T) {
@@ -301,7 +376,7 @@ func TestRecoveryEndsAnAttemptTheVerifierDecidedWithoutTheReport(t *testing.T) {
 			if e != nil || len(pending) != 0 || gets.Load() != 1 || posts.Load() != 0 {
 				t.Fatalf("pending %d, gets %d, posts %d, %v", len(pending), gets.Load(), posts.Load(), e)
 			}
-			// Idle reconciliation finds nothing left to retry.
+
 			if e = (&idleReconciler{}).reconcileIdle(context.Background(), client, j, map[string]bool{}); e != nil || gets.Load() != 1 {
 				t.Fatal("record retried", e, gets.Load())
 			}
@@ -309,8 +384,6 @@ func TestRecoveryEndsAnAttemptTheVerifierDecidedWithoutTheReport(t *testing.T) {
 	}
 }
 
-// acceptRefusalServer answers every acceptance with the next of replies
-// (status, Retry-After, code) and counts rejections and attempt reads.
 func acceptRefusalServer(t *testing.T, replies [][3]string) (*coordinator.Client, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 	var accepts, others atomic.Int32
@@ -337,9 +410,6 @@ func acceptRefusalServer(t *testing.T, replies [][3]string) (*coordinator.Client
 	return client, &accepts, &others
 }
 
-// An acceptance the coordinator refused in a way that proves it holds no
-// lease for this node ends its journal record at once, sends no rejection and
-// is logged as an accept failure; one left in doubt stays for reconciliation.
 func TestAcceptRefusalEndsTheRecordAtOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -357,16 +427,14 @@ func TestAcceptRefusalEndsTheRecordAtOnce(t *testing.T) {
 		{"429 after a 503 that may have committed", [][3]string{{"503", "1", "network_unavailable"}, {"429", "", "rate_limited"}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l := renewalOffer()
+			worker.ResetRelayHaltForTests()
+			t.Cleanup(worker.ResetRelayHaltForTests)
+			l := communityRedditOffer()
 			client, accepts, others := acceptRefusalServer(t, tc.replies)
 			j := testJournal(t, filepath.Join(privateTestDir(t), "attempts"))
-			home := filepath.Join(privateTestDir(t), "codex")
-			privateFixtureMkdir(home, 0700)
-			if err := writePrivateFixture(filepath.Join(home, "auth.json"), freshSyntheticCodexAuth(), 0600); err != nil {
-				t.Fatal(err)
-			}
-			cfg := config.Config{CodexHome: home, LocalAccountID: "one", Executor: config.ExecutorServices, Services: []string{"codex"}, Profile: l.Profile}
-			code, err := submitLease(context.Background(), client, cfg, l, nil, j)
+			session := writeSyntheticRedditSession(t, privateTestDir(t))
+			cfg := config.Config{RedditSession: session, LocalAccountID: "one", Executor: config.ExecutorServices, Services: []string{"reddit_read"}, Profile: l.Profile}
+			code, err := submitLease(context.Background(), client, cfg, l, j)
 			if err == nil || code != "" || submitStage(err) != "accept" {
 				t.Fatal("refused acceptance", code, err)
 			}
@@ -378,9 +446,6 @@ func TestAcceptRefusalEndsTheRecordAtOnce(t *testing.T) {
 	}
 }
 
-// The worker retries its own report in place when the coordinator could not
-// take it just then, honouring Retry-After, and sends the exact journal body
-// each time; a refusal is final.
 func TestReportRetriesInPlace(t *testing.T) {
 	fastReportRetries(t)
 	for _, tc := range []struct {
@@ -438,7 +503,7 @@ func TestReportRetriesInPlace(t *testing.T) {
 			}
 		})
 	}
-	// No retry waits past the deadline it is given.
+
 	j := testJournal(t, filepath.Join(t.TempDir(), "attempts"))
 	l := testLease()
 	r, _ := attemptRecord(l)
@@ -457,9 +522,6 @@ func TestReportRetriesInPlace(t *testing.T) {
 	}
 }
 
-// pendingRecords writes n started records for distinct jobs, the i-th due
-// (n-i) seconds after deadline, so that their lease deadlines run against
-// the order of their job IDs.
 func pendingRecords(t *testing.T, j *attempts.Journal, n int, deadline time.Time) []attempts.Record {
 	t.Helper()
 	records := []attempts.Record{}
@@ -479,10 +541,8 @@ func pendingRecords(t *testing.T, j *attempts.Journal, n int, deadline time.Time
 	return records
 }
 
-// attemptJob is the job ID of an attempt read or report.
 func attemptJob(req *http.Request) string { return strings.Split(req.URL.Path, "/")[5] }
 
-// expireWaits makes every record's wait run out.
 func expireWaits(idle *idleReconciler) {
 	for key, w := range idle.waits {
 		w.at = time.Now().Add(-time.Second)
@@ -490,13 +550,10 @@ func expireWaits(idle *idleReconciler) {
 	}
 }
 
-// One idle pass reads at most reconcilePassRecords records, earliest lease
-// deadline first and any past it last; the next follows soon while records
-// are left unread, and a record read and left pending waits for later ones.
 func TestReconcileIdleCapsAndOrders(t *testing.T) {
 	j := testJournal(t, filepath.Join(t.TempDir(), "attempts"))
 	records := pendingRecords(t, j, 11, time.Now().Add(time.Minute))
-	// One more record is past its deadline: it can only be closed.
+
 	l := testLease()
 	l.JobID, l.LeaseDeadline = "synthetic-past", time.Now().Add(-time.Minute)
 	past, _ := attemptRecord(l)
@@ -540,7 +597,7 @@ func TestReconcileIdleCapsAndOrders(t *testing.T) {
 	}
 	pass(want[:reconcilePassRecords], reconcileBacklogInterval)
 	pass(want[reconcilePassRecords:], reconcileInterval)
-	// Every record now waits; once the waits run out the order is the same.
+
 	pass(nil, reconcileInterval)
 	expireWaits(&idle)
 	pass(want[:reconcilePassRecords], reconcileBacklogInterval)
@@ -549,10 +606,6 @@ func TestReconcileIdleCapsAndOrders(t *testing.T) {
 	}
 }
 
-// A pass stops at the first 429, 502, 503, 504 or transport failure, and the
-// next one waits the longer of the interval and the coordinator's
-// Retry-After. A 429 limits the node, so the record it answered is first
-// again; any other stop puts the record off like a failure.
 func TestReconcileIdleStopsWhenTheCoordinatorCannotTakeMore(t *testing.T) {
 	for _, tc := range []struct {
 		status     int
@@ -599,15 +652,11 @@ func TestReconcileIdleStopsWhenTheCoordinatorCannotTakeMore(t *testing.T) {
 	}
 }
 
-// A record the coordinator keeps failing on, with a 500, a 503 or no answer
-// in reconcileRecordTimeout, never holds the others back: a 500 concerns the
-// record alone and the pass goes on, and a record that stopped a pass waits
-// before it is read again.
 func TestReconcileIdleOneFailingRecordHoldsNoneBack(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		reply func(w http.ResponseWriter, req *http.Request)
-		first int32 // reads in the first pass
+		first int32
 	}{
 		{"500", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusInternalServerError) }, 4},
 		{"503", func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }, 1},
@@ -616,7 +665,7 @@ func TestReconcileIdleOneFailingRecordHoldsNoneBack(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			j := testJournal(t, filepath.Join(t.TempDir(), "attempts"))
 			records := pendingRecords(t, j, 4, time.Now().Add(time.Minute))
-			bad := records[3].JobID // the earliest deadline
+			bad := records[3].JobID
 			var mu sync.Mutex
 			read := map[string]int{}
 			var gets atomic.Int32
@@ -657,13 +706,10 @@ func TestReconcileIdleOneFailingRecordHoldsNoneBack(t *testing.T) {
 	}
 }
 
-// The pass budget only decides whether another record starts: a record whose
-// read takes longer is answered, not cut, and the records after it are read
-// by the next pass, which follows after reconcileBacklogInterval.
 func TestReconcileIdleKeepsToItsBudget(t *testing.T) {
 	j := testJournal(t, filepath.Join(t.TempDir(), "attempts"))
 	records := pendingRecords(t, j, 3, time.Now().Add(time.Minute))
-	slow := records[2].JobID // the earliest deadline
+	slow := records[2].JobID
 	var gets atomic.Int32
 	var cut atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -696,9 +742,6 @@ func TestReconcileIdleKeepsToItsBudget(t *testing.T) {
 	}
 }
 
-// start returns as soon as the records are chosen: the heartbeat loop polls
-// while the coordinator is slow to answer, no second pass starts and the
-// purge waits until the running one ends, and a stop waits for it.
 func TestReconcileStartLeavesTheLoopFree(t *testing.T) {
 	j := testJournal(t, filepath.Join(t.TempDir(), "attempts"))
 	pendingRecords(t, j, 2, time.Now().Add(time.Minute))
@@ -735,8 +778,7 @@ func TestReconcileStartLeavesTheLoopFree(t *testing.T) {
 	if idle.due(time.Now().Add(reconcileInterval-time.Second)) || !idle.due(time.Now().Add(reconcileInterval)) {
 		t.Fatal("next pass not paced after an asynchronous pass")
 	}
-	// Both records now wait, so a pass due at once chooses nothing and
-	// starts no goroutine.
+
 	idle.next = time.Time{}
 	if err := idle.start(context.Background(), client, j, map[string]bool{}, &running); err != nil {
 		t.Fatal(err)
@@ -746,9 +788,6 @@ func TestReconcileStartLeavesTheLoopFree(t *testing.T) {
 	}
 }
 
-// A record a pass handled and left pending (the verifier is still ingesting
-// its proof) is read again only after a wait that doubles, and a worker's own
-// records, ready ones included, are left to it.
 func TestReconcileIdleBacksOffAPendingProof(t *testing.T) {
 	j := testJournal(t, filepath.Join(t.TempDir(), "attempts"))
 	l := testLease()
@@ -796,7 +835,7 @@ func TestReconcileIdleBacksOffAPendingProof(t *testing.T) {
 			t.Fatalf("wait %v, want %v", idle.waits[r.Key()].wait, want)
 		}
 	}
-	// Once accepted, the record ends and its wait is dropped.
+
 	state.Store("accepted")
 	w := idle.waits[r.Key()]
 	w.at = time.Now().Add(-time.Second)

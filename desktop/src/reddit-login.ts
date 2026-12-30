@@ -56,7 +56,7 @@ export function setupRedditLogin(options: {
     render("closing", "Closing Chrome");
     let message = expired ? errors.restart_login : "Sign-in cancelled";
     try {
-      // Both providers share one app-owned browser operation.
+
       await api.cancelXLogin();
     } catch (error) {
       message = errorMessage(error);

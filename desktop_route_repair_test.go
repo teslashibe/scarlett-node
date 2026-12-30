@@ -42,7 +42,7 @@ func TestReviewedRedditRouteRepair(t *testing.T) {
 		t.Fatal("wrong numbered proposal")
 	}
 	q := connectionRequest{Op: "repair", ID: "r14", Stamp: plan.Files[0].Stamp}
-	// The node holds this lock while it can accept leases.
+
 	if err := localfs.EnsureDir(filepath.Join(dir, "attempts")); err != nil {
 		t.Fatal(err)
 	}

@@ -61,7 +61,6 @@ func (s *testSOCKS5Server) handle(conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	// RFC 1928 greeting: VER(1), NMETHODS(1), METHODS(NMETHODS).
 	hdr := make([]byte, 2)
 	if _, err := io.ReadFull(conn, hdr); err != nil || hdr[0] != 0x05 {
 		return
@@ -85,7 +84,6 @@ func (s *testSOCKS5Server) handle(conn net.Conn) {
 		return
 	}
 
-	// RFC 1929 username/password auth: VER(1)=0x01, ULEN(1), UNAME, PLEN(1), PASSWD.
 	ver := make([]byte, 2)
 	if _, err := io.ReadFull(conn, ver); err != nil || ver[0] != 0x01 {
 		return
@@ -118,7 +116,6 @@ func (s *testSOCKS5Server) handle(conn net.Conn) {
 		return
 	}
 
-	// RFC 1928 CONNECT request: VER(1), CMD(1), RSV(1), ATYP(1), DST.ADDR, DST.PORT(2).
 	req := make([]byte, 4)
 	if _, err := io.ReadFull(conn, req); err != nil || req[0] != 0x05 || req[1] != 0x01 {
 		return
@@ -126,7 +123,7 @@ func (s *testSOCKS5Server) handle(conn net.Conn) {
 	atyp := req[3]
 	var host string
 	switch atyp {
-	case 0x03: // Domain name
+	case 0x03:
 		dlen := make([]byte, 1)
 		if _, err := io.ReadFull(conn, dlen); err != nil {
 			return
@@ -136,13 +133,13 @@ func (s *testSOCKS5Server) handle(conn net.Conn) {
 			return
 		}
 		host = string(domain)
-	case 0x01: // IPv4
+	case 0x01:
 		ip := make([]byte, 4)
 		if _, err := io.ReadFull(conn, ip); err != nil {
 			return
 		}
 		host = net.IP(ip).String()
-	case 0x04: // IPv6
+	case 0x04:
 		ip := make([]byte, 16)
 		if _, err := io.ReadFull(conn, ip); err != nil {
 			return
@@ -171,7 +168,6 @@ func (s *testSOCKS5Server) handle(conn net.Conn) {
 	}
 	defer upstream.Close()
 
-	// Success reply.
 	if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}); err != nil {
 		return
 	}
@@ -229,7 +225,6 @@ func TestXEgressTransportSOCKS5AuthAndRemoteDNS(t *testing.T) {
 	}
 	client := &http.Client{Transport: rt, Timeout: 5 * time.Second}
 
-	// Use an unresolvable domain name so success proves SOCKS5 remote DNS (ATYP=0x03).
 	resp, err := client.Get("http://x.example.test:" + backendPortStr + "/ping")
 	if err != nil {
 		t.Fatalf("SOCKS5 request failed: %v", err)
@@ -250,7 +245,6 @@ func TestXEgressTransportSOCKS5AuthAndRemoteDNS(t *testing.T) {
 		t.Fatalf("SOCKS5 target mismatch: atyp=0x%02x host=%q port=%d, want 0x03 x.example.test:%d", gotATYP, gotHost, gotPort, backendPort)
 	}
 
-	// Wrong credentials must fail without leaking credentials in the error string.
 	badProxy := &config.WebProxy{
 		Scheme:        "socks5",
 		Host:          "127.0.0.1",

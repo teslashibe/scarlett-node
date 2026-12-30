@@ -16,8 +16,6 @@ import (
 	"testing"
 )
 
-// fixtureRuntime is a synthetic packaged runtime: a resource directory with
-// web-runtime.json, the archive and x-login-runtime/node.
 type fixtureRuntime struct {
 	resources string
 	state     string
@@ -27,13 +25,13 @@ type fixtureRuntime struct {
 
 type archiveOptions struct {
 	platform  string
-	mutate    func(files map[string][]byte, manifest *Manifest) // before the manifest digest
-	entries   func(order []string) []string                     // the archive's entry order (manifest first)
-	rawEntry  func(tw *tar.Writer)                              // an extra raw entry appended
-	pinsHook  func(p *Pins)                                     // after computing pins
-	content   func(name string, data []byte) []byte             // archive bytes for a listed file
-	inventory func(inv *Inventory)                              // the pinned browser inventory
-	pin       func(pin *BrowserPin)                             // the pinned browser
+	mutate    func(files map[string][]byte, manifest *Manifest)
+	entries   func(order []string) []string
+	rawEntry  func(tw *tar.Writer)
+	pinsHook  func(p *Pins)
+	content   func(name string, data []byte) []byte
+	inventory func(inv *Inventory)
+	pin       func(pin *BrowserPin)
 }
 
 func digest(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
@@ -197,7 +195,7 @@ func TestEnsureExtractsVerifiesAndReuses(t *testing.T) {
 	if err != nil || again.Dir != root.Dir {
 		t.Fatalf("second Ensure: %v", err)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(f.state, "web-runtime")); len(entries) != 2 { // the version and extract.lock
+	if entries, _ := os.ReadDir(filepath.Join(f.state, "web-runtime")); len(entries) != 2 {
 		t.Fatalf("unexpected runtime state entries: %d", len(entries))
 	}
 }
@@ -284,7 +282,7 @@ func TestVerifyCatchesTamperAndUnlistedFiles(t *testing.T) {
 	pyc := filepath.Join(root.Dir, "python", "lib", "python3.13", "__pycache__", "os.cpython-313.pyc")
 	os.Chmod(pyc, 0o600)
 	raw, _ := os.ReadFile(pyc)
-	raw[0] ^= 1 // one byte, same size: verifyQuick cannot see it, Verify must
+	raw[0] ^= 1
 	os.WriteFile(pyc, raw, 0o400)
 	if err = verifyQuick(root); err != nil {
 		t.Fatalf("quick check hashed a file: %v", err)
@@ -305,7 +303,7 @@ func TestVerifyCatchesTamperAndUnlistedFiles(t *testing.T) {
 		reasonIs(t, Verify(root), ReasonRuntimeInvalid)
 		os.Remove(filepath.Join(root.Dir, "python", "link"))
 	}
-	// The driver Node must stay the one the runtime was built against.
+
 	os.WriteFile(filepath.Join(f.resources, "x-login-runtime", nodeName()), []byte("other node"), 0o700)
 	reasonIs(t, Verify(root), ReasonRuntimeInvalid)
 }
@@ -321,8 +319,7 @@ func TestEnsureRebuildsDamagedExtractionAndCollectsOldVersions(t *testing.T) {
 	if root, err = Ensure(f.config()); err != nil || Verify(root) != nil {
 		t.Fatalf("damaged extraction not rebuilt: %v", err)
 	}
-	// An upgrade brings a new archive digest, so a new directory; the old one
-	// and any partial extraction go once the new helper has started.
+
 	old := filepath.Join(f.state, "web-runtime", "0123456789abcdef")
 	os.MkdirAll(filepath.Join(old, "python"), 0o700)
 	os.WriteFile(filepath.Join(old, "python", "x"), []byte("x"), 0o400)
@@ -339,8 +336,7 @@ func TestEnsureRebuildsDamagedExtractionAndCollectsOldVersions(t *testing.T) {
 	sort.Strings(names)
 	want := []string{filepath.Base(root.Dir), "extract.lock"}
 	sort.Strings(want)
-	// The kept directory is named by the archive digest, which can sort
-	// either side of extract.lock.
+
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("after GC: %v, want %v", names, want)
 	}

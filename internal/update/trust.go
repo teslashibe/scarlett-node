@@ -5,13 +5,12 @@ import (
 	"regexp"
 )
 
-// Trust is everything an update must prove before it is installed.
 type Trust struct {
 	Keys          []PublicKey
 	MacSHA1       string
 	MacSHA256     string
 	WindowsSHA256 string
-	// Rehearsal is set only in a rehearsal build that loaded throwaway pins.
+
 	Rehearsal bool
 }
 
@@ -20,7 +19,6 @@ var (
 	sha256Pin = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
-// LoadTrust returns this build's pinned keys and certificates.
 func LoadTrust() (Trust, error) {
 	if trust, ok, err := rehearsalTrust(); ok || err != nil {
 		return trust, err
@@ -45,10 +43,8 @@ func newTrust(keys []string, macSHA1, macSHA256, windowsSHA256 string) (Trust, e
 	return t, nil
 }
 
-// CanVerify reports whether this build trusts any update signing key.
 func (t Trust) CanVerify() bool { return len(t.Keys) > 0 }
 
-// MacRequirement is the designated requirement for one pinned identifier.
 func (t Trust) MacRequirement(identifier string) string {
 	return `identifier "` + identifier + `" and certificate leaf = H"` + t.MacSHA1 + `"`
 }

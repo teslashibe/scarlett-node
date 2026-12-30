@@ -1,5 +1,3 @@
-// Package xloginruntime supervises the packaged, local browser-login helper.
-// It does not download software, locate executables through PATH, or log credentials.
 package xloginruntime
 
 import (
@@ -55,15 +53,12 @@ type Resource struct {
 	SHA256 string `json:"sha256"`
 }
 
-// Verify checks the complete package inventory, including dependencies. Symlinks,
-// traversal, duplicate paths, missing files and unlisted resources fail closed.
 func Verify(root string) error {
 	info, err := os.Lstat(root)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: packaged resources missing", ErrUnavailable)
 	}
-	// Inspect every resource before any reads, so symlinks and FIFOs cannot
-	// redirect or block manifest/resource verification.
+
 	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -217,8 +212,7 @@ func (m *Manager) Start(ctx context.Context) (Endpoint, error) {
 	if err := Verify(root); err != nil {
 		return Endpoint{}, err
 	}
-	// Node resolves module filenames through OS aliases (for example /tmp on
-	// macOS). Use the same canonical fixed path for its entrypoint argv.
+
 	root, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return Endpoint{}, fmt.Errorf("%w: resource path inaccessible", ErrUnavailable)
@@ -269,8 +263,7 @@ func (m *Manager) Start(ctx context.Context) (Endpoint, error) {
 	listener.Close()
 	cmd := exec.Command(filepath.Join(root, nodeName()), filepath.Join(root, "social-login", "src", "server.js"))
 	cmd.Dir = filepath.Join(root, "social-login")
-	// Allow only operating-system essentials. Inherited NODE_OPTIONS, helper and
-	// solver configuration must not override the packaged lifecycle or identity.
+
 	for _, key := range []string{"SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "DISPLAY", "HOME", "USERPROFILE"} {
 		if value := os.Getenv(key); value != "" {
 			cmd.Env = append(cmd.Env, key+"="+value)

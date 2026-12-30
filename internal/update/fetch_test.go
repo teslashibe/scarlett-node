@@ -15,7 +15,6 @@ import (
 	"time"
 )
 
-// releaseServer serves one manifest and its files like the download host.
 func releaseServer(t *testing.T, manifest []byte, files map[string][]byte) (*Client, *atomic.Int64) {
 	t.Helper()
 	var ranged atomic.Int64
@@ -66,7 +65,7 @@ func TestDownloadResumesAndVerifiesBeforeTheFinalName(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	// A partial download from an interrupted run resumes with Range.
+
 	if err = os.WriteFile(filepath.Join(dir, name+".part"), data[:12345], 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +80,7 @@ func TestDownloadResumesAndVerifiesBeforeTheFinalName(t *testing.T) {
 	if _, err = os.Stat(path + ".part"); !os.IsNotExist(err) {
 		t.Fatal("partial file left behind")
 	}
-	// A second call reuses the verified file.
+
 	if again, err := client.Download(context.Background(), target, dir, []PublicKey{k.pub}, true, DownloadOptions{}); err != nil || again != path {
 		t.Fatal("verified file was not reused")
 	}
@@ -103,7 +102,7 @@ func TestDownloadRefusesWrongBytesKeysAndRedirects(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
 		t.Fatal("unverified file took its final name")
 	}
-	// Right bytes, but a key this build does not trust.
+
 	client, _ = releaseServer(t, manifest, map[string][]byte{name: data})
 	other := newTestKey(t)
 	if _, err = client.Download(context.Background(), target, t.TempDir(), []PublicKey{other.pub}, true, DownloadOptions{}); CodeOf(err) != CodeSignatureInvalid {

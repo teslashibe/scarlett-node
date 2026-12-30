@@ -68,7 +68,7 @@ function read(row: Row) {
 }
 const rowId = (a: Account) => "account-" + a.service + "-" + a.id;
 const fields = (r: Row) => [r.label, r.a.id, r.status, r.latest?.at ?? 0, r.route?.number ?? 0];
-// Preserve focus and scroll across polls even when just one read time changes.
+
 const previous = new WeakMap<HTMLElement, string>();
 function replace(id: string, html: string) {
   const el = $(id);
@@ -100,7 +100,7 @@ export function setupOperator(controls: Controls) {
     draw();
     document.getElementById("account-" + r.service + "-" + r.id)?.scrollIntoView({ block: "nearest" });
   });
-  const social = () => s?.accounts.filter((a) => a.service !== "codex") ?? [];
+  const social = () => s?.accounts ?? [];
   function usage() {
     if (!s) return;
     const live = ["running", "draining"].includes(s.observation?.state ?? "");

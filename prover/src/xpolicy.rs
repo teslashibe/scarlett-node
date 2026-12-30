@@ -1,7 +1,3 @@
-//! What a verifier accepts for an X read: one GraphQL GET to x.com that is
-//! exactly one of the reads the job pins, hiding only the session cookie
-//! values and CSRF token, with X's response fully revealed.
-
 use std::{fmt, io::Read, ops::Range};
 
 use anyhow::{Context, Result, bail};
@@ -11,17 +7,21 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
-use crate::policy::find;
-
 pub const HOST: &str = "x.com";
+pub const MAX_RECV: usize = 256 << 10;
+
+pub fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
 const GRAPHQL: &str = "/i/api/graphql/";
-/// Cookies whose values the supplier may hide, with the longest value allowed.
-/// Their names, the other cookies and the rest of the request stay revealed.
+
 const SECRET_COOKIES: [(&str, usize); 3] = [("auth_token", 64), ("ct0", 160), ("kdt", 64)];
-/// The CSRF header carries the ct0 value, so it may be hidden too.
+
 const CSRF_HEADER: (&str, usize) = ("x-csrf-token", 160);
-/// Headers that change how a server frames or routes a request. None of them
-/// belongs on a GraphQL GET.
+
 const FORBIDDEN_HEADERS: &[&str] = &[
     "content-length",
     "transfer-encoding",
@@ -35,7 +35,7 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "x-original-url",
     "x-rewrite-url",
 ];
-/// Read-only GraphQL operations x-go issues. Writes are POSTs and never allowed.
+
 pub const READ_OPERATIONS: &[&str] = &[
     "Viewer",
     "UserByRestId",
@@ -52,20 +52,12 @@ pub const READ_OPERATIONS: &[&str] = &[
     "HomeTimeline",
     "HomeLatestTimeline",
 ];
-/// The reads a relay job may pin: the four the node's public catalog sells
-/// (api/x-request-catalog.json). In relay mode the verifier's authorization
-/// is what decides which request a supplier's session values go on, so it
-/// accepts nothing personal to the supplier's account and nothing unused.
+
 pub const RELAY_OPERATIONS: &[&str] = &["SearchTimeline", "UserByScreenName", "TweetResultByRestId", "TweetDetail"];
 const MAX_BODY: usize = 8 << 20;
 const MAX_EXCHANGES: usize = 100;
 const MAX_ATTEMPTS: usize = 200;
 
-/// One read the job pays for, pinned exactly: the request must carry this
-/// query ID, variables and features, and field toggles only if given.
-/// `cursor_from: k` asks for the page after exchange k: the request's
-/// variables are `variables` plus a `cursor` taken from the response the
-/// verifier recorded for k.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
@@ -88,29 +80,21 @@ struct Job {
     #[serde(default)]
     max_attempts: Option<usize>,
     #[serde(default)]
-    proof_mode: ProofMode,
+    proof_mode: Option<ProofMode>,
     #[serde(default)]
     proof_policy: Option<String>,
 }
 
-/// How a job's reads are proven. A job that names no mode uses MPC-TLS.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofMode {
-    #[default]
-    Mpc,
-    /// The verifier is X's TLS peer through the supplier's connection.
     Relay,
 }
 
-/// The proof mode a job asks for. A mode other than MPC-TLS must name the
-/// exact policy it accepts, so a job cannot get weaker assumptions than the
-/// coordinator chose by naming only the mode.
 pub fn proof_mode(job: &Value) -> Result<ProofMode> {
     let job: Job = serde_json::from_value(job.clone()).context("invalid x.read job")?;
     match (job.proof_mode, job.proof_policy.as_deref()) {
-        (ProofMode::Mpc, None) => Ok(ProofMode::Mpc),
-        (ProofMode::Relay, Some(crate::relay::POLICY)) => {
+        (Some(ProofMode::Relay), Some(crate::relay::POLICY)) => {
             if let Some(spec) = job.exchanges.iter().find(|spec| !RELAY_OPERATIONS.contains(&spec.operation.as_str())) {
                 bail!("relay jobs cannot pin {}", spec.operation);
             }
@@ -120,7 +104,6 @@ pub fn proof_mode(job: &Value) -> Result<ProofMode> {
     }
 }
 
-/// A proven X read as the verifier parsed it from the transcript.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Exchange {
     pub operation: String,
@@ -132,8 +115,6 @@ pub struct Exchange {
     pub body: String,
 }
 
-/// An X job payload: `{"type":"x.read","exchanges":[Spec...],"max_attempts":n}`.
-/// Returns the pinned exchanges and how many proofs the session allows.
 pub fn validate_job(job: &Value) -> Result<(Vec<Spec>, usize)> {
     let job: Job = serde_json::from_value(job.clone()).context("invalid x.read job")?;
     if job.kind != "x.read" {
@@ -169,7 +150,7 @@ pub fn validate_job(job: &Value) -> Result<(Vec<Spec>, usize)> {
             if spec.variables.get("cursor").is_some() {
                 bail!(at("variables must not carry a cursor when cursor_from is set"));
             }
-            // The next page of the same read: only the cursor may differ.
+
             let source = &job.exchanges[k];
             let mut previous = source.variables.clone();
             previous.as_object_mut().map(|v| v.remove("cursor"));
@@ -198,8 +179,6 @@ fn integers_only(value: &Value) -> bool {
     }
 }
 
-/// Whether a proven read can fulfil an exchange, which takes HTTP 200 with a
-/// non-empty `data` object, and the next-page cursors in its response.
 pub fn outcome(e: &Exchange) -> (bool, Vec<String>) {
     if e.http_status != 200 {
         return (false, Vec::new());
@@ -211,14 +190,8 @@ pub fn outcome(e: &Exchange) -> (bool, Vec<String>) {
     (true, bottom_cursors(&value))
 }
 
-/// Which exchange of `job` a proven read fulfils or retries, given the
-/// exchanges already fulfilled as `(index, proven request, response cursors)`. An
-/// exchange is pending until a matching read fulfils it, and a paged exchange
-/// only once its source is fulfilled.
 pub fn assign(job: &[Spec], fulfilled: &[(usize, &Exchange, &[String])], got: &Exchange) -> Result<usize> {
-    // A looping pagination cursor or repeated requested read must not turn the
-    // same proven request into another unit of useful work. Response bytes are
-    // not identity: distinct pages may legitimately have identical bodies.
+
     if fulfilled.iter().any(|(_, e, _)| {
         e.operation == got.operation && e.query_id == got.query_id && e.variables == got.variables
             && e.features == got.features && e.field_toggles == got.field_toggles
@@ -249,8 +222,6 @@ pub fn assign(job: &[Spec], fulfilled: &[(usize, &Exchange, &[String])], got: &E
     bail!("{} {shown} matches no pending exchange", got.operation)
 }
 
-/// `assign` for a request that has no response yet: the pending exchange it
-/// would fulfil. The relay verifier authorizes nothing else.
 pub fn assign_request(job: &[Spec], fulfilled: &[(usize, &Exchange, &[String])], read: ReadRequest) -> Result<usize> {
     let ReadRequest { operation, query_id, variables, features, field_toggles } = read;
     assign(job, fulfilled, &Exchange { operation, query_id, variables, features, field_toggles, http_status: 0, body: String::new() })
@@ -270,10 +241,6 @@ fn matches(spec: &Spec, cursors: Option<&[String]>, got: &Exchange) -> bool {
     cursor.as_str().is_some_and(|c| cursors.iter().any(|known| known == c)) && variables == spec.variables
 }
 
-/// Values of X's `Bottom` timeline cursors in a response, where x-go finds
-/// them: the content of an entry of a timeline instruction, typed as
-/// `TimelineTimelineCursor`. Never text inside strings, and never cursors
-/// nested in modules or conversation threads.
 fn bottom_cursors(value: &Value) -> Vec<String> {
     fn walk(value: &Value, out: &mut Vec<String>) {
         match value {
@@ -314,7 +281,6 @@ pub fn check(server_name: &str, sent: &[u8], sent_hidden: &[Range<usize>], recei
     Ok(Exchange { operation: request.operation, query_id: request.query_id, variables: request.variables, features: request.features, field_toggles: request.field_toggles, http_status, body })
 }
 
-/// The read a request asks for, as `check` accepts it.
 pub struct ReadRequest {
     pub operation: String,
     pub query_id: String,
@@ -323,9 +289,6 @@ pub struct ReadRequest {
     pub field_toggles: Option<Value>,
 }
 
-/// The request half of `check`: `sent` is exactly one allowed GraphQL GET to
-/// x.com that hides nothing but the session cookie values and CSRF token.
-/// The relay verifier applies this before it authorizes a request.
 pub fn check_request(sent: &[u8], sent_hidden: &[Range<usize>]) -> Result<ReadRequest> {
     let head_end = find(sent, b"\r\n\r\n").context("no request header terminator")?;
     if sent.len() != head_end + 4 {
@@ -370,11 +333,6 @@ pub fn check_request(sent: &[u8], sent_hidden: &[Range<usize>]) -> Result<ReadRe
     Ok(ReadRequest { operation: operation.to_owned(), query_id: query_id.to_owned(), variables, features, field_toggles })
 }
 
-/// The header lines between `start` and the blank line at `head_end`, as
-/// lowercase names and values. Each must be a strict `name: value` line: no
-/// folding, no whitespace before the colon, and no control or non-ASCII bytes
-/// among the revealed value bytes, so no server can split or join lines
-/// differently. Hidden bytes are skipped; they read as zeros.
 fn header_lines<'a>(sent: &'a [u8], mut start: usize, head_end: usize, hidden: &[Range<usize>]) -> Result<Vec<(String, &'a [u8])>> {
     let is_hidden = |i: usize| hidden.iter().any(|r| r.contains(&i));
     let mut lines = Vec::new();
@@ -402,10 +360,6 @@ fn header_lines<'a>(sent: &'a [u8], mut start: usize, head_end: usize, hidden: &
     Ok(lines)
 }
 
-/// Byte ranges the supplier may hide: the values of the secret cookies and of
-/// the CSRF header, each within its length limit. On the supplier's side
-/// these are exactly the values; on the verifier's, where hidden bytes read
-/// as zeros, each value runs to the next revealed `; ` or the end of the line.
 pub fn secret_spans(sent: &[u8], head_end: usize) -> Result<Vec<Range<usize>>> {
     let (mut spans, mut seen) = (Vec::new(), Vec::new());
     let mut once = |name: &str| {
@@ -452,10 +406,6 @@ pub fn secret_spans(sent: &[u8], head_end: usize) -> Result<Vec<Range<usize>>> {
     Ok(spans)
 }
 
-/// The `variables`, `features` and `fieldToggles` of a GraphQL GET. The query
-/// must be in the form Go's url.Values.Encode writes, with each parameter at
-/// most once and JSON without duplicate keys or non-integer numbers, so the
-/// verifier and X cannot read it differently.
 fn query_params(query: &str) -> Result<(Value, Option<Value>, Option<Value>)> {
     if !query.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%&=+".contains(&b)) {
         bail!("query has characters outside form encoding");
@@ -499,8 +449,6 @@ fn form_decode(value: &str) -> Result<String> {
     Ok(String::from_utf8(out)?)
 }
 
-/// Parses JSON, rejecting duplicate object keys at any depth and numbers that
-/// are not 64-bit integers, which parsers can disagree about.
 fn strict_json(text: &str) -> Result<Value> {
     struct Strict;
     impl<'de> DeserializeSeed<'de> for Strict {
@@ -569,32 +517,58 @@ fn parse_head(received: &[u8]) -> Result<Head> {
     let head_end = find(received, b"\r\n\r\n").context("no response header terminator")?;
     let head = std::str::from_utf8(&received[..head_end]).context("response header is not UTF-8")?;
     let mut lines = head.split("\r\n");
-    let status: u16 = lines
-        .next()
-        .and_then(|l| l.strip_prefix("HTTP/1.1 "))
+    let status_line = lines.next().context("not an HTTP/1.1 response")?;
+    if status_line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        bail!("bare CR or LF in response status line");
+    }
+    let status: u16 = status_line
+        .strip_prefix("HTTP/1.1 ")
         .and_then(|l| l.get(..3))
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse().ok())
         .context("not an HTTP/1.1 response")?;
     let mut h = Head { status, body_start: head_end + 4, chunked: false, gzip: false, length: None };
+    let mut seen_te = false;
     for line in lines {
-        let Some((name, value)) = line.split_once(':') else { continue };
-        let value = value.trim().to_ascii_lowercase();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "transfer-encoding" => h.chunked = value == "chunked",
-            "content-encoding" => match value.as_str() {
+        if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+            bail!("bare CR or LF in response header");
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            bail!("malformed response header line");
+        };
+        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            bail!("invalid response header name");
+        }
+        let value_trimmed = value.trim();
+        let value_lower = value_trimmed.to_ascii_lowercase();
+        match name.to_ascii_lowercase().as_str() {
+            "transfer-encoding" => {
+                if seen_te || value_lower != "chunked" {
+                    bail!("unsupported or duplicate Transfer-Encoding");
+                }
+                seen_te = true;
+                h.chunked = true;
+            }
+            "content-encoding" => match value_lower.as_str() {
                 "gzip" => h.gzip = true,
                 "identity" => {}
                 other => bail!("unsupported content encoding {other}"),
             },
-            "content-length" => h.length = Some(value.parse::<usize>().context("bad content-length")?),
+            "content-length" => {
+                if h.length.is_some() || value_trimmed.is_empty() || !value_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    bail!("duplicate or malformed Content-Length");
+                }
+                h.length = Some(value_trimmed.parse::<usize>().context("bad content-length")?);
+            }
             _ => {}
         }
+    }
+    if h.chunked && h.length.is_some() {
+        bail!("conflicting Content-Length and Transfer-Encoding");
     }
     Ok(h)
 }
 
-/// Whether `received` already holds a whole response by its own framing. A
-/// response without chunking or a length is never complete.
 pub fn response_complete(received: &[u8]) -> bool {
     response_complete_limit(received, MAX_BODY)
 }
@@ -609,7 +583,6 @@ pub fn response_complete_limit(received: &[u8], max_body: usize) -> bool {
     }
 }
 
-/// Status and decoded body of a complete HTTP/1.1 response.
 pub fn response_body(received: &[u8]) -> Result<(u16, String)> {
     response_body_limit(received, MAX_BODY)
 }
@@ -622,7 +595,7 @@ pub fn response_body_limit(received: &[u8], max_body: usize) -> Result<(u16, Str
     } else if let Some(n) = h.length {
         rest.get(..n).context("response body is truncated")?.to_vec()
     } else {
-        // The prover ends the server stream itself, so an unframed body could be cut short.
+
         bail!("response has neither Content-Length nor chunked framing");
     };
     if h.gzip {
@@ -640,7 +613,14 @@ fn dechunk(mut data: &[u8], max_body: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let line_end = find(data, b"\r\n").context("truncated chunk size")?;
-        let size_text = std::str::from_utf8(&data[..line_end])?.split(';').next().unwrap_or("").trim();
+        let line = std::str::from_utf8(&data[..line_end])?;
+        if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+            bail!("bare CR or LF in chunk header");
+        }
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("bad chunk size");
+        }
         let size = usize::from_str_radix(size_text, 16).context("bad chunk size")?;
         data = &data[line_end + 2..];
         if size == 0 {
@@ -650,7 +630,10 @@ fn dechunk(mut data: &[u8], max_body: usize) -> Result<Vec<u8>> {
             return Ok(out);
         }
         out.extend_from_slice(data.get(..size).context("truncated chunk")?);
-        data = data.get(size + 2..).context("truncated chunk")?;
+        if data.get(size..size + 2) != Some(b"\r\n") {
+            bail!("missing CRLF after chunk body");
+        }
+        data = &data[size + 2..];
         if out.len() > max_body {
             bail!("response body is too large");
         }
@@ -672,7 +655,6 @@ mod tests {
 
     const FORM: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
-    /// A GraphQL GET encoded the way Go's url.Values.Encode does.
     fn get(operation: &str, variables: &Value, features: Option<&Value>) -> Vec<u8> {
         let enc = |v: &Value| percent_encoding::utf8_percent_encode(&v.to_string(), FORM).to_string().replace("%20", "+");
         let mut query = String::new();
@@ -683,7 +665,6 @@ mod tests {
         sent_with(&format!("GET /i/api/graphql/qid_1/{operation}?{query} HTTP/1.1"), "")
     }
 
-    /// The secret values as the prover hides them.
     fn hidden(sent: &[u8]) -> Vec<Range<usize>> {
         let text = String::from_utf8_lossy(sent);
         let at = |needle: &str, len: usize| {
@@ -693,7 +674,6 @@ mod tests {
         vec![at("X-Csrf-Token: ", 4), at("auth_token=", 6), at("ct0=", 4)]
     }
 
-    /// The verifier's view of `sent`: hidden bytes read as zeros.
     fn blank(sent: &[u8], hidden: &[Range<usize>]) -> Vec<u8> {
         let mut out = sent.to_vec();
         for r in hidden {
@@ -765,7 +745,6 @@ mod tests {
         validate_job(&json!({"type": "x.read", "exchanges": exchanges})).unwrap().0
     }
 
-    /// `assign` against exchanges already fulfilled by these responses.
     fn assign_after(specs: &[Spec], done: &[(usize, &Exchange)], got: &Exchange) -> Result<usize> {
         let cursors: Vec<(usize, &Exchange, Vec<String>)> = done.iter().filter(|(_, e)| outcome(e).0).map(|(i, e)| (*i, *e, outcome(e).1)).collect();
         let fulfilled: Vec<(usize, &Exchange, &[String])> = cursors.iter().map(|(i, e, c)| (*i, *e, c.as_slice())).collect();
@@ -838,7 +817,7 @@ mod tests {
         }
         assert!(check("twitter.com", &blank(&sent, &ok), &ok, &response, &[]).is_err(), "wrong server was accepted");
         assert!(check(HOST, &blank(&sent, &ok), &ok, &response, &[0..4]).is_err(), "hidden response was accepted");
-        // A second request hidden inside a secret value can't hide beyond that value's length limit.
+
         let smuggled = format!("{}\r\n\r\nGET /i/api/graphql/q/HomeTimeline?variables=%7B%7D HTTP/1.1\r\nHost: x.com", "a".repeat(40));
         let s = String::from_utf8_lossy(&sent).replace("auth_token=SECRET", &format!("auth_token={smuggled}")).into_bytes();
         let start = String::from_utf8_lossy(&s).find("auth_token=").unwrap() + 11;
@@ -901,7 +880,7 @@ mod tests {
         assert_eq!(validate_job(&json!({"type": "x.read", "exchanges": [toggles], "max_attempts": 1})).unwrap().1, 1);
         let many: Vec<Value> = (0..100).map(|i| spec("SearchTimeline", search(&format!("synthetic-{i}")))).collect();
         assert_eq!(validate_job(&json!({"type": "x.read", "exchanges": many})).unwrap().1, 200);
-        // A resumed first page may carry its own cursor; its next page drops it.
+
         let mut resumed = search("bitcoin");
         resumed["cursor"] = json!("C0");
         assert!(validate_job(&json!({"type": "x.read", "exchanges": [spec("SearchTimeline", resumed), paged("SearchTimeline", search("bitcoin"), 0)]})).is_ok());
@@ -953,7 +932,7 @@ mod tests {
         let specs = job(vec![spec("SearchTimeline", search("bitcoin")), spec("UserTweets", json!({"userId": "12", "count": 20}))]);
         let honest = exchange("SearchTimeline", search("bitcoin"));
         assert_eq!(assign_after(&specs, &[], &honest).unwrap(), 0);
-        // Order does not matter; each exchange is matched on its own terms.
+
         assert_eq!(assign_after(&specs, &[], &exchange("UserTweets", json!({"userId": "12", "count": 20}))).unwrap(), 1);
 
         let mut added = search("bitcoin");
@@ -1005,7 +984,7 @@ mod tests {
         }
         assert!(outcome(&Exchange { body: r#"{"data":{"x":1},"errors":[{"message":"partial"}]}"#.into(), ..ok.clone() }).0, "partial data must fulfil");
         assert!(assign_after(&specs, &[(0, &ok)], &ok).is_err(), "a duplicate of a fulfilled exchange was accepted");
-        // A second request for the same page cannot earn another fulfilled unit.
+
         let twice = json!({"type":"x.read","exchanges":[spec("Viewer", json!({})),spec("Viewer", json!({}))]});
         assert!(validate_job(&twice).is_err());
     }
@@ -1047,7 +1026,7 @@ mod tests {
         numeric["cursor"] = json!(1);
         assert!(assign_after(&specs, &done, &exchange("SearchTimeline", numeric)).is_err(), "non-string cursor was accepted");
         assert!(assign_after(&specs, &done, &exchange("SearchTimeline", with_cursor("ethereum", "C1"))).is_err(), "page 2 of another query was accepted");
-        // Page 3 follows page 2's recorded cursor.
+
         let done = [(0, &p1), (1, &page_2)];
         assert_eq!(assign_after(&specs, &done, &exchange("SearchTimeline", with_cursor("bitcoin", "C2"))).unwrap(), 2);
         assert!(assign_after(&specs, &done, &exchange("SearchTimeline", with_cursor("bitcoin", "C1"))).is_err(), "page 2 again was accepted");
@@ -1064,13 +1043,13 @@ mod tests {
         let mut variables = search("bitcoin");
         variables["cursor"] = json!("C1");
         let second = Exchange { body: first.body.clone(), ..exchange("SearchTimeline", variables) };
-        // Different request cursors are distinct work even if response bytes match.
+
         assert_eq!(assign_after(&specs, &[(0, &first)], &second).unwrap(), 1);
         let failed = Exchange { http_status: 429, ..second.clone() };
         assert_eq!(assign_after(&specs, &[(0, &first), (1, &failed)], &second).unwrap(), 1);
         let done = [(0, &first), (1, &second)];
         assert!(assign_after(&specs, &done, &second).is_err());
-        // A new response body cannot make the repeated request a new page.
+
         assert!(assign_after(&specs, &done, &Exchange { body: page("C2"), ..second.clone() }).is_err());
     }
 
@@ -1100,5 +1079,9 @@ mod tests {
         let sized = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
         assert!(response_complete(sized) && !response_complete(&sized[..sized.len() - 1]));
         assert!(!response_complete(b"HTTP/1.1 200 OK\r\n\r\n{}"));
+        assert!(response_body(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}").is_err());
+        assert!(response_body(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n").is_err());
+        assert!(response_body(b"HTTP/1.1 200 OK\r\nX-Test: a\nb: 1\r\nContent-Length: 2\r\n\r\n{}").is_err());
+        assert!(response_body(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n").is_err());
     }
 }

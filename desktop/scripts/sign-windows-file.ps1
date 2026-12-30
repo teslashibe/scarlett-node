@@ -60,7 +60,7 @@ function Assert-PreservedProviderResource([string]$Path, [string]$Root, [string]
     $metadata = [System.IO.File]::ReadAllText($manifest) | ConvertFrom-Json
     $release = $metadata.releaseSigning
     if ($metadata.schemaVersion -ne 1 -or $metadata.target -cne 'x86_64-pc-windows-msvc' -or
-        $metadata.codexVersion -cne '0.159.2' -or $metadata.claudeVersion -cne '2.1.286' -or
+        $metadata.claudeVersion -cne '2.1.286' -or
         $metadata.modelApiVersion -cne '0.1.32' -or
         $release.vendorBytesPreserved -ne $true -or
         ([string]$release.scheme -cne 'self-signed-stable' -and [string]$release.scheme -cne 'authenticode') -or
@@ -109,7 +109,7 @@ function Resolve-WindowsSigningTarget([string]$Path, $PreservedProvider = $null)
         throw 'Signing target escaped the prepared release'
     }
     $relative = $resolved.Substring($root.Length).Replace('\', '/')
-    if ($relative -match '^runtime/(codex|claude)/.+\.(exe|dll)$') {
+    if ($relative -match '^runtime/claude/.+\.(exe|dll)$') {
         Assert-PreservedProviderResource $resolved $root $relative
         if ($null -ne $PreservedProvider) { $PreservedProvider.Value = $true }
         return $resolved

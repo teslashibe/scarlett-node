@@ -15,7 +15,6 @@ import (
 	"testing"
 )
 
-// browserArgv is the live argv of the browser process (no --type=) in tree.
 func browserArgv(t *testing.T, m *Manager, tree []procInfo) []string {
 	t.Helper()
 	for _, p := range tree {
@@ -58,8 +57,6 @@ func browserArgv(t *testing.T, m *Manager, tree []procInfo) []string {
 	return nil
 }
 
-// ownBytes is one process's memory by the measure treeBytes sums (darwin RSS,
-// linux Pss).
 func ownBytes(pid int) uint64 {
 	table, err := processTable()
 	if err != nil {
@@ -73,8 +70,6 @@ func ownBytes(pid int) uint64 {
 	return 0
 }
 
-// checkSockets: no connected non-loopback socket and no UDP 5353 in the tree.
-// Unconnected wildcard UDP binds are counted and reported, not failed.
 func checkSockets(t *testing.T, tree []procInfo) {
 	t.Helper()
 	var bad []string
@@ -153,14 +148,13 @@ func linuxSockets(tree []procInfo) (bad []string, unconnected int) {
 					bad = append(bad, table+" connected non-loopback")
 				}
 			}
-			delete(inodes, "") // tables are per network namespace; one pass is enough
+			delete(inodes, "")
 		}
 		break
 	}
 	return bad, unconnected
 }
 
-// procAddr decodes /proc/net "HEXADDR:HEXPORT" (little-endian words).
 func procAddr(s string) netip.AddrPort {
 	host, port, ok := strings.Cut(s, ":")
 	if !ok {
@@ -191,8 +185,6 @@ func platformState(t *testing.T) platformSnapshot {
 	return platformSnapshot{front: strings.TrimSpace(string(out))}
 }
 
-// checkPlatform on macOS: every tree process LaunchServices knows is
-// BackgroundOnly, the front app is unchanged and the tree owns no window.
 func checkPlatform(t *testing.T, before platformSnapshot, h *helper, tree []procInfo) {
 	t.Helper()
 	if runtimeGOOS() != "darwin" {
@@ -249,8 +241,6 @@ func checkPlatform(t *testing.T, before platformSnapshot, h *helper, tree []proc
 	_ = h
 }
 
-// checkUnregistered: on macOS, LaunchServices keeps no record of the node's
-// Chrome for Testing (or its nested helper apps) once the helper stopped.
 func checkUnregistered(t *testing.T, state string) {
 	t.Helper()
 	if runtimeGOOS() != "darwin" {
@@ -265,9 +255,6 @@ func checkUnregistered(t *testing.T, state string) {
 	}
 }
 
-// handlerApps, on macOS: for each external scheme the fixture pages try,
-// the app LaunchServices would open and the process IDs it has now. A
-// launch shows up as a new process ID (checkNoHandlerApp).
 func handlerApps(t *testing.T) map[string][]string {
 	t.Helper()
 	if runtimeGOOS() != "darwin" {

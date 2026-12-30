@@ -47,10 +47,10 @@ func redditFixture(t *testing.T, request coordinator.RedditRequest) (config.Conf
 	if err := localfs.WriteAtomic(path, session, true); err != nil {
 		t.Fatal(err)
 	}
-	plan := redditPlan{Type: "reddit.read", MaxAttempts: 2, Exchanges: []redditSpec{{Operation: request.Operation, Host: "www.reddit.com", Target: redditInitialTarget(request)}}}
+	plan := redditPlan{Type: "reddit.read", ProofMode: "relay", ProofPolicy: redditRelayPolicy, MaxAttempts: 2, Exchanges: []redditSpec{{Operation: request.Operation, Host: "www.reddit.com", Target: redditInitialTarget(request)}}}
 	payload, _ := json.Marshal(plan)
 	raw, _ := json.Marshal(request)
-	c := config.Config{Profile: "standard", RedditSession: path, MaxInputBytes: 1024, InferenceTimeout: 10 * time.Second, XRelay: true}
+	c := config.Config{Profile: "standard", RedditSession: path, MaxInputBytes: 1024, InferenceTimeout: 10 * time.Second}
 	l := coordinator.Lease{Version: coordinator.Version, ServiceType: "reddit_read", JobID: "synthetic-reddit", SignedJobID: "synthetic-commitment", Profile: c.Profile, InputSHA256: SHA(string(raw)), Attempt: "1", Fence: "f1", LeaseDeadline: time.Now().Add(time.Minute), SettlementDeadline: time.Now().Add(time.Minute), VerifierToken: strings.Repeat("ab", 32), RedditRequest: &request, RedditPayload: payload}
 	return c, l, plan
 }
@@ -131,7 +131,7 @@ func TestRedditWireFixture(t *testing.T) {
 func TestRedditScarlett347LegacyPlan(t *testing.T) {
 	request := coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 25}
 	c, l, _ := redditFixture(t, request)
-	l.RedditPayload = json.RawMessage(`{"type":"reddit.read","exchanges":[{"operation":"Search","query_id":"search","variables":{"query":"bitcoin","limit":25},"features":{"raw_json":true}}],"max_attempts":1}`)
+	l.RedditPayload = json.RawMessage(`{"type":"reddit.read","proof_mode":"relay","proof_policy":"reddit-relay-v1","exchanges":[{"operation":"Search","query_id":"search","variables":{"query":"bitcoin","limit":25},"features":{"raw_json":true}}],"max_attempts":1}`)
 	if got := ProofSampleLimit(c, l); got != 2 {
 		t.Fatal("legacy plan did not reserve its derived HTML attempt", got)
 	}
@@ -190,7 +190,7 @@ func TestRedditHTMLFallbackAndDoubleRefusal(t *testing.T) {
 		{Operation: "post_comments", PostID: "abc", Sort: "old", Limit: 2, Depth: 4},
 	} {
 		t.Run(request.Operation, func(t *testing.T) {
-			// 1. JSON 403 falls back to HTML (including 301 canonical permalink redirect on post/comments).
+
 			c, l, plan := redditFixture(t, request)
 			plan.MaxAttempts = 3
 			l.RedditPayload, _ = json.Marshal(plan)
@@ -222,7 +222,6 @@ func TestRedditHTMLFallbackAndDoubleRefusal(t *testing.T) {
 				t.Fatal("HTML fallback failed", code, calls.Load(), "want", wantCalls)
 			}
 
-			// 2. Refusal on both JSON and HTML stops cleanly without extra requests.
 			calls.Store(0)
 			proof = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				if calls.Add(1) > 2 {
@@ -238,7 +237,7 @@ func TestRedditHTMLFallbackAndDoubleRefusal(t *testing.T) {
 }
 
 func TestReddit502RetryAndCursorTermination(t *testing.T) {
-	// 1. Transient 502 auto-retries and succeeds within the plan's attempt budget.
+
 	c, l, plan := redditFixture(t, coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 2})
 	plan.MaxAttempts = 3
 	l.RedditPayload, _ = json.Marshal(plan)
@@ -253,7 +252,6 @@ func TestReddit502RetryAndCursorTermination(t *testing.T) {
 		t.Fatal("502 auto-retry failed", code, calls.Load())
 	}
 
-	// 2. Persistent 5xx stops at max_attempts as reddit_request_failed, never invalid_lease.
 	calls.Store(0)
 	proof = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
@@ -340,7 +338,22 @@ func TestRedditRejectedPlansNeverReachTransport(t *testing.T) {
 			l.RedditPayload, _ = json.Marshal(p)
 		},
 		"legacy variables changed": func(l *coordinator.Lease) {
-			l.RedditPayload = json.RawMessage(`{"type":"reddit.read","exchanges":[{"operation":"Search","query_id":"search","variables":{"query":"other","limit":25},"features":{"raw_json":true}}],"max_attempts":1}`)
+			l.RedditPayload = json.RawMessage(`{"type":"reddit.read","proof_mode":"relay","proof_policy":"reddit-relay-v1","exchanges":[{"operation":"Search","query_id":"search","variables":{"query":"other","limit":25},"features":{"raw_json":true}}],"max_attempts":1}`)
+		},
+		"missing proof mode": func(l *coordinator.Lease) {
+			p := plan
+			p.ProofMode = ""
+			l.RedditPayload, _ = json.Marshal(p)
+		},
+		"retired mpc proof mode": func(l *coordinator.Lease) {
+			p := plan
+			p.ProofMode = "mpc"
+			l.RedditPayload, _ = json.Marshal(p)
+		},
+		"wrong proof policy": func(l *coordinator.Lease) {
+			p := plan
+			p.ProofPolicy = "x-relay-v1"
+			l.RedditPayload, _ = json.Marshal(p)
 		},
 		"X mixed in": func(l *coordinator.Lease) { l.XPayload = json.RawMessage(`{}`) },
 		"expired":    func(l *coordinator.Lease) { l.LeaseDeadline = time.Now().Add(-time.Second) },
@@ -385,33 +398,33 @@ func TestRedditProviderFailureClassification(t *testing.T) {
 }
 
 func TestRedditRelayAndStickyProxy(t *testing.T) {
+	ResetRelayHaltForTests()
+	t.Cleanup(ResetRelayHaltForTests)
 	request := coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 25}
-	c, l, plan := redditFixture(t, request)
+	c, l, _ := redditFixture(t, request)
 	session, _, err := readRedditSession(c.RedditSession)
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, _, err := (Reddit{Config: c}).transport(session, l.VerifierToken, true)
+	transport, _, err := (Reddit{Config: c}).transport(session, l.VerifierToken)
 	if err != nil {
 		t.Fatal(err)
 	}
 	proof := transport.(RedditTransport)
-	if !proof.Relay || proof.Proxy == nil || proof.Proxy.Scheme != "socks5" || proof.Proxy.Host != "p.webshare.io" || proof.Proxy.Port != 1080 || proof.Proxy.Authorization == "" {
+	if proof.Proxy == nil || proof.Proxy.Scheme != "socks5" || proof.Proxy.Host != "p.webshare.io" || proof.Proxy.Port != 1080 || proof.Proxy.Authorization == "" {
 		t.Fatal("sticky Reddit relay transport lost its proxy", proof)
 	}
-	plan.ProofMode, plan.ProofPolicy = "relay", redditRelayPolicy
-	l.RedditPayload, _ = json.Marshal(plan)
 	var calls atomic.Int32
 	fake := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		return redditSuccess(request, req), nil
 	})
 	if code := redditRun(c, l, fake); code != "" || calls.Load() != 1 {
-		t.Fatal("opted-in Reddit relay failed", code, calls.Load())
+		t.Fatal("Reddit relay failed", code, calls.Load())
 	}
-	c.XRelay = false
+	HaltRelay("synthetic misuse")
 	if code := redditRun(c, l, fake); code != "invalid_lease" || calls.Load() != 1 {
-		t.Fatal("relay ran without operator opt-in", code, calls.Load())
+		t.Fatal("relay ran while halted", code, calls.Load())
 	}
 }
 
@@ -600,7 +613,7 @@ func TestRedditHTMLFallbackAndProxy502Classification(t *testing.T) {
 
 	t.Run("proxy_502_exhausted_reports_reddit_request_failed_without_spending_verifier_budget", func(t *testing.T) {
 		request := coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 25}
-		c, l, _ := redditFixture(t, request) // MaxAttempts == 2, yet pre-verifier proxy 502 gets all 3 retries
+		c, l, _ := redditFixture(t, request)
 		var calls atomic.Int32
 		proof := roundTripFunc(func(*http.Request) (*http.Response, error) {
 			calls.Add(1)

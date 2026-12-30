@@ -1,8 +1,7 @@
-//! Fixed native CLI delegation. Raw provider/CLI output never crosses the UI boundary.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -15,19 +14,12 @@ use tokio::{
 
 const COORDINATOR: &str = "https://network.scarlett.ai";
 const VERIFIER: &str = "verifier.scarlett.ai:7047";
-const CLI_VERSION: &str = "codex-cli 0.159.2";
 const OUTPUT_LIMIT: usize = 65536;
-// X writes verify the new session and any unknown legacy identities under one
-// 30-second CLI budget. Leave time for private storage and the acknowledgement.
+
 const X_ACCOUNT_WRITE_TIMEOUT: u64 = 45;
-/// The node's durable keyed-relay halt marker (worker.RelayHaltFile). It exists
-/// from the moment the node catches its verifier misusing an X session until
-/// `scarlett-node relay-resume` removes it. A node from 0.1.20 on also removes
-/// one written by 0.1.19 or earlier when it starts: those never proved misuse.
+
 const RELAY_HALT_FILE: &str = "relay-halt";
-/// The text 0.1.19 and earlier wrote in every relay-halt marker
-/// (worker.legacyRelayMisuseMarker). The node no longer halts on it, so the
-/// app shows no halt for it either, even before the node has removed it.
+
 const LEGACY_RELAY_HALT: &str = "verifier misused this node's X session";
 
 #[derive(Clone)]
@@ -93,7 +85,7 @@ impl Endpoints {
                 return Err(Error::InvalidInput);
             }
             out.verifier = raw.into();
-            // Local verifier still needs an explicitly trusted TLS CA; no plaintext flag.
+
             let ca = ca.ok_or(Error::InvalidInput)?;
             if !ca.is_absolute() || !regular(ca) {
                 return Err(Error::InvalidInput);
@@ -115,10 +107,8 @@ pub enum Error {
     InvalidInput,
     RuntimeUnavailable,
     AccountsUnavailable,
-    AccountLimit,
     DuplicateAccount,
     IdentityMismatch,
-    CliUnavailable,
     CommandFailed,
     CommandTimeout,
     AlreadyRunning,
@@ -220,25 +210,13 @@ pub struct Snapshot {
     pub runtime_available: bool,
     pub accounts_available: bool,
     pub helper_available: bool,
-    pub codex_login_available: bool,
     pub paired: bool,
     pub supervised: bool,
-    pub login_pending: bool,
-    pub login_error: Option<Error>,
     pub observation: Option<Value>,
     pub accounts: Vec<Account>,
-    /// Whether the saved relay halt is still on disk. With the status's
-    /// `relay_halted`, this tells a pending resume (marker gone, node not yet
-    /// caught up) from a halt nobody has resumed.
     pub relay_halt_marker: bool,
-    /// The saved "Serve web pages" setting. Web needs no provider account, so
-    /// with it on the node may start with none.
     pub web_enabled: bool,
-    /// The running node was started with the other web setting; it changes
-    /// on the next Stop and Start.
     pub web_restart_pending: bool,
-    /// Whether a node this app starts with web runs the hidden browser tier,
-    /// so a stopped node's dashboard can say so.
     pub web_browser: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -321,10 +299,7 @@ struct RedditLoginSlot {
     in_flight: bool,
     child: Option<XLogin>,
 }
-/// Clears a parked Reddit sign-in whose helper has exited, killed or crashed.
-/// Its reddit-login.lock went with the process, so the slot must not go on
-/// holding updates and later sign-ins. An in-flight slot is left alone: its
-/// exchange owns the child and clears the slot when the read fails.
+
 fn reap_exited_reddit_login(slot: &mut Option<RedditLoginSlot>) {
     let exited = slot.as_mut().is_some_and(|s| {
         !s.in_flight
@@ -431,16 +406,6 @@ fn x_login_projection(raw: &[u8]) -> Result<XLoginStatus> {
     }
     Ok(result)
 }
-struct Login {
-    child: Child,
-    id: String,
-    concurrency: u8,
-    home: PathBuf,
-    started: Instant,
-}
-/// A line the app writes on the supervised node's owner pipe: the device is
-/// about to sleep, or has woken. The node ignores lines it does not know;
-/// only the pipe's EOF asks it to drain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnerCommand {
     Sleep,
@@ -454,21 +419,14 @@ impl OwnerCommand {
         }
     }
 }
-/// The longest an owner line may take to reach the node.
 const OWNER_LINE_TIMEOUT: Duration = Duration::from_millis(250);
 pub struct Node {
     pub state: PathBuf,
     endpoints: Endpoints,
     binary: PathBuf,
     helper: PathBuf,
-    codex_binary: PathBuf,
     running: Mutex<Option<Child>>,
-    /// The supervised node's owner pipe, its stdin. It is kept apart from
-    /// the child so a sleep or wake line never waits behind a stop that is
-    /// waiting for accepted work. Its EOF asks the node to drain.
     owner: Mutex<Option<ChildStdin>>,
-    login: Mutex<Option<Login>>,
-    login_error: Mutex<Option<Error>>,
     mutation: Mutex<()>,
     x_login: Mutex<Option<XLogin>>,
     x_login_cancel: Notify,
@@ -479,31 +437,22 @@ pub struct Node {
     x_concurrency: std::sync::atomic::AtomicU8,
     x_login_resources: PathBuf,
     x_login_browser: Option<PathBuf>,
-    /// Serve web pages as well: the saved device setting, on by default. Like
-    /// X concurrency it applies to the next child process.
+
     web: AtomicBool,
-    /// The web setting the supervised child was started with.
+
     web_running: AtomicBool,
-    /// Web pages at once for the next child: 0 is Auto, the node's adaptive
-    /// limit.
+
     web_concurrency: std::sync::atomic::AtomicU8,
-    /// Browser pages at once for the next child: 0 is Auto, the node's own
-    /// choice from its memory.
+
     web_browser_concurrency: std::sync::atomic::AtomicU8,
-    /// An explicit SCARLETT_WEB_BROWSER ("on" or "off") from the same trusted
-    /// environment, passed on only with web. Unset, the node's platform
-    /// default applies (on for macOS, off for Windows in this release).
+
     web_browser: Option<&'static str>,
-    /// Where the supervised node's stderr goes (see node_log). Without it, or
-    /// when it cannot be opened privately, stderr is discarded as before.
+
     log_dir: Option<PathBuf>,
-    /// Keeps the running node's log bounded; replaced on each start.
+
     log_bound: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// SCARLETT_WEB_CONCURRENCY for a Web pages at once setting. Auto (0) asks
-/// the node for its adaptive limit, which starts at 4 and moves between 2 and
-/// 16 with how its pages go; a number is a fixed limit.
 fn web_concurrency_env(setting: u8) -> String {
     if setting == 0 {
         "auto".into()
@@ -512,11 +461,6 @@ fn web_concurrency_env(setting: u8) -> String {
     }
 }
 
-/// SCARLETT_WEB_BROWSER_CONCURRENCY for a Browser pages at once setting and
-/// the Web pages at once setting beside it. Auto (0) passes nothing, so the
-/// node picks 1 or 2 from its memory. A number is passed on, at most a fixed
-/// web limit: the node refuses to start with more browser pages than web
-/// pages (internal/config). Auto web's ceiling, 16, is above every choice.
 fn web_browser_concurrency_env(browser: u8, web: u8) -> Option<String> {
     match (browser, web) {
         (0, _) => None,
@@ -589,7 +533,7 @@ pub fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
-/// One X cookie value as the node's session validation accepts it.
+
 fn x_cookie(v: &str, max: usize) -> bool {
     !v.is_empty()
         && v.len() <= max
@@ -615,7 +559,7 @@ fn reddit_session_input(session: &str) -> Result<Vec<u8>> {
     Ok(session.as_bytes().to_vec())
 }
 fn valid_selection(service: &str, id: &str, concurrency: u8) -> Result<()> {
-    if (service != "codex" && service != "x_read" && service != "reddit_read")
+    if (service != "x_read" && service != "reddit_read")
         || !valid_id(id)
         || !(1..=32).contains(&concurrency)
     {
@@ -623,84 +567,7 @@ fn valid_selection(service: &str, id: &str, concurrency: u8) -> Result<()> {
     }
     Ok(())
 }
-/// Codex and X each accept 32 accounts; Reddit accepts 100 accounts.
-const MAX_ACCOUNT_RECORDS: usize = 164;
-/// Codex accounts the desktop app-owned login flow accepts separately.
-const MAX_CODEX_ACCOUNTS: usize = 8;
-const CODEX_PROFILE_NAMES: u32 = 10_000;
-// Reserve a new app-owned profile atomically, including after cancelled logins.
-// Existing directories, files and links must never be reused for another login.
-fn new_codex_profile(
-    profiles: &Path,
-    accounts: &[Account],
-    helper: &Path,
-    names: u32,
-) -> Result<(String, PathBuf)> {
-    if accounts.iter().filter(|a| a.service == "codex").count() >= MAX_CODEX_ACCOUNTS {
-        return Err(Error::AccountLimit);
-    }
-    for number in 1..=names {
-        let id = format!("codex-{number}");
-        if accounts.iter().any(|a| a.service == "codex" && a.id == id) {
-            continue;
-        }
-        let home = profiles.join(&id);
-        if reserve_private_dir(&home, helper)? {
-            return Ok((id, home));
-        }
-    }
-    Err(Error::AccountLimit)
-}
-/// Exclusively creates one new private directory. `Ok(false)` means the name is
-/// already held by any entry, including a file, a link or an older directory.
-fn reserve_private_dir(path: &Path, helper: &Path) -> Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let _ = helper;
-        match std::fs::DirBuilder::new()
-            .recursive(false)
-            .mode(0o700)
-            .create(path)
-        {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(_) => Err(Error::PrivateStorageUnavailable),
-        }
-    }
-    #[cfg(windows)]
-    {
-        // std::fs::DirBuilder calls CreateDirectoryW(path, NULL): the directory
-        // only inherits ACEs and the node's private-dir check rejects it. The
-        // node helper applies its protected DACL in the create itself.
-        if std::fs::symlink_metadata(path).is_ok() {
-            // Cheap skip only; the helper's exclusive create stays authoritative.
-            return Ok(false);
-        }
-        let response = private_helper(helper, "private-dir-new", path)?;
-        match response.get("status").and_then(Value::as_str) {
-            Some("created") => Ok(true),
-            Some("exists") => Ok(false),
-            _ => Err(Error::PrivateStorageUnavailable),
-        }
-    }
-}
-// The node renews only Codex profiles directly under this root: the app's own
-// completed logins. The node and the local API never run together, so the node
-// is the only writer while it renews. The node rejects a root that is not a clean
-// absolute path; such a state path leaves renewal off rather than stopping it.
-fn managed_codex_root(state: &Path) -> Option<PathBuf> {
-    let root = state.join("codex-logins");
-    let normal: PathBuf = root.components().collect();
-    let text = root.to_str()?;
-    (root.is_absolute()
-        && normal.as_os_str() == root.as_os_str()
-        && !root
-            .components()
-            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-        && !text.contains(['\0', '\r', '\n']))
-    .then_some(root)
-}
+const MAX_ACCOUNT_RECORDS: usize = 132;
 #[cfg(unix)]
 fn private_dir(path: &Path) -> Result<()> {
     {
@@ -738,8 +605,7 @@ pub(crate) fn private_dir_with_helper(path: &Path, helper: &Path) -> Result<()> 
         Ok(())
     }
 }
-/// The largest reply `private_helper` reads. The longest is the device
-/// preferences (185 bytes with every field at its widest, newline included).
+
 pub(crate) const PRIVATE_HELPER_REPLY_LIMIT: usize = 256;
 pub(crate) fn private_helper(binary: &Path, action: &str, path: &Path) -> Result<Value> {
     if !path.is_absolute() || !regular(binary) {
@@ -800,7 +666,7 @@ pub(crate) fn private_helper(binary: &Path, action: &str, path: &Path) -> Result
 pub(crate) fn regular(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
 }
-/// The node's fixed `{"status":"updated"}` acknowledgement of an account write.
+
 fn updated(raw: &[u8]) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -857,9 +723,9 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
         "state",
         "updated_at",
         "last_heartbeat_at",
-        // When the coordinator last answered a heartbeat.
+
         "last_heartbeat_ok_at",
-        // Read only when dispatch_health lacks it.
+
         "missed_streak",
         "in_flight",
         "unresolved_attempts",
@@ -956,9 +822,7 @@ fn observation_projection(raw: &[u8]) -> Result<Value> {
     }
     Ok(Value::Object(out))
 }
-/// The coordinator's dispatch health for this node, from its last heartbeat
-/// reply: offers it missed in a row and, while the coordinator sends it fewer
-/// jobs, until when (RFC 3339, null when it does not).
+
 fn dispatch_health(value: &Value) -> Option<Value> {
     let source = value.as_object()?;
     let mut out = serde_json::Map::new();
@@ -980,20 +844,18 @@ fn dispatch_health(value: &Value) -> Option<Value> {
     }
     Some(Value::Object(out))
 }
-/// Proof modes a service advertises, reduced to the ones this app can name.
-/// Absent means MPC-TLS only, as for every node before the field existed.
 fn proof_modes(value: &Value) -> Option<Value> {
     let modes = value
         .as_array()?
         .iter()
         .take(8)
         .filter_map(Value::as_str)
-        .filter(|mode| matches!(*mode, "mpc" | "relay"))
+        .filter(|mode| *mode == "relay")
         .map(|mode| Value::String(mode.into()))
         .collect::<Vec<_>>();
     Some(Value::Array(modes))
 }
-/// Only the two documented values of SCARLETT_WEB_BROWSER are passed on.
+
 fn web_browser_setting(value: Option<&str>) -> Option<&'static str> {
     match value {
         Some("on") => Some("on"),
@@ -1001,13 +863,11 @@ fn web_browser_setting(value: Option<&str>) -> Option<&'static str> {
         _ => None,
     }
 }
-/// The browser tier a node this app starts with web runs with. The child's
-/// environment is cleared, so this is the setting passed on, else the node's
-/// platform default (internal/config WebBrowserDefault: off on Windows).
+
 fn web_browser_on(setting: Option<&str>) -> bool {
     setting.map_or(!cfg!(windows), |value| value == "on")
 }
-/// The web entry's browser tier readiness, reduced to its known scalar fields.
+
 fn browser_health(value: &Value) -> Option<Value> {
     let source = value.as_object()?;
     let mut out = serde_json::Map::new();
@@ -1020,7 +880,7 @@ fn browser_health(value: &Value) -> Option<Value> {
     }
     Some(Value::Object(out))
 }
-// This override comes only from trusted local process configuration.
+
 fn browser_override(path: Option<&Path>) -> Result<Option<PathBuf>> {
     match path {
         None => Ok(None),
@@ -1030,20 +890,13 @@ fn browser_override(path: Option<&Path>) -> Result<Option<PathBuf>> {
 }
 impl Node {
     pub fn new(state: PathBuf, binary: PathBuf, helper: PathBuf) -> Self {
-        let codex_binary = binary
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(if cfg!(windows) { "codex.exe" } else { "codex" });
         Self {
             state,
             endpoints: Endpoints::default(),
             binary,
             helper,
-            codex_binary,
             running: Mutex::new(None),
             owner: Mutex::new(None),
-            login: Mutex::new(None),
-            login_error: Mutex::new(None),
             mutation: Mutex::new(()),
             x_login: Mutex::new(None),
             x_login_cancel: Notify::new(),
@@ -1071,11 +924,6 @@ impl Node {
     }
     pub fn with_provider_runtime(mut self, resource_root: &Path) -> Self {
         self.x_login_resources = resource_root.join("runtime");
-        self.codex_binary = resource_root
-            .join("runtime")
-            .join("codex")
-            .join("bin")
-            .join(if cfg!(windows) { "codex.exe" } else { "codex" });
         self
     }
     pub fn from_environment(state: PathBuf, binary: PathBuf, helper: PathBuf) -> Result<Self> {
@@ -1098,8 +946,7 @@ impl Node {
         )?;
         Ok(node)
     }
-    /// Device setting for the next child process. A running node keeps its
-    /// accepted account leases and is never restarted by a preferences write.
+
     pub fn set_x_concurrency(&self, concurrency: u8) -> Result<()> {
         if !(1..=crate::preferences::MAX_X_CONCURRENCY).contains(&concurrency) {
             return Err(Error::InvalidInput);
@@ -1107,13 +954,11 @@ impl Node {
         self.x_concurrency.store(concurrency, Ordering::SeqCst);
         Ok(())
     }
-    /// Device setting for the next child process. A running node keeps
-    /// serving as it was started until the operator stops and starts it.
+
     pub fn set_web(&self, enabled: bool) {
         self.web.store(enabled, Ordering::SeqCst);
     }
-    /// Web pages at once for the next child process: 0 is Auto. Like X
-    /// concurrency, a running node keeps the value it was started with.
+
     pub fn set_web_concurrency(&self, concurrency: u8) -> Result<()> {
         if concurrency > crate::preferences::MAX_WEB_CONCURRENCY {
             return Err(Error::InvalidInput);
@@ -1121,8 +966,7 @@ impl Node {
         self.web_concurrency.store(concurrency, Ordering::SeqCst);
         Ok(())
     }
-    /// Browser pages at once for the next child process: 0 is Auto. Like Web
-    /// pages at once, a running node keeps the value it was started with.
+
     pub fn set_web_browser_concurrency(&self, concurrency: u8) -> Result<()> {
         if concurrency > crate::preferences::MAX_WEB_BROWSER_CONCURRENCY {
             return Err(Error::InvalidInput);
@@ -1183,9 +1027,9 @@ impl Node {
             .env(
                 "SCARLETT_SERVICES",
                 if web {
-                    "codex,x_read,reddit_read,web"
+                    "x_read,reddit_read,web"
                 } else {
-                    "codex,x_read,reddit_read"
+                    "x_read,reddit_read"
                 },
             )
             .env(
@@ -1199,10 +1043,6 @@ impl Node {
             .env("SCARLETT_X_ACCOUNT_CONCURRENCY", "1")
             .env("SCARLETT_PROFILE", "standard")
             .env("SCARLETT_PROVER", &self.helper)
-            .env(
-                "SCARLETT_CODEX_HOME",
-                self.state.join("unused-legacy-codex"),
-            )
             .env(
                 "SCARLETT_X_SESSION",
                 self.state.join("unused-legacy-x.json"),
@@ -1223,7 +1063,7 @@ impl Node {
             if let Some(browser) = self.web_browser {
                 cmd.env("SCARLETT_WEB_BROWSER", browser);
             }
-            // Only a node whose browser runs is told how many pages it renders.
+
             if web_browser_on(self.web_browser)
                 && let Some(pages) = web_browser_concurrency_env(
                     self.web_browser_concurrency.load(Ordering::SeqCst),
@@ -1233,17 +1073,13 @@ impl Node {
                 cmd.env("SCARLETT_WEB_BROWSER_CONCURRENCY", pages);
             }
         }
-        if let Some(root) = managed_codex_root(&self.state) {
-            cmd.env("SCARLETT_CODEX_MANAGED_ROOT", root);
-        }
         if let Some(ca) = &self.endpoints.verifier_ca {
             cmd.env("SCARLETT_VERIFIER_CA_FILE", ca);
         }
         if let Some(ca) = &self.endpoints.coordinator_ca {
             cmd.env("SCARLETT_COORDINATOR_CA_FILE", ca);
         }
-        // Updater rehearsals: honoured only by debug apps, and only by a node
-        // built with the rehearsal tag (never a release).
+
         if cfg!(debug_assertions) {
             for name in [
                 "SCARLETT_SIGNING_REHEARSAL",
@@ -1256,7 +1092,7 @@ impl Node {
         }
         Ok(cmd)
     }
-    /// One bounded helper call for the updater.
+
     pub(crate) async fn helper_call(
         &self,
         args: &[&str],
@@ -1266,17 +1102,12 @@ impl Node {
     ) -> Result<Vec<u8>> {
         self.call_bounded(args, input, seconds, limit).await
     }
-    /// The bundled node binary, which the updater copies to run its guard.
+
     pub(crate) fn binary(&self) -> &Path {
         &self.binary
     }
-    /// A provider login is in progress; an update waits for it. That covers
-    /// Reddit's password and batch sign-ins, which hold the Reddit slot while
-    /// parked as well as in flight. Each lock is released before the next.
+
     pub(crate) async fn login_in_progress(&self) -> bool {
-        if self.login.lock().await.is_some() {
-            return true;
-        }
         if self.x_login.lock().await.is_some() {
             return true;
         }
@@ -1284,7 +1115,7 @@ impl Node {
         reap_exited_reddit_login(&mut slot);
         slot.is_some()
     }
-    /// Whether the operator's pause (the node's drain marker) is set.
+
     pub(crate) fn drain_marker(&self) -> bool {
         regular(&self.state.join("drain"))
     }
@@ -1344,7 +1175,7 @@ impl Node {
         })
         .await
         .map_err(|_| Error::CommandTimeout)?;
-        // kill_on_drop also covers timeout, malformed output and early pipe errors.
+
         result
     }
     pub async fn diagnostics(&self) -> crate::diagnostics::Diagnostics {
@@ -1385,7 +1216,7 @@ impl Node {
         if regular(&self.state.join("identity.json")) {
             return Err(Error::CommandFailed);
         }
-        // One invocation only. A timeout is ambiguous; never retry automatically.
+
         self.call(&["pair"], Some(format!("{code}\n").into_bytes()), 15)
             .await?;
         Ok(())
@@ -1434,7 +1265,7 @@ impl Node {
         .await?;
         Ok(())
     }
-    /// One app-owned private pipe keeps the browser operation alive across UI submissions.
+
     pub async fn start_x_login(
         &self,
         id: String,
@@ -1546,7 +1377,7 @@ impl Node {
     }
     async fn close_x_login(login: &mut Option<XLogin>) {
         if let Some(mut pending) = login.take() {
-            // EOF tells the helper to cancel and dispose the browser hold first.
+
             drop(pending.child.stdin.take());
             if tokio::time::timeout(Duration::from_secs(15), pending.child.wait())
                 .await
@@ -1917,7 +1748,7 @@ impl Node {
         let raw = self.call(&args, None, X_ACCOUNT_WRITE_TIMEOUT).await?;
         updated(&raw)
     }
-    /// A re-import only targets an X account the node already has.
+
     async fn registered_x(&self, id: &str) -> Result<()> {
         valid_selection("x_read", id, 1)?;
         if !self
@@ -1930,8 +1761,7 @@ impl Node {
         }
         Ok(())
     }
-    /// Re-import for an X account whose session X expired or revoked: the same
-    /// local ID keeps its concurrency and only its saved session is replaced.
+
     pub async fn reconnect_x(&self, id: String, auth_token: String, ct0: String) -> Result<()> {
         let _guard = self.mutation.lock().await;
         if !x_cookie(&auth_token, 64) || !x_cookie(&ct0, 160) {
@@ -1983,11 +1813,7 @@ impl Node {
             .await?;
         updated(&raw)
     }
-    /// Clears a saved keyed-relay halt with the bundled node's `relay-resume`,
-    /// which only removes `<state>/relay-halt` and syncs the directory. It is
-    /// safe while the supervised node runs, so this never drains, stops or
-    /// restarts it: that would drop every warm X client and interrupt accepted
-    /// work. A running node keeps relay paused until it picks the change up.
+
     pub async fn resume_relay(&self) -> Result<()> {
         self.call(&["relay-resume"], None, 5).await?;
         if self.relay_halt_marker() {
@@ -1999,7 +1825,7 @@ impl Node {
         let path = self.state.join(RELAY_HALT_FILE);
         match std::fs::symlink_metadata(&path) {
             Err(_) => false,
-            // Only a small regular file is read; anything else is a halt.
+
             Ok(meta) if meta.is_file() && meta.len() <= 4096 => {
                 std::fs::read(&path).map_or(true, |raw| {
                     std::str::from_utf8(&raw).map_or(true, |text| text.trim() != LEGACY_RELAY_HALT)
@@ -2011,8 +1837,7 @@ impl Node {
     pub async fn remove(&self, service: String, id: String) -> Result<()> {
         let _guard = self.mutation.lock().await;
         valid_selection(&service, &id, 1)?;
-        // Removal is idempotent from the desktop's point of view. An earlier
-        // timed-out command may already have committed the registration change.
+
         if !self
             .accounts()
             .await?
@@ -2038,8 +1863,7 @@ impl Node {
                 Ok(())
             }
             Err(Error::CommandTimeout) => {
-                // Never repeat an ambiguous mutation. Read the registry through
-                // the same bounded command to establish whether it committed.
+
                 match self.accounts().await {
                     Ok(accounts)
                         if !accounts.iter().any(|a| a.service == service && a.id == id) =>
@@ -2067,14 +1891,13 @@ impl Node {
         if !regular(&self.helper) {
             return Err(Error::RuntimeUnavailable);
         }
-        // Web serves pages without any provider account.
+
         let web = self.web.load(Ordering::SeqCst);
         if self.accounts().await?.is_empty() && !web {
             return Err(Error::AccountsUnavailable);
         }
         let mut cmd = self.command_with_web(&["desktop", "run"], web)?;
-        // The node's stderr goes to its private local log; a log that cannot
-        // be opened never stops the node from starting.
+
         let log = self
             .log_dir
             .as_deref()
@@ -2099,7 +1922,7 @@ impl Node {
         self.stop_log_bound(bound);
         Ok(())
     }
-    /// Ends the previous node's log rotation, starting `next` in its place.
+
     fn stop_log_bound(&self, next: Option<tokio::task::JoinHandle<()>>) {
         let mut bound = self.log_bound.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(previous) = std::mem::replace(&mut *bound, next) {
@@ -2123,7 +1946,6 @@ impl Node {
     }
     pub async fn stop(&self) -> Result<()> {
         let _guard = self.mutation.lock().await;
-        self.cancel_login().await?;
         self.cancel_x_login().await?;
         let mut running = self.running.lock().await;
         if let Some(child) = running.as_mut() {
@@ -2137,11 +1959,10 @@ impl Node {
                 self.stop_log_bound(None);
                 return Ok(());
             }
-            // EOF stops admission and drains accepted jobs in runWithOwner.
-            // Only Pause should create a persistent marker across launches.
+
             drop(self.owner.lock().await.take());
             {
-                // Node gives accepted work up to two minutes, within its lease.
+
                 match tokio::time::timeout(Duration::from_secs(125), child.wait()).await {
                     Ok(result) => {
                         result.map_err(|_| Error::CommandFailed)?;
@@ -2166,8 +1987,7 @@ impl Node {
         }
         Ok(())
     }
-    /// Writes one owner command to the supervised node: false when no node
-    /// runs here or it did not take the line in time. The pipe stays open.
+
     pub async fn owner_command(&self, command: OwnerCommand) -> bool {
         tokio::time::timeout(OWNER_LINE_TIMEOUT, async {
             let mut owner = self.owner.lock().await;
@@ -2179,155 +1999,6 @@ impl Node {
         .ok()
         .flatten()
         .is_some()
-    }
-    pub async fn cancel_login(&self) -> Result<()> {
-        if let Some(mut pending) = self.login.lock().await.take() {
-            let _ = pending.child.kill().await;
-            *self.login_error.lock().await = Some(Error::LoginFailed);
-        }
-        Ok(())
-    }
-    async fn codex_cli(&self) -> Option<PathBuf> {
-        let candidates = [&self.codex_binary];
-        for p in candidates {
-            let Ok(p) = p.canonicalize() else { continue };
-            if !regular(&p) {
-                continue;
-            }
-            let mut cmd = Command::new(&p);
-            cmd.arg("--version")
-                .env_clear()
-                .env("HOME", &self.state)
-                .env("USERPROFILE", &self.state)
-                .env("CODEX_HOME", self.state.join("runtime-probe"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            #[cfg(windows)]
-            cmd.creation_flags(0x08000000);
-            for name in ["SystemRoot", "WINDIR"] {
-                if let Some(value) = std::env::var_os(name) {
-                    cmd.env(name, value);
-                }
-            }
-            let checked = tokio::time::timeout(Duration::from_secs(3), async {
-                let mut child = cmd.spawn().ok()?;
-                let stdout = child.stdout.take()?;
-                let mut output = Vec::new();
-                stdout.take(129).read_to_end(&mut output).await.ok()?;
-                if output.len() > 128 {
-                    return None;
-                }
-                let status = child.wait().await.ok()?;
-                (status.success() && String::from_utf8_lossy(&output).trim() == CLI_VERSION)
-                    .then_some(())
-            })
-            .await;
-            if matches!(checked, Ok(Some(()))) {
-                return Some(p);
-            }
-        }
-        None
-    }
-    // Each login gets a fresh private CODEX_HOME that the node itself accepts.
-    fn reserve_codex_login(&self, accounts: &[Account]) -> Result<(String, PathBuf)> {
-        let profiles = self.state.join("codex-logins");
-        private_dir_with_helper(&profiles, &self.binary)?;
-        let (id, home) = new_codex_profile(&profiles, accounts, &self.binary, CODEX_PROFILE_NAMES)?;
-        private_dir_with_helper(&home, &self.binary)?;
-        Ok((id, home))
-    }
-    pub async fn connect_codex(&self, concurrency: u8) -> Result<()> {
-        let _guard = self.mutation.lock().await;
-        if !(1..=32).contains(&concurrency) {
-            return Err(Error::InvalidInput);
-        }
-        let accounts = self.accounts().await?;
-        let mut login = self.login.lock().await;
-        if login.is_some() {
-            return Err(Error::LoginBusy);
-        }
-        let cli = self.codex_cli().await.ok_or(Error::CliUnavailable)?;
-        let (id, home) = self.reserve_codex_login(&accounts)?;
-        let mut cmd = Command::new(cli);
-        cmd.args(["-c", "cli_auth_credentials_store=\"file\"", "login"])
-            .env_clear()
-            .env("CODEX_HOME", &home)
-            .current_dir(&home)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        for name in [
-            "HOME",
-            "USERPROFILE",
-            "SystemRoot",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-            "PATH",
-            "LANG",
-        ] {
-            if let Some(v) = std::env::var_os(name) {
-                cmd.env(name, v);
-            }
-        }
-        let child = cmd.spawn().map_err(|_| Error::CliUnavailable)?;
-        *login = Some(Login {
-            child,
-            id,
-            concurrency,
-            home,
-            started: Instant::now(),
-        });
-        *self.login_error.lock().await = None;
-        Ok(())
-    }
-    pub async fn finish_login(&self) {
-        let _guard = self.mutation.lock().await;
-        let mut login = self.login.lock().await;
-        let Some(p) = login.as_mut() else { return };
-        if p.started.elapsed() > Duration::from_secs(300) {
-            let _ = p.child.kill().await;
-            *self.login_error.lock().await = Some(Error::CommandTimeout);
-            *login = None;
-            return;
-        }
-        let Ok(Some(status)) = p.child.try_wait() else {
-            return;
-        };
-        let p = login.take().unwrap();
-        drop(login);
-        if !status.success() || !regular(&p.home.join("auth.json")) {
-            *self.login_error.lock().await = Some(Error::LoginFailed);
-            return;
-        }
-        let Some(path) = p.home.to_str() else {
-            *self.login_error.lock().await = Some(Error::LoginFailed);
-            return;
-        };
-        if self
-            .call(
-                &[
-                    "accounts",
-                    "add",
-                    "codex",
-                    &p.id,
-                    path,
-                    &p.concurrency.to_string(),
-                ],
-                None,
-                5,
-            )
-            .await
-            .is_err()
-        {
-            *self.login_error.lock().await = Some(Error::LoginFailed);
-        }
     }
     pub async fn save_preferences(&self, data: &crate::preferences::Data) -> Result<()> {
         let path = self.state.join("preferences.json");
@@ -2354,14 +2025,12 @@ impl Node {
         if self.prepare().is_err() {
             return Snapshot::default();
         }
-        self.finish_login().await;
         let mut s = Snapshot {
             runtime_available: regular(&self.binary),
             helper_available: regular(&self.helper),
             paired: regular(&self.state.join("identity.json")),
             ..Default::default()
         };
-        s.codex_login_available = self.codex_cli().await.is_some();
         if let Ok(accounts) = self.accounts().await {
             s.accounts_available = true;
             s.accounts = accounts;
@@ -2382,8 +2051,6 @@ impl Node {
         }
         s.web_restart_pending =
             s.supervised && self.web_running.load(Ordering::SeqCst) != s.web_enabled;
-        s.login_pending = self.login.lock().await.is_some();
-        s.login_error = self.login_error.lock().await.clone();
         s
     }
 }
@@ -2642,23 +2309,6 @@ esac
         );
         assert!(!env.contains_key(std::ffi::OsStr::new("SCARLETT_VERIFIER_PLAINTEXT_FIXTURE")));
         assert!(!env.contains_key(std::ffi::OsStr::new("SCARLETT_LOCAL_FIXTURE")));
-        // Renewal covers exactly the app-owned login profiles new_codex_profile makes.
-        let managed = temp.path().join("state").join("codex-logins");
-        assert_eq!(
-            env.get(std::ffi::OsStr::new("SCARLETT_CODEX_MANAGED_ROOT")),
-            Some(&Some(managed.as_os_str()))
-        );
-        let state = temp.path().join("state");
-        let state_text = state.to_str().unwrap();
-        for unusable in [
-            PathBuf::from("relative-state"),
-            PathBuf::from(format!("{state_text}{0}{0}x", std::path::MAIN_SEPARATOR)),
-            state.join(".").join("x"),
-            state.join("..").join("x"),
-            PathBuf::from(format!("{state_text}\nx")),
-        ] {
-            assert_eq!(managed_codex_root(&unusable), None, "{unusable:?}");
-        }
         assert_eq!(
             node.network_url("setup").unwrap(),
             "https://localhost:18443/setup/"
@@ -2675,9 +2325,6 @@ esac
         }
         assert!(valid_id("work-2"));
     }
-    /// The real built node helper. Windows creates private directories only
-    /// through it, so Windows runs must supply it (desktop-complete does).
-    /// Unix runs use it when supplied to cross-check the node's own checks.
     fn test_node_helper() -> Option<PathBuf> {
         let helper = std::env::var_os("SCARLETT_TEST_NODE_BINARY").map(PathBuf::from);
         assert!(
@@ -2686,210 +2333,18 @@ esac
         );
         helper
     }
-    /// A private profile root, as connect_codex prepares `codex-logins`.
-    fn profile_root(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
-        let helper = test_node_helper().unwrap_or_else(|| temp.path().join("unused-helper"));
-        let profiles = temp.path().join("codex-logins");
-        private_dir_with_helper(&profiles, &helper).unwrap();
-        (profiles, helper)
-    }
-    /// An unprotected directory: inherited-only ACL on Windows (as the earlier
-    /// DirBuilder reservation left it), group/other access on Unix.
-    fn unprotected_dir(path: &Path) {
-        std::fs::create_dir(path).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-    #[test]
-    fn automatic_codex_profiles_preserve_registered_and_abandoned_names() {
-        let temp = tempfile::tempdir().unwrap();
-        let (profiles, helper) = profile_root(&temp);
-        unprotected_dir(&profiles.join("codex-1"));
-        std::fs::write(profiles.join("codex-2"), "retained synthetic file").unwrap();
-        let accounts = vec![Account {
-            id: "codex-3".into(),
-            service: "codex".into(),
-            concurrency: 1,
-            username: None,
-        }];
-        let (id, home) =
-            new_codex_profile(&profiles, &accounts, &helper, CODEX_PROFILE_NAMES).unwrap();
-        assert_eq!(id, "codex-4");
-        assert_eq!(home, profiles.join("codex-4"));
-        assert!(home.is_dir());
-        assert_eq!(private_dir_with_helper(&home, &helper), Ok(()));
-        assert_eq!(
-            std::fs::read_to_string(profiles.join("codex-2")).unwrap(),
-            "retained synthetic file"
-        );
-        // An older unprotected reservation is skipped, never adopted or repaired.
-        assert_eq!(
-            private_dir_with_helper(&profiles.join("codex-1"), &helper),
-            Err(Error::PrivateStorageUnavailable)
-        );
-        // A cancelled, empty profile remains reserved for that login.
-        assert_eq!(
-            new_codex_profile(&profiles, &accounts, &helper, CODEX_PROFILE_NAMES)
-                .unwrap()
-                .0,
-            "codex-5"
-        );
-    }
-    #[test]
-    fn automatic_codex_profiles_reserve_distinct_homes_concurrently() {
-        let temp = tempfile::tempdir().unwrap();
-        let (profiles, helper) = profile_root(&temp);
-        let mut ids = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..8)
-                .map(|_| {
-                    scope.spawn(|| {
-                        new_codex_profile(&profiles, &[], &helper, CODEX_PROFILE_NAMES)
-                            .unwrap()
-                            .0
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        ids.sort();
-        ids.dedup();
-        assert_eq!(ids.len(), 8);
-        assert!(
-            ids.iter()
-                .all(|id| valid_id(id)
-                    && private_dir_with_helper(&profiles.join(id), &helper).is_ok())
-        );
-    }
-    #[test]
-    fn automatic_codex_profiles_enforce_pool_and_storage_limits() {
-        let temp = tempfile::tempdir().unwrap();
-        let (profiles, helper) = profile_root(&temp);
-        let accounts: Vec<_> = (0..MAX_CODEX_ACCOUNTS)
-            .map(|i| Account {
-                id: format!("old-{i}"),
-                service: "codex".into(),
-                concurrency: 1,
-                username: None,
-            })
-            .collect();
-        assert_eq!(
-            new_codex_profile(&profiles, &accounts, &helper, CODEX_PROFILE_NAMES),
-            Err(Error::AccountLimit)
-        );
-        assert_eq!(std::fs::read_dir(&profiles).unwrap().count(), 0);
-        // X accounts never count toward the Codex limit.
-        let mut mixed = accounts[1..].to_vec();
-        mixed.push(Account {
-            id: "x-one".into(),
-            service: "x_read".into(),
-            concurrency: 1,
-            username: None,
-        });
-        assert_eq!(
-            new_codex_profile(&profiles, &mixed, &helper, CODEX_PROFILE_NAMES)
-                .unwrap()
-                .0,
-            "codex-1"
-        );
-        // Exhausted candidate names report the same limit, not missing support.
-        std::fs::write(profiles.join("codex-2"), "retained synthetic file").unwrap();
-        assert_eq!(
-            new_codex_profile(&profiles, &[], &helper, 2),
-            Err(Error::AccountLimit)
-        );
-        assert_eq!(
-            serde_json::to_string(&Error::AccountLimit).unwrap(),
-            "\"account_limit\""
-        );
-        assert_eq!(
-            new_codex_profile(&profiles.join("missing"), &[], &helper, CODEX_PROFILE_NAMES),
-            Err(Error::PrivateStorageUnavailable)
-        );
-        assert!(!profiles.join("missing").exists());
-    }
-    #[cfg(unix)]
-    #[test]
-    fn automatic_codex_profiles_skip_links_and_are_private() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let temp = tempfile::tempdir().unwrap();
-        symlink(
-            temp.path().join("missing-target"),
-            temp.path().join("codex-1"),
-        )
-        .unwrap();
-        let (id, home) =
-            new_codex_profile(temp.path(), &[], Path::new("unused"), CODEX_PROFILE_NAMES).unwrap();
-        assert_eq!(id, "codex-2");
-        assert_eq!(
-            std::fs::metadata(home).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert!(
-            std::fs::symlink_metadata(temp.path().join("codex-1"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-    }
-    // Regression for Windows Connect Codex: the reserved CODEX_HOME must pass the
-    // node's own private-dir check, not only this bridge's view of it.
-    #[test]
-    fn codex_login_reservation_passes_the_real_node_private_storage_check() {
-        let Some(helper) = test_node_helper() else {
-            return;
-        };
-        let temp = tempfile::tempdir().unwrap();
-        let node = Node::new(
-            temp.path().join("state"),
-            helper.clone(),
-            temp.path().join("prover"),
-        );
-        node.prepare().unwrap();
-        let ok = json!({"ok": true});
-        let (id, home) = node.reserve_codex_login(&[]).unwrap();
-        assert_eq!(id, "codex-1");
-        assert_eq!(home, node.state.join("codex-logins").join("codex-1"));
-        assert_eq!(
-            private_helper(&helper, "private-dir", &home),
-            Ok(ok.clone())
-        );
-        let orphan = node.state.join("codex-logins").join("codex-2");
-        unprotected_dir(&orphan);
-        assert_eq!(
-            private_helper(&helper, "private-dir", &orphan),
-            Err(Error::PrivateStorageUnavailable)
-        );
-        let (id, home) = node.reserve_codex_login(&[]).unwrap();
-        assert_eq!(id, "codex-3");
-        assert_eq!(private_helper(&helper, "private-dir", &home), Ok(ok));
-        assert_eq!(
-            private_helper(&helper, "private-dir", &orphan),
-            Err(Error::PrivateStorageUnavailable)
-        );
-        // The helper itself reports a taken name instead of failing.
-        assert_eq!(
-            private_helper(&helper, "private-dir-new", &home),
-            Ok(json!({"status": "exists"}))
-        );
-    }
     #[test]
     fn projection_drops_secret_paths_and_unknown_fields() {
-        let raw=br#"[{"id":"work","service":"codex","concurrency":1,"path":"SECRET_PATH","token":"SECRET"}]"#;
+        let raw=br#"[{"id":"work","service":"x_read","concurrency":1,"path":"SECRET_PATH","token":"SECRET"}]"#;
         let safe = serde_json::to_string(&account_projection(raw).unwrap()).unwrap();
         assert!(!safe.contains("SECRET"));
-        let status=observation_projection(br#"{"state":"running","credential":"SECRET","services":[{"type":"x_read","state":"configured","token":"SECRET"}],"accounts":[{"id":"work","service":"codex","path":"SECRET"}]}"#).unwrap();
+        let status=observation_projection(br#"{"state":"running","credential":"SECRET","services":[{"type":"x_read","state":"configured","token":"SECRET"}],"accounts":[{"id":"work","service":"x_read","path":"SECRET"}]}"#).unwrap();
         assert!(!status.to_string().contains("SECRET"));
-        // A full journal is shown plainly; its record counts stay local.
+
         let status = observation_projection(br#"{"state":"running","journal_full":true,"journal_capacity":{"records":1024,"available_records":0}}"#).unwrap();
         assert_eq!(status["journal_full"], json!(true));
         assert!(status.get("journal_capacity").is_none());
-        // The coordinator's release notice reaches the update toast.
+
         let status = observation_projection(br#"{"state":"running","release":"0.1.10","latest_release":"0.1.11","update_available":true,"update_required":false}"#).unwrap();
         assert_eq!(status["latest_release"], json!("0.1.11"));
         assert_eq!(status["update_available"], json!(true));
@@ -2957,8 +2412,7 @@ esac
             binary,
             temp.path().join("helper"),
         );
-        // Each command deliberately exceeds the previous five-second native
-        // limit, while staying below the bounded verification budget.
+
         node.connect_x(
             "two".into(),
             1,
@@ -3063,8 +2517,7 @@ esac
             std::fs::read_to_string(node.state.join("calls")).unwrap(),
             "accounts list\naccounts remove x_read one\naccounts list\n"
         );
-        // Repeat removal acknowledges the authoritative absent registry, with
-        // no second mutation even if the previous action was uncertain.
+
         node.remove("x_read".into(), "one".into()).await.unwrap();
         let calls = std::fs::read_to_string(node.state.join("calls")).unwrap();
         assert_eq!(calls.matches("accounts remove").count(), 1);
@@ -3110,7 +2563,7 @@ esac
     #[test]
     fn projection_keeps_relay_state_and_only_known_proof_modes() {
         let status = observation_projection(
-            br#"{"state":"running","relay_halted":true,"services":[{"kind":"x_read","state":"configured","capacity":1,"proof_modes":["mpc","relay","SECRET"],"models":["SECRET"]},{"kind":"codex","state":"ready","proof_modes":"SECRET"}],"accounts":[{"id":"one","service":"x_read","state":"auth_required","last_error_code":"auth_required","path":"SECRET"}]}"#,
+            br#"{"state":"running","relay_halted":true,"services":[{"kind":"x_read","state":"configured","capacity":1,"proof_modes":["relay","SECRET"],"models":["SECRET"]},{"kind":"reddit_read","state":"ready","proof_modes":"SECRET"}],"accounts":[{"id":"one","service":"x_read","state":"auth_required","last_error_code":"auth_required","path":"SECRET"}]}"#,
         )
         .unwrap();
         assert!(!status.to_string().contains("SECRET"));
@@ -3119,7 +2572,7 @@ esac
         assert_eq!(status["services"][0]["state"], json!("configured"));
         assert_eq!(
             status["services"][0]["proof_modes"],
-            json!(["mpc", "relay"])
+            json!(["relay"])
         );
         assert!(status["services"][1].get("proof_modes").is_none());
         assert_eq!(status["accounts"][0]["state"], json!("auth_required"));
@@ -3138,7 +2591,7 @@ esac
     #[test]
     fn projection_keeps_only_known_browser_fields() {
         let status = observation_projection(
-            br#"{"state":"running","services":[{"kind":"web","state":"ready","capacity":4,"in_flight":1,"egress":"direct","browser":{"state":"ready","capacity":2,"in_flight":1,"version":"155.0.8059.39","path":"SECRET","cookies":["SECRET"],"nested":{"x":"SECRET"}}},{"kind":"x_read","state":"ready","browser":"SECRET"},{"kind":"codex","state":"ready","browser":{"state":"unavailable","reason":"browser_downloading","capacity":0,"in_flight":0}}]}"#,
+            br#"{"state":"running","services":[{"kind":"web","state":"ready","capacity":4,"in_flight":1,"egress":"direct","browser":{"state":"ready","capacity":2,"in_flight":1,"version":"155.0.8059.39","path":"SECRET","cookies":["SECRET"],"nested":{"x":"SECRET"}}},{"kind":"x_read","state":"ready","browser":"SECRET"},{"kind":"reddit_read","state":"ready","browser":{"state":"unavailable","reason":"browser_downloading","capacity":0,"in_flight":0}}]}"#,
         )
         .unwrap();
         assert!(!status.to_string().contains("SECRET"));
@@ -3165,7 +2618,7 @@ esac
             status["dispatch_health"],
             json!({"missed_streak":3,"suspect_until":"2026-10-11T10:04:00Z"})
         );
-        // Not suspect is null; a node without the fields has neither.
+
         let status = observation_projection(
             br#"{"state":"running","dispatch_health":{"missed_streak":0,"suspect_until":null}}"#,
         )
@@ -3180,7 +2633,7 @@ esac
         .unwrap();
         assert!(older.get("dispatch_health").is_none());
         assert!(older.get("last_heartbeat_ok_at").is_none());
-        // Malformed values are dropped one field at a time.
+
         for health in [
             json!({"missed_streak":-1,"suspect_until":5}),
             json!({"missed_streak":1.5,"suspect_until":"2".repeat(41)}),
@@ -3204,7 +2657,7 @@ esac
                     .is_none()
             );
         }
-        // A streak beside it passes as a number, like the other scalars.
+
         let status = observation_projection(
             br#"{"state":"running","missed_streak":2,"last_heartbeat_ok_at":null}"#,
         )
@@ -3212,8 +2665,7 @@ esac
         assert_eq!(status["missed_streak"], json!(2));
         assert!(status.get("last_heartbeat_ok_at").is_none());
     }
-    /// A fake bundled node that records each invocation and serves a halted,
-    /// running status. `relay-resume` removes the marker unless told not to.
+
     #[cfg(unix)]
     fn relay_fixture(temp: &tempfile::TempDir) -> Node {
         use std::os::unix::fs::PermissionsExt;
@@ -3224,7 +2676,7 @@ case "$1 $2" in
 'accounts list') printf '[{"id":"one","service":"x_read","concurrency":1}]';;
 'desktop run') cat >/dev/null;;
 'drain ') ;;
-'status ') printf '{"state":"running","relay_halted":true,"services":[{"kind":"x_read","state":"ready","proof_modes":["mpc"]}]}';;
+'status ') printf '{"state":"running","relay_halted":true,"services":[{"kind":"x_read","state":"ready","proof_modes":[]}]}';;
 'relay-resume ') [ -e "$SCARLETT_STATE_DIR/keep-halt" ] || rm -f "$SCARLETT_STATE_DIR/relay-halt"; printf '{"state":"running"}';;
 *) exit 1;;
 esac
@@ -3259,7 +2711,7 @@ esac
         let halted = node.snapshot().await;
         assert!(halted.supervised && halted.relay_halt_marker);
         assert_eq!(halted.observation.unwrap()["relay_halted"], json!(true));
-        // The fixed bundled binary with a cleared environment: never PATH.
+
         let command = node.command(&["relay-resume"]).unwrap();
         assert_eq!(command.as_std().get_program(), node.binary.as_os_str());
         assert!(
@@ -3275,8 +2727,7 @@ esac
             std::fs::read_to_string(node.state.join("calls")).unwrap(),
             "relay-resume\n"
         );
-        // The supervised node keeps running; it picks the change up itself, so
-        // the status may still say halted while the saved halt is gone.
+
         let pending = node.snapshot().await;
         assert!(pending.supervised);
         assert!(!pending.relay_halt_marker);
@@ -3287,7 +2738,7 @@ esac
                 .lines()
                 .any(|call| call == "drain" || call.starts_with("desktop"))
         );
-        // A marker the command did not remove is reported, not assumed gone.
+
         std::fs::write(
             &marker,
             "verifier sealed a request this node did not authorize\n",
@@ -3313,7 +2764,7 @@ esac
         )
         .unwrap();
         assert!(node.relay_halt_marker());
-        // Anything the app cannot read as the legacy text stays a halt.
+
         for content in [&b"\xff\xfe"[..], &[b' '; 5000][..], &b""[..]] {
             std::fs::write(&marker, content).unwrap();
             assert!(node.relay_halt_marker());
@@ -3354,7 +2805,7 @@ esac
         let binary = temp.path().join("node");
         let script = r##"#!/bin/sh
 case "$1 $2" in
-'accounts list') printf '[{"id":"one","service":"x_read","concurrency":2},{"id":"work","service":"codex","concurrency":1}]';;
+'accounts list') printf '[{"id":"one","service":"x_read","concurrency":2},{"id":"work","service":"reddit_read","concurrency":1}]';;
 'accounts reconnect') cat > "$SCARLETT_STATE_DIR/captured.json"; printf '%s\n' "$@" > "$SCARLETT_STATE_DIR/args"; printf '{"status":"updated"}';;
 'accounts reimport-x') printf '%s\n' "$@" > "$SCARLETT_STATE_DIR/args"; printf 'synthetic-private-provider-error' >&2; printf '{"status":"error","code":"browser_busy"}'; exit 1;;
 *) exit 1;;
@@ -3384,7 +2835,6 @@ esac
             json!({"auth_token":"synthetic_token","ct0":"synthetic_ct0"})
         );
         std::fs::remove_file(node.state.join("args")).unwrap();
-        // Unknown, Codex and malformed IDs never reach the node's write path.
         for id in ["missing", "work", "../one"] {
             assert_eq!(
                 node.reconnect_x(id.into(), "token".into(), "csrf".into())
@@ -3435,9 +2885,7 @@ esac
         private_dir_with_helper(&home, &binary).unwrap();
         let session = home.join("session.json");
         let registry = node.state.join("accounts.json");
-        // Reuse the actual helper to create protected private files on both
-        // platforms. Overwriting the synthetic bytes preserves each file ACL.
-        // No authentication command or provider connection is involved.
+
         let session_seed = home.join("bearer");
         let registry_seed = node.state.join("bearer");
         private_helper(&binary, "bearer", &session_seed).unwrap();
@@ -3458,8 +2906,7 @@ esac
         node.remove("x_read".into(), "one".into()).await.unwrap();
         assert!(node.accounts().await.unwrap().is_empty());
         assert_eq!(std::fs::read(&session).unwrap(), synthetic_session);
-        // The actual CLI acknowledgement and desktop absence read-back support
-        // an idempotent second action without touching retained credentials.
+
         node.remove("x_read".into(), "one".into()).await.unwrap();
         assert_eq!(std::fs::read(&session).unwrap(), synthetic_session);
         let stored: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
@@ -3491,7 +2938,10 @@ esac
     fn unrecognized_registry_is_not_mocked_ready() {
         assert!(account_projection(br#"{"status":"updated"}"#).is_err());
         assert!(
-            account_projection(br#"[{"id":"../x","service":"codex","concurrency":1}]"#).is_err()
+            account_projection(br#"[{"id":"../x","service":"x_read","concurrency":1}]"#).is_err()
+        );
+        assert!(
+            account_projection(br#"[{"id":"work","service":"unknown","concurrency":1}]"#).is_err()
         );
     }
     #[cfg(unix)]
@@ -3506,48 +2956,6 @@ esac
         let q = root.path().join("link");
         symlink(&p, &q).unwrap();
         assert_eq!(private_dir(&q), Err(Error::PrivateStorageUnavailable));
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn codex_connect_assigns_profiles_and_cancellation_never_reuses_them() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let binary = temp.path().join("node");
-        std::fs::write(
-            &binary,
-            "#!/bin/sh\n[ \"$1 $2\" = 'accounts list' ] || exit 1\nprintf '[]'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let resources = temp.path().join("resources");
-        let cli = resources.join("runtime/codex/bin/codex");
-        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
-        std::fs::write(&cli, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf 'codex-cli 0.159.2\\n'; exit 0; fi\n[ \"$1\" = '-c' ] && [ \"$2\" = 'cli_auth_credentials_store=\"file\"' ] && [ \"$3\" = 'login' ] || exit 1\nexec /bin/sleep 30\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let node = Node::new(
-            temp.path().join("state"),
-            binary,
-            temp.path().join("helper"),
-        )
-        .with_provider_runtime(&resources);
-        node.connect_codex(1).await.unwrap();
-        {
-            let login = node.login.lock().await;
-            let pending = login.as_ref().unwrap();
-            assert_eq!(pending.id, "codex-1");
-            assert_eq!(pending.concurrency, 1);
-            assert_eq!(pending.home, node.state.join("codex-logins/codex-1"));
-        }
-        assert_eq!(node.connect_codex(1).await, Err(Error::LoginBusy));
-        assert!(!node.state.join("codex-logins/codex-2").exists());
-        node.cancel_login().await.unwrap();
-        node.connect_codex(1).await.unwrap();
-        assert_eq!(node.login.lock().await.as_ref().unwrap().id, "codex-2");
-        node.cancel_login().await.unwrap();
-        assert!(node.state.join("codex-logins/codex-1").is_dir());
-        assert!(node.state.join("codex-logins/codex-2").is_dir());
-        assert!(node.login.lock().await.is_none());
-        assert!(node.accounts().await.unwrap().is_empty());
     }
     #[tokio::test]
     async fn reddit_password_and_batch_sign_ins_hold_updates() {
@@ -3597,7 +3005,7 @@ esac
                     id: "r01".into(),
                 }),
             });
-            // A live parked sign-in still holds updates.
+
             assert!(node.login_in_progress().await);
             let killed = std::process::Command::new("kill")
                 .args(["-KILL", &pid])
@@ -3614,40 +3022,13 @@ esac
             }
             assert!(node.reddit_login.lock().await.is_none());
         }
-        // An in-flight slot is the exchange's to clear, whatever its child does.
+
         *node.reddit_login.lock().await = Some(RedditLoginSlot {
             mode: RedditLoginMode::Single,
             in_flight: true,
             child: None,
         });
         assert!(node.login_in_progress().await);
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn codex_login_uses_only_the_fixed_bundled_native_runtime() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let bundled = temp.path().join("resources/runtime/codex/bin/codex");
-        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
-        // Even a compatible sibling outside the fixed resource layout is ignored.
-        let sibling = temp.path().join("codex");
-        std::fs::write(&sibling, "#!/bin/sh\nprintf 'codex-cli 0.159.2\\n'\n").unwrap();
-        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let node = Node::new(
-            temp.path().join("state"),
-            temp.path().join("node"),
-            temp.path().join("helper"),
-        )
-        .with_provider_runtime(&temp.path().join("resources"));
-        assert!(node.codex_cli().await.is_none());
-        std::fs::write(&bundled, "#!/bin/sh\nprintf 'codex-cli 0.154.0\\n'\n").unwrap();
-        std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(node.codex_cli().await.is_none());
-        std::fs::write(&bundled, "#!/bin/sh\n[ \"$CODEX_HOME\" = \"$HOME/runtime-probe\" ] || exit 1\nprintf 'codex-cli 0.159.2\\n'\n").unwrap();
-        assert_eq!(
-            node.codex_cli().await,
-            Some(bundled.canonicalize().unwrap())
-        );
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -3861,17 +3242,15 @@ esac
                 })
                 .collect()
         };
-        // No saved setting: web is on, with Auto, the node's adaptive limit.
+
         let web = env(&node);
         assert_eq!(
             web["SCARLETT_SERVICES"].as_deref(),
-            Some("codex,x_read,reddit_read,web")
+            Some("x_read,reddit_read,web")
         );
         assert_eq!(web["SCARLETT_WEB_CONCURRENCY"].as_deref(), Some("auto"));
         assert!(!web.contains_key("SCARLETT_WEB_EGRESS_PROXY"));
-        // Web pages at once: Auto passes `auto`, a fixed number passes
-        // through, and anything above the desktop ceiling is refused without
-        // changing the saved value.
+
         node.set_web_concurrency(12).unwrap();
         assert_eq!(
             env(&node)["SCARLETT_WEB_CONCURRENCY"].as_deref(),
@@ -3889,14 +3268,13 @@ esac
             env(&node)["SCARLETT_WEB_CONCURRENCY"].as_deref(),
             Some("auto")
         );
-        // The node's platform default applies unless the trusted environment
-        // set the browser tier explicitly; it is passed on only with web.
+
         assert!(!web.contains_key("SCARLETT_WEB_BROWSER"));
         node.set_web(false);
         let plain = env(&node);
         assert_eq!(
             plain["SCARLETT_SERVICES"].as_deref(),
-            Some("codex,x_read,reddit_read")
+            Some("x_read,reddit_read")
         );
         assert!(!plain.contains_key("SCARLETT_WEB_CONCURRENCY"));
         node.web_browser = web_browser_setting(Some("on"));
@@ -3913,8 +3291,7 @@ esac
         ] {
             assert_eq!(web_browser_setting(value), want, "{value:?}");
         }
-        // The dashboard's stopped-node browser tile follows the same rule,
-        // with the node's own platform default when nothing is passed on.
+
         assert!(web_browser_on(Some("on")));
         assert!(!web_browser_on(Some("off")));
         assert_eq!(web_browser_on(None), !cfg!(windows));
@@ -3944,14 +3321,14 @@ esac
                 .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
         };
         node.web_browser = web_browser_setting(Some("on"));
-        // Auto passes nothing, so the node picks from its memory.
+
         assert_eq!(pages(&node), None);
-        // A number passes through with Auto web, whose ceiling is above it.
+
         for n in 1..=crate::preferences::MAX_WEB_BROWSER_CONCURRENCY {
             node.set_web_browser_concurrency(n).unwrap();
             assert_eq!(pages(&node), Some(n.to_string()));
         }
-        // Above the node's own ceiling is refused, keeping the saved value.
+
         for invalid in [crate::preferences::MAX_WEB_BROWSER_CONCURRENCY + 1, u8::MAX] {
             assert_eq!(
                 node.set_web_browser_concurrency(invalid),
@@ -3959,8 +3336,7 @@ esac
             );
         }
         assert_eq!(pages(&node).as_deref(), Some("4"));
-        // A fixed Web pages at once below it caps what the node is told, so
-        // the node still starts; the saved choice applies again above it.
+
         for (web, want) in [(1, "1"), (2, "2"), (4, "4"), (16, "4"), (0, "4")] {
             node.set_web_concurrency(web).unwrap();
             assert_eq!(pages(&node).as_deref(), Some(want), "web {web}");
@@ -3968,7 +3344,7 @@ esac
         node.set_web_browser_concurrency(1).unwrap();
         node.set_web_concurrency(2).unwrap();
         assert_eq!(pages(&node).as_deref(), Some("1"));
-        // Only with web, and only when the browser runs.
+
         node.set_web(false);
         assert_eq!(pages(&node), None);
         node.set_web(true);
@@ -3978,8 +3354,7 @@ esac
         assert_eq!(pages(&node).is_some(), !cfg!(windows));
         node.set_web_browser_concurrency(0).unwrap();
         assert_eq!(pages(&node), None);
-        // The node's rules this mirrors: the desktop's 1-4 sits inside the
-        // node's 1-16, never above web, and Auto web's ceiling of 16.
+
         let config = include_str!("../../../internal/config/config.go");
         for rule in [
             r#"return errors.New("invalid SCARLETT_WEB_BROWSER_CONCURRENCY; use 1-16")"#,
@@ -4016,8 +3391,7 @@ esac
         assert_eq!(service["kind"], "web");
         assert_eq!(service["egress"], "direct");
         assert!(service.get("max_input_bytes").is_none());
-        // Turning web off while it runs never restarts accepted work: the
-        // running node keeps its services until the next Stop and Start.
+
         node.set_web(false);
         let snapshot = node.snapshot().await;
         assert!(!snapshot.web_enabled && snapshot.supervised && snapshot.web_restart_pending);
@@ -4029,8 +3403,7 @@ esac
         assert!(!snapshot.supervised && !snapshot.web_restart_pending);
         assert_eq!(node.start().await, Err(Error::AccountsUnavailable));
     }
-    /// The saved setting reaches the node helper and back, through the real
-    /// helper when one is supplied (desktop-complete builds it).
+
     #[tokio::test]
     async fn web_setting_persists_off_through_the_node_helper() {
         let Some(helper) = std::env::var_os("SCARLETT_TEST_NODE_BINARY").map(PathBuf::from) else {
@@ -4062,7 +3435,7 @@ esac
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("node");
         let helper = temp.path().join("helper");
-        std::fs::write(&binary, "#!/bin/sh\ncase \"$1 $2\" in\n'accounts list') printf '[{\"id\":\"work\",\"service\":\"codex\",\"concurrency\":1}]';;\n'desktop run') cat >/dev/null; printf 'drained' > \"$SCARLETT_STATE_DIR/drain-observed\";;\n'drain ') printf 'paused' > \"$SCARLETT_STATE_DIR/drain\";;\n*) exit 1;;\nesac\n").unwrap();
+        std::fs::write(&binary, "#!/bin/sh\ncase \"$1 $2\" in\n'accounts list') printf '[{\"id\":\"work\",\"service\":\"x_read\",\"concurrency\":1}]';;\n'desktop run') cat >/dev/null; printf 'drained' > \"$SCARLETT_STATE_DIR/drain-observed\";;\n'drain ') printf 'paused' > \"$SCARLETT_STATE_DIR/drain\";;\n*) exit 1;;\nesac\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let node = Node::new(temp.path().join("state"), binary, helper.clone());
         assert_eq!(node.start().await, Err(Error::NotPaired));
@@ -4090,10 +3463,7 @@ esac
             Err(Error::InvalidInput)
         );
     }
-    /// The supervised node's stderr lands in its private log, including what
-    /// it writes while draining after the owner pipe closes, and across
-    /// restarts. Other commands' stderr is still discarded, and a log that
-    /// cannot be private never keeps the node from starting.
+
     #[cfg(unix)]
     #[tokio::test]
     async fn supervised_node_stderr_goes_to_its_private_log() {
@@ -4130,8 +3500,7 @@ esac
         );
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&logs), mode(&log)), (0o700, 0o600));
-        // A log directory others can read is refused, and the node runs
-        // with its stderr discarded.
+
         let shared = temp.path().join("shared");
         std::fs::create_dir(&shared).unwrap();
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4319,7 +3688,7 @@ printf '%s\n' '{"status":"updated","id":"one"}'
             assert_eq!(projected["day_limit"], json!(10_000));
             assert!(projected.get("secret").is_none());
         }
-        // Boundary values: warmup_day 1 and 30, day_reads/day_limit 0 and 10_000.
+
         let low = read_health(&json!({"warmup_day": 1, "day_reads": 0, "day_limit": 0}));
         assert_eq!(low["warmup_day"], json!(1));
         assert_eq!(low["day_reads"], json!(0));
@@ -4328,7 +3697,7 @@ printf '%s\n' '{"status":"updated","id":"one"}'
         assert_eq!(high["warmup_day"], json!(30));
         assert_eq!(high["day_reads"], json!(10_000));
         assert_eq!(high["day_limit"], json!(10_000));
-        // Invalid or unallowlisted values are dropped individually.
+
         for bad in [
             json!({"warmup_stage": "unknown", "warmup_day": 0, "day_reads": -1, "day_limit": 10_001}),
             json!({"warmup_stage": 123, "warmup_day": 31, "day_reads": 10_001, "day_limit": -5}),
@@ -4361,7 +3730,6 @@ esac
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let node = Node::new(tmp.path().join("state"), binary, tmp.path().join("helper"));
 
-        // connect_x: aged=Some(true) appends --aged; None / Some(false) omit it.
         node.connect_x(
             "one".into(),
             1,
@@ -4389,7 +3757,6 @@ esac
             "accounts\nconnect\nx_read\none\n1\n"
         );
 
-        // import_x: aged=Some(true) appends --aged; None / Some(false) omit it.
         let profile = "firefox_0123456789abcdef0123456789abcdef";
         node.import_x(profile.into(), "one".into(), 1, Some(true))
             .await
@@ -4406,7 +3773,6 @@ esac
             format!("accounts\nimport-x\n{profile}\none\n1\n")
         );
 
-        // start_x_login: !reconnect && aged==Some(true) includes "aged": true.
         node.start_x_login(
             "one".into(),
             1,
@@ -4422,7 +3788,6 @@ esac
                 .unwrap();
         assert_eq!(payload["aged"], json!(true));
 
-        // start_x_login: reconnect=true never forwards "aged", even if Some(true).
         node.start_x_login(
             "one".into(),
             1,
@@ -4438,7 +3803,6 @@ esac
                 .unwrap();
         assert!(payload.get("aged").is_none());
 
-        // start_x_login: aged=None/Some(false) omits "aged".
         node.start_x_login(
             "one".into(),
             1,

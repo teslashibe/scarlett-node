@@ -55,10 +55,9 @@ import sys
 
 MARKER = ".seed-bundle"
 MANIFEST_KEY = "manifest.json"
-MAX_BYTES = 1024 * 1024  # Kubernetes caps a whole Secret at 1 MiB
+MAX_BYTES = 1024 * 1024
 REPLACE = "replace"
 SEED_ONCE = "seed-once"
-# The fixed top-level files seal-mac-scarlett-supplier.py emits, with its policy.
 TOP_LEVEL = {
     "accounts-mode": REPLACE,
     "accounts.json": REPLACE,
@@ -354,7 +353,6 @@ def seed(shard_dir, state, pod):
         if stat.S_IMODE(dinfo.st_mode) != 0o700:
             os.chmod(path, 0o700)
 
-    # Every target is checked before the first file is written.
     plan = []
     for i, f in enumerate(manifest["files"]):
         rel = f["path"]
@@ -410,10 +408,9 @@ def main(argv=None):
         emit(sys.stderr, dict(r.details, seed="refused", reason=r.reason))
         return 1
     except OSError as e:
-        # Never str(e): it carries the path.
         emit(sys.stderr, {"seed": "refused", "reason": "os_error", "errno": errno.errorcode.get(e.errno, "unknown")})
         return 1
-    except Exception as e:  # never a traceback: its message could carry a value
+    except Exception as e:
         emit(sys.stderr, {"seed": "refused", "reason": "internal_error", "type": type(e).__name__})
         return 1
     emit(sys.stdout, summary)

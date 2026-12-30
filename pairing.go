@@ -14,8 +14,7 @@ import (
 )
 
 func readPairCode(input io.Reader) (string, error) {
-	// Read one bounded line, so Enter completes pairing without waiting for EOF.
-	// Non-terminal input remains available for a protected pipe or secret file.
+
 	line, err := bufio.NewReader(io.LimitReader(input, 258)).ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", errors.New("could not read pairing code")
@@ -48,8 +47,6 @@ func readProtectedPairCode(input *os.File) (string, error) {
 
 func prepareStateDir(path string) error { return localfs.EnsureDir(path) }
 
-// A complete synced private file claims the identity name exclusively. Pairing
-// never overwrites an existing identity, including concurrent pairing calls.
 func saveIdentity(c config.Config, id identity) error {
 	data, err := json.Marshal(id)
 	if err != nil {

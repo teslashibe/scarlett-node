@@ -4,9 +4,6 @@ import (
 	"strings"
 )
 
-// webURLError is one closed refusal reason of the strict canonical URL rules
-// shared with the app and the verifier (api/web-vectors.json). It carries no
-// part of the URL, so it is safe to log.
 type webURLError string
 
 func (e webURLError) Error() string { return "web URL refused: " + string(e) }
@@ -22,14 +19,10 @@ const (
 	errWebURLTooLong   webURLError = "too_long"
 )
 
-// maxWebURLBytes bounds a canonical web URL.
 const maxWebURLBytes = 2048
 
-// Reserved names that never reach the public internet, the name itself or any
-// subdomain. Lookups for them are refused before any DNS query is made.
 var webReservedSuffixes = []string{"localhost", "local", "internal", "home.arpa", "lan", "localdomain", "onion", "invalid", "test"}
 
-// X is read through the x_read service only, never as a web page.
 var webXHosts = []string{"x.com", "twitter.com"}
 
 func webHostUnder(host string, suffixes []string) bool {
@@ -41,10 +34,6 @@ func webHostUnder(host string, suffixes []string) bool {
 	return false
 }
 
-// canonicalWebURL applies the strict rules of contract §1.1 and returns the
-// canonical URL with its host. A URL is canonical iff the result equals it.
-// Only https on port 443 to a public DNS name passes; IP literals, userinfo,
-// reserved names and X hosts are refused.
 func canonicalWebURL(raw string) (string, string, error) {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < 0x20 || raw[i] == 0x7f {
@@ -150,7 +139,6 @@ func canonicalWebHost(host string) (string, error) {
 
 func digit(c byte) bool { return c >= '0' && c <= '9' }
 
-// allBytes reports whether s is non-empty and every byte satisfies ok.
 func allBytes(s string, ok func(byte) bool) bool {
 	for i := 0; i < len(s); i++ {
 		if !ok(s[i]) {
@@ -162,9 +150,6 @@ func allBytes(s string, ok func(byte) bool) bool {
 
 func hexDigit(c byte) bool { return digit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
 
-// percentEncode keeps unreserved and sub-delimiter bytes, ':', '@', '/' (and
-// '?' in a query), keeps an existing %XX escape as written and encodes every
-// other byte, including a stray '%', as uppercase %XX.
 func percentEncode(s string, query bool) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -185,7 +170,6 @@ func percentEncode(s string, query bool) string {
 	return b.String()
 }
 
-// removeDotSegments is RFC 3986 §5.2.4.
 func removeDotSegments(in string) string {
 	out := ""
 	popLast := func() {

@@ -44,21 +44,14 @@ var redditOperationMethods = map[string]string{
 var redditListingSorts = map[string]bool{"hot": true, "new": true, "top": true, "rising": true}
 var redditCommentSorts = map[string]bool{"confidence": true, "top": true, "new": true, "controversial": true, "old": true, "qa": true}
 
-// Reddit serves reddit_read leases through reddit-go. Base carries only the
-// session's sticky unproven bootstrap transport; Proof replaces the per-lease
-// proving transport in tests. Every provider method is bound to the exact
-// exchanges in the accepted plan.
 type Reddit struct {
 	Config config.Config
 	Base   http.RoundTripper
 	Proof  http.RoundTripper
-	// MinRequestGap is a test hook. Zero keeps reddit-go's production pacing.
+
 	MinRequestGap time.Duration
 }
 
-// redditSpec accepts the exact public proof shape. The legacy fields let the
-// node decode scarlett#347's first Reddit catalog; validation converts that
-// one exchange to the host/target shape the prover now requires.
 type redditSpec struct {
 	Operation    string         `json:"operation"`
 	Host         string         `json:"host,omitempty"`
@@ -87,24 +80,13 @@ type redditLegacyVariables struct {
 	Depth     int    `json:"depth,omitempty"`
 }
 
-func (p redditPlan) relay(c config.Config) (relay, ok bool) {
-	switch {
-	case (p.ProofMode == "" || p.ProofMode == "mpc") && p.ProofPolicy == "":
-		return false, true
-	case p.ProofMode == "relay" && p.ProofPolicy == redditRelayPolicy:
-		// Reddit keyed relay follows the same operator trust choice as X. Keep
-		// this as the single option-setting point if a separate Reddit relay
-		// setting is introduced later.
-		return true, c.XRelay && !RelayHalted()
-	}
-	return false, false
+func (p redditPlan) validProof() bool {
+	return p.ProofMode == "relay" && p.ProofPolicy == redditRelayPolicy && !RelayHalted()
 }
 
-// RedditOfferServable rejects an unsupported proof mode before funded
-// acceptance. Offers without their payload are judged again after acceptance.
-func RedditOfferServable(c config.Config, payload json.RawMessage) bool {
-	if len(payload) == 0 {
-		return true
+func RedditOfferServable(_ config.Config, payload json.RawMessage) bool {
+	if RelayPaused() || len(payload) == 0 {
+		return false
 	}
 	var plan struct {
 		ProofMode   string `json:"proof_mode"`
@@ -113,8 +95,7 @@ func RedditOfferServable(c config.Config, payload json.RawMessage) bool {
 	if json.Unmarshal(payload, &plan) != nil {
 		return false
 	}
-	relay, ok := redditPlan{ProofMode: plan.ProofMode, ProofPolicy: plan.ProofPolicy}.relay(c)
-	return ok && !(relay && RelayPaused())
+	return redditPlan{ProofMode: plan.ProofMode, ProofPolicy: plan.ProofPolicy}.validProof()
 }
 
 func validRedditPublicRequest(r *coordinator.RedditRequest) bool {
@@ -313,7 +294,7 @@ func normalizeRedditPlan(r coordinator.RedditRequest, plan redditPlan) (redditPl
 func validateRedditLease(c config.Config, l coordinator.Lease) (redditPlan, time.Time, string) {
 	var plan redditPlan
 	request, requestErr := json.Marshal(l.RedditRequest)
-	if !validRedditPublicRequest(l.RedditRequest) || requestErr != nil || l.ServiceType != "reddit_read" || l.Version != coordinator.Version || l.JobID == "" || l.SignedJobID == "" || l.Attempt == "" || l.Fence == "" || l.Profile != c.Profile || SHA(string(request)) != l.InputSHA256 || len(request) > c.MaxInputBytes || l.ModelID != "" || l.Prompt != "" || l.MaxInputTokens != 0 || l.MaxOutputTokens != 0 || len(l.CodexPayload) != 0 || len(l.XPayload) != 0 || len(l.WebPayload) != 0 || l.XRequest != nil || l.WebRequest != nil || len(l.RedditPayload) == 0 || len(l.RedditPayload) > 65536 || len(l.VerifierToken) != 64 || !isHex(l.VerifierToken) {
+	if !validRedditPublicRequest(l.RedditRequest) || requestErr != nil || l.ServiceType != "reddit_read" || l.Version != coordinator.Version || l.JobID == "" || l.SignedJobID == "" || l.Attempt == "" || l.Fence == "" || l.Profile != c.Profile || SHA(string(request)) != l.InputSHA256 || len(request) > c.MaxInputBytes || len(l.XPayload) != 0 || len(l.WebPayload) != 0 || l.XRequest != nil || l.WebRequest != nil || len(l.RedditPayload) == 0 || len(l.RedditPayload) > 65536 || len(l.VerifierToken) != 64 || !isHex(l.VerifierToken) {
 		return plan, time.Time{}, "invalid_lease"
 	}
 	if _, err := uniqueJSON(l.RedditPayload); err != nil {
@@ -325,7 +306,7 @@ func validateRedditLease(c config.Config, l coordinator.Lease) (redditPlan, time
 	if d.Decode(&plan) != nil || d.Decode(new(any)) != io.EOF || plan.Type != "reddit.read" {
 		return plan, time.Time{}, "invalid_lease"
 	}
-	if _, ok := plan.relay(c); !ok {
+	if !plan.validProof() {
 		return plan, time.Time{}, "invalid_lease"
 	}
 	plan, ok := normalizeRedditPlan(*l.RedditRequest, plan)
@@ -347,10 +328,6 @@ func validateRedditLease(c config.Config, l coordinator.Lease) (redditPlan, time
 	return plan, deadline, ""
 }
 
-// redditBinding admits one logical exchange at a time. Each exchange starts on
-// its pinned JSON target, may auto-retry transient 5xx/proxy gateway failures
-// within maxAttempts, and after a 403 may take reddit-go's exact derived HTML
-// fallback (plus a single canonical permalink redirect on /comments/<id>/).
 type redditBinding struct {
 	specs            []redditSpec
 	proof            http.RoundTripper
@@ -557,7 +534,6 @@ func redditTransientTransportError(err error) bool {
 	return false
 }
 
-// A refusal may include a hold even when it is not an HTTP 429.
 func redditRetryAfter(value string, now time.Time) time.Duration {
 	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
 		return time.Duration(seconds) * time.Second
@@ -679,7 +655,7 @@ func redditEgressTransport(raw string) http.RoundTripper {
 	return transport
 }
 
-func (w Reddit) transport(session RedditSession, token string, relay bool) (http.RoundTripper, string, error) {
+func (w Reddit) transport(session RedditSession, token string) (http.RoundTripper, string, error) {
 	proxyURL := session.Proxy
 	if proxyURL == "" && w.Config.RedditEgressProxy != nil {
 		proxyURL = w.Config.RedditEgressProxy.ForRedditAccount(w.Config.LocalAccountID).URL()
@@ -695,19 +671,15 @@ func (w Reddit) transport(session RedditSession, token string, relay bool) (http
 	if w.Proof != nil {
 		return w.Proof, proxyURL, nil
 	}
-	return RedditTransport{Prover: w.Config.Prover, Verifier: w.Config.Verifier, VerifierCA: w.Config.VerifierCA, PlaintextFixture: w.Config.VerifierPlaintextFixture, Token: token, Relay: relay, Base: base, Proxy: proxy}, proxyURL, nil
+	return RedditTransport{Prover: w.Config.Prover, Verifier: w.Config.Verifier, VerifierCA: w.Config.VerifierCA, PlaintextFixture: w.Config.VerifierPlaintextFixture, Token: token, Base: base, Proxy: proxy}, proxyURL, nil
 }
 
-// Run serves one accepted Reddit plan on its pinned account. The coordinator
-// reads the verifier's response copies; no Reddit response is submitted here.
 func (w Reddit) Run(ctx context.Context, l coordinator.Lease) string {
 	plan, deadline, code := validateRedditLease(w.Config, l)
 	if code != "" {
 		return code
 	}
-	relay, ok := plan.relay(w.Config)
-	relayed := relay && ok
-	if relayed && !RelayRestUntil().IsZero() {
+	if !RelayRestUntil().IsZero() {
 		return "service_unavailable"
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
@@ -716,7 +688,7 @@ func (w Reddit) Run(ctx context.Context, l coordinator.Lease) string {
 	if err != nil || w.Config.ExpectedRedditStamp != "" && stamp != w.Config.ExpectedRedditStamp {
 		return "auth_required"
 	}
-	proof, _, err := w.transport(session, l.VerifierToken, relayed)
+	proof, _, err := w.transport(session, l.VerifierToken)
 	if err != nil {
 		return "auth_required"
 	}
@@ -746,7 +718,7 @@ func (w Reddit) Run(ctx context.Context, l coordinator.Lease) string {
 	if err == nil {
 		return code
 	}
-	if relayed && ctx.Err() != nil && !binding.idle() {
+	if ctx.Err() != nil && !binding.idle() {
 		if misuse, unopened := relayVerdict(err.Error()); !misuse && !unopened {
 			noteRelayUnopened()
 			return "execution_uncertain"
@@ -792,7 +764,7 @@ func (w Reddit) read(ctx context.Context, client *reddit.Client, request coordin
 	case "post_comments":
 		pageCtx := withXExchange(ctx, binding.totalSent+1)
 		end := diagnostics.Start(pageCtx, "page_wall", binding.totalSent+1)
-		// reddit-go uses zero for its default expansion budget.
+
 		remaining := len(binding.specs) - 1
 		if remaining == 0 {
 			remaining = -1

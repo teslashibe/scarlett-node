@@ -10,7 +10,6 @@ import (
 	"testing"
 )
 
-// testKey is a throwaway minisign key that signs like `tauri signer sign`.
 type testKey struct {
 	id   [8]byte
 	priv ed25519.PrivateKey
@@ -30,7 +29,6 @@ func newTestKey(t *testing.T) testKey {
 	return k
 }
 
-// line is the bare minisign public key line ("RWQ...").
 func (k testKey) line() string {
 	return base64.StdEncoding.EncodeToString(append(append([]byte("Ed"), k.id[:]...), k.pub.Key...))
 }

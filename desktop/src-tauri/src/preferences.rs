@@ -1,4 +1,3 @@
-//! Non-secret preferences; the Go helper owns native private storage.
 use crate::node::{Error, Result, private_helper};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,36 +16,27 @@ pub struct Data {
     pub background: bool,
     #[serde(default = "default_x_concurrency")]
     pub x_concurrency: u8,
-    /// "notify" (default) or "automatic"; see updater.rs.
+
     #[serde(default = "default_updates")]
     pub updates: String,
-    /// Start the node when the app opens; follows the last Start/Stop.
+
     #[serde(default)]
     pub resume_serving: bool,
-    /// Serve web pages as well. On unless the operator turned it off; the
-    /// node helper keeps it in its own file beside preferences.json.
+
     #[serde(default = "default_serve_web")]
     pub serve_web: bool,
-    /// "Web pages at once": 0 is Auto (the node's adaptive limit), 1-16 a
-    /// fixed number. The helper keeps it in its own file beside
-    /// preferences.json; it applies to the next child process.
+
     #[serde(default)]
     pub web_concurrency: u8,
-    /// "Browser pages at once": 0 is Auto (the node picks 1 below 16 GiB of
-    /// memory, else 2), 1-4 a fixed number, passed on within Web pages at
-    /// once. The helper keeps it in its own file beside preferences.json; it
-    /// applies to the next child process.
+
     #[serde(default)]
     pub web_browser_concurrency: u8,
 }
-/// The desktop's ceiling for Web pages at once, below the node's own 32
-/// until the coordinator shares the verifier's web sessions between nodes.
+
 pub const MAX_WEB_CONCURRENCY: u8 = 16;
-/// The node's own ceiling for simultaneous X and Reddit jobs per service
-/// (SCARLETT_X_CONCURRENCY and SCARLETT_REDDIT_CONCURRENCY, 1-32).
+
 pub const MAX_X_CONCURRENCY: u8 = 32;
-/// The node's own ceiling for browser pages at once
-/// (SCARLETT_WEB_BROWSER_CONCURRENCY, 1-4).
+
 pub const MAX_WEB_BROWSER_CONCURRENCY: u8 = 4;
 pub const fn default_x_concurrency() -> u8 {
     2
@@ -205,8 +195,7 @@ mod tests {
     }
     #[test]
     fn web_serving_defaults_on_and_round_trips_off() {
-        // Every helper reply before this release, and a device that never
-        // chose: web is on.
+
         let older: Data = serde_json::from_str(
             r#"{"schema":1,"local_api_port":8088,"background":false,"x_concurrency":2,"updates":"notify","resume_serving":true}"#,
         )
@@ -225,8 +214,7 @@ mod tests {
             )
             .is_err()
         );
-        // The helper's reply, every field at its widest, fits what the app
-        // reads back from it (with the encoder's newline).
+
         let widest = Data {
             schema: 1,
             local_api_port: u16::MAX,

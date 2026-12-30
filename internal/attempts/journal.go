@@ -1,5 +1,3 @@
-// Package attempts persists provider-call boundaries and exact coordinator
-// reports. A started record is uncertainty, never permission to repeat work.
 package attempts
 
 import (
@@ -27,12 +25,6 @@ const maxTerminalRecords = 100000
 const maxTerminalBytes = 128 << 20
 const Retention = 24 * time.Hour
 
-// MinRetention is how long a terminal record always outlives both its lease
-// deadline and its acknowledgement. Offers expire at their deadline and every
-// executor refuses an expired lease before any provider call, so after this
-// margin for clock corrections a record no longer guards a runnable lease.
-// Retention governs ordinary removal; only terminal storage over its limits
-// removes older receipts sooner, oldest first.
 const MinRetention = time.Hour
 
 var (
@@ -40,14 +32,6 @@ var (
 	ErrConflict = errors.New("attempt journal identity conflict")
 )
 
-// Limits bound private receipt retention. Live records (started or ready) can
-// still need a provider call, proof, report or coordinator reconciliation.
-// MaxRecords caps them, and each reserves its full encoded record size so
-// committing the provider report cannot consume another accepted attempt's
-// space. Terminal records keep only replay metadata; MaxTerminalRecords and
-// MaxTerminalBytes bound them separately and they never reserve admission
-// space. Zero terminal limits select the defaults. The journal's files stay
-// within MaxTotalBytes plus MaxTerminalBytes.
 type Limits struct {
 	MaxRecords         int   `json:"max_records"`
 	MaxRecordBytes     int   `json:"max_record_bytes"`
@@ -78,10 +62,6 @@ func (l Limits) withDefaults() Limits {
 	return l
 }
 
-// Capacity reports admission room. Records, Bytes and ReservedBytes count live
-// records only; terminal receipts are counted apart. AvailableRecords is how
-// many new attempts Begin accepts now: it falls to zero for live work, or when
-// receipts too recent to prune fill terminal storage on their own.
 type Capacity struct {
 	Limits           Limits `json:"limits"`
 	Records          int    `json:"records"`
@@ -100,14 +80,13 @@ type Record struct {
 	Fence             string        `json:"fence"`
 	Fingerprint       string        `json:"fingerprint"`
 	Deadline          time.Time     `json:"deadline"`
-	State             string        `json:"state"` // started, ready, terminal
+	State             string        `json:"state"`
 	Kind              string        `json:"kind,omitempty"`
-	Body              []byte        `json:"body,omitempty"` // base64 on disk preserves exact report bytes
+	Body              []byte        `json:"body,omitempty"`
 	SubmissionSHA256  string        `json:"submission_sha256,omitempty"`
 	UpdatedAt         time.Time     `json:"updated_at"`
 	ProofTraffic      *ProofTraffic `json:"proof_traffic,omitempty"`
-	// NoProvider marks an attempt that never runs provider work, such as a
-	// rejection. Older readers ignore it and treat the record as unbound.
+
 	NoProvider bool `json:"no_provider,omitempty"`
 }
 
@@ -116,10 +95,7 @@ type Journal struct {
 	dir    string
 	lock   *os.File
 	limits Limits
-	// index holds every record's accounting fields. The exclusive lock makes
-	// this process the only writer, so accounting never rereads every record;
-	// a scan still lists the directory and validates any file it has not seen.
-	// A failed write or removal clears it until the next full scan.
+
 	index map[string]entry
 }
 
@@ -134,16 +110,12 @@ func entryOf(r Record, size int64) entry {
 	return entry{state: r.State, size: size, deadline: r.Deadline, updatedAt: r.UpdatedAt}
 }
 
-// live records may still need provider work, a report or reconciliation.
 func (e entry) live() bool { return e.state != "terminal" }
 
-// prunable reports whether a terminal record is past MinRetention.
 func (e entry) prunable(now time.Time) bool {
 	return !e.live() && now.After(e.deadline.Add(MinRetention)) && now.After(e.updatedAt.Add(MinRetention))
 }
 
-// settled orders terminal records by when their lease and acknowledgement
-// were both over.
 func (e entry) settled() time.Time {
 	if e.updatedAt.After(e.deadline) {
 		return e.updatedAt
@@ -151,8 +123,6 @@ func (e entry) settled() time.Time {
 	return e.deadline
 }
 
-// Open holds an OS lock until Close, including across worker goroutines. A
-// crash releases the lock; starting a second process never claims live work.
 func Open(dir string) (*Journal, error) { return OpenWithLimits(dir, DefaultLimits()) }
 func OpenWithLimits(dir string, limits Limits) (*Journal, error) {
 	if err := limits.Validate(); err != nil {
@@ -174,7 +144,7 @@ func OpenWithLimits(dir string, limits Limits) (*Journal, error) {
 		return nil, err
 	}
 	j := &Journal{dir: dir, lock: f, limits: limits}
-	// The exclusive lock makes abandoned atomic-write files safe to remove.
+
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		j.Close()
@@ -188,7 +158,7 @@ func OpenWithLimits(dir string, limits Limits) (*Journal, error) {
 			}
 		}
 	}
-	// Every record is read and validated once; a bad file refuses to open.
+
 	if err := j.scanContext(context.Background()); err != nil {
 		j.Close()
 		return nil, err
@@ -212,10 +182,8 @@ func (j *Journal) Close() error {
 func Hash(raw []byte) string { h := sha256.Sum256(raw); return hex.EncodeToString(h[:]) }
 func key(r Record) string    { return Hash([]byte(r.JobID + "\x00" + r.Attempt + "\x00" + r.Fence)) }
 
-// Key identifies an attempt by job, attempt and fence, as its file name does.
 func (r Record) Key() string { return key(r) }
 
-// sameBinding compares the provider binding fixed when the attempt began.
 func sameBinding(a, b Record) bool {
 	return a.ProviderAccountID == b.ProviderAccountID && a.ProviderService == b.ProviderService && a.NoProvider == b.NoProvider
 }
@@ -238,7 +206,7 @@ func valid(r Record) bool {
 	if r.ProofTraffic != nil && !r.ProofTraffic.valid(r.Fingerprint) {
 		return false
 	}
-	if r.ProviderAccountID != "" && (!validField(r.ProviderAccountID) || (r.ProviderService != "codex" && r.ProviderService != "x_read" && r.ProviderService != "reddit_read" && r.ProviderService != "web")) || r.ProviderAccountID == "" && r.ProviderService != "" || r.NoProvider && r.ProviderAccountID != "" {
+	if r.ProviderAccountID != "" && (!validField(r.ProviderAccountID) || (r.ProviderService != "x_read" && r.ProviderService != "reddit_read" && r.ProviderService != "web")) || r.ProviderAccountID == "" && r.ProviderService != "" || r.NoProvider && r.ProviderAccountID != "" {
 		return false
 	}
 	if !validField(r.JobID) || !validField(r.Attempt) || !validField(r.Fence) || !validHash(r.Fingerprint) || r.Deadline.IsZero() || r.UpdatedAt.IsZero() {
@@ -248,7 +216,7 @@ func valid(r Record) bool {
 	case "started":
 		return r.Kind == "" && len(r.Body) == 0 && r.SubmissionSHA256 == ""
 	case "ready":
-		return (r.Kind == "proven" || r.Kind == "fail" || r.Kind == "result") && len(r.Body) > 0 && len(r.Body) <= 131072 && json.Valid(r.Body) && Hash(r.Body) == r.SubmissionSHA256
+		return (r.Kind == "proven" || r.Kind == "fail") && len(r.Body) > 0 && len(r.Body) <= 131072 && json.Valid(r.Body) && Hash(r.Body) == r.SubmissionSHA256
 	case "terminal":
 		return len(r.Body) == 0 && (r.SubmissionSHA256 == "" || validHash(r.SubmissionSHA256))
 	default:
@@ -297,8 +265,7 @@ func (j *Journal) writeContext(ctx context.Context, r Record) error {
 		}
 	}
 	k := key(r)
-	// A live record reserves a full record. A terminal one only shrinks the
-	// record it replaces, so finishing an attempt never waits for space.
+
 	if r.State != "terminal" {
 		reserved := int64(j.limits.MaxRecordBytes)
 		for other, e := range j.index {
@@ -314,8 +281,7 @@ func (j *Journal) writeContext(ctx context.Context, r Record) error {
 	err = localfs.WriteAtomic(j.path(k), data, true)
 	finish(journalOutcome(err))
 	if err != nil {
-		// The file may or may not have changed. Read it again before trusting
-		// accounting.
+
 		j.index = nil
 		return err
 	}
@@ -323,9 +289,6 @@ func (j *Journal) writeContext(ctx context.Context, r Record) error {
 	return nil
 }
 
-// scanContext lists the journal directory against the index. A record file
-// the index lacks is read and validated, an indexed file that is gone is
-// dropped, and any other entry fails closed. With no index it reads them all.
 func (j *Journal) scanContext(ctx context.Context) (err error) {
 	finish := diagnostics.Start(ctx, "journal_scan", 0)
 	defer func() { finish(journalOutcome(err)) }()
@@ -387,9 +350,6 @@ func (j *Journal) scanContext(ctx context.Context) (err error) {
 	return nil
 }
 
-// readAll reads and validates record files on a few goroutines. Opening a
-// file can cost far more than reading it, so a journal holding a day of
-// receipts would otherwise take many seconds to open.
 func (j *Journal) readAll(names []string) ([]Record, []int64, error) {
 	records := make([]Record, len(names))
 	sizes := make([]int64, len(names))
@@ -433,9 +393,7 @@ func (j *Journal) capacity(now time.Time) Capacity {
 		}
 	}
 	c.AvailableRecords = max(0, min(j.limits.MaxRecords-c.Records, int(max(int64(0), j.limits.MaxTotalBytes-c.ReservedBytes)/int64(j.limits.MaxRecordBytes))))
-	// Older receipts are pruned to make room. Receipts within MinRetention may
-	// still guard a runnable lease, so only when they alone fill terminal
-	// storage does admission wait for them to age.
+
 	if recent >= j.limits.MaxTerminalRecords || recentBytes >= j.limits.MaxTerminalBytes {
 		c.AvailableRecords = 0
 	}
@@ -452,9 +410,6 @@ func (j *Journal) Capacity() (Capacity, error) {
 	return j.capacity(time.Now()), nil
 }
 
-// trimTerminal removes receipts past MinRetention, oldest first, until
-// terminal records number at most keepRecords and take at most keepBytes, or
-// no older receipt is left. Live records are never candidates.
 func (j *Journal) trimTerminal(now time.Time, keepRecords int, keepBytes int64) error {
 	var records int
 	var bytes int64
@@ -503,8 +458,6 @@ func (j *Journal) trimTerminal(now time.Time, keepRecords int, keepBytes int64) 
 	return localfs.SyncDir(j.dir)
 }
 
-// makeRoom trims terminal storage just below its limits, so one more attempt
-// can finish within them.
 func (j *Journal) makeRoom(now time.Time) error {
 	return j.trimTerminal(now, j.limits.MaxTerminalRecords-1, j.limits.MaxTerminalBytes-1)
 }
@@ -513,7 +466,6 @@ func (j *Journal) Begin(r Record) error {
 	return j.BeginContext(context.Background(), r)
 }
 
-// BeginContext records local timings without changing the durable attempt.
 func (j *Journal) BeginContext(ctx context.Context, r Record) error {
 	j.lockContext(ctx)
 	defer j.mu.Unlock()
@@ -551,17 +503,10 @@ func (j *Journal) Ready(r Record, kind string, body []byte) (Record, error) {
 	return j.ReadyContext(context.Background(), r, kind, body)
 }
 
-// ReadyContext preserves the exact report bytes while recording local timings.
 func (j *Journal) ReadyContext(ctx context.Context, r Record, kind string, body []byte) (Record, error) {
 	return j.ready(ctx, r, kind, body, false)
 }
 
-// ReadyAfterProofContext is ReadyContext for an accepted attempt whose proven
-// worker has finished. The write that preserves the report also marks the
-// attempt's proof traffic finished, which a separate FinishProofTraffic write
-// did before it: the samples are final by then, and a ready record takes no
-// more samples either way. A crash before this write leaves a started record
-// whose traffic is not marked finished, which recovery treats the same.
 func (j *Journal) ReadyAfterProofContext(ctx context.Context, r Record, kind string, body []byte) (Record, error) {
 	return j.ready(ctx, r, kind, body, true)
 }
@@ -596,12 +541,10 @@ func (j *Journal) ready(ctx context.Context, r Record, kind string, body []byte,
 	return old, nil
 }
 
-// Terminal removes private result content immediately, preserving replay metadata.
 func (j *Journal) Terminal(r Record) error {
 	return j.TerminalContext(context.Background(), r)
 }
 
-// TerminalContext records local timings while removing private result content.
 func (j *Journal) TerminalContext(ctx context.Context, r Record) error {
 	j.lockContext(ctx)
 	defer j.mu.Unlock()
@@ -644,11 +587,6 @@ func (j *Journal) Pending() ([]Record, error) {
 	return result, nil
 }
 
-// Purge never removes a live uncertain attempt. Expired private bodies are
-// removed after retention, while metadata stays until coordinator
-// reconciliation. Terminal metadata goes once both its deadline and its
-// acknowledgement are Retention old, or sooner, oldest first and never before
-// MinRetention, while terminal storage is above seven eighths of its limits.
 func (j *Journal) Purge(now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -684,8 +622,7 @@ func (j *Journal) Purge(now time.Time) error {
 			return err
 		}
 	}
-	// Trimming to seven eighths every purge keeps removals small and leaves
-	// admission room to spare.
+
 	l := j.limits
 	if err := j.trimTerminal(now, l.MaxTerminalRecords-max(1, l.MaxTerminalRecords/8), l.MaxTerminalBytes-l.MaxTerminalBytes/8); err != nil {
 		return err
@@ -693,7 +630,6 @@ func (j *Journal) Purge(now time.Time) error {
 	return localfs.SyncDir(j.dir)
 }
 
-// lockContext measures only the wait for the journal's existing mutex.
 func (j *Journal) lockContext(ctx context.Context) {
 	finish := diagnostics.Start(ctx, "journal_lock", 0)
 	j.mu.Lock()

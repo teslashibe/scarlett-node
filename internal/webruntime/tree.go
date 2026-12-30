@@ -2,17 +2,12 @@ package webruntime
 
 import "sort"
 
-// procInfo is one row of the process table: identity, parent, process group
-// and memory (darwin: RSS; linux: filled per descendant from Pss).
 type procInfo struct {
 	PID, PPID, PGID int
 	Bytes           uint64
 	Zombie          bool
 }
 
-// descendants is root and every process below it, found by walking parent
-// PIDs, never by process group: Playwright starts Chrome detached, so the
-// browser leads its own group and the helper's group never reaches it.
 func descendants(table []procInfo, root int) []procInfo {
 	children := map[int][]procInfo{}
 	var out []procInfo
@@ -40,8 +35,6 @@ func descendants(table []procInfo, root int) []procInfo {
 	return out
 }
 
-// killPlan is every distinct process group and every PID of a snapshot,
-// never group 0 or 1 and never the caller's own group.
 func killPlan(tree []procInfo, own int) (groups, pids []int) {
 	seenGroup := map[int]bool{}
 	for _, p := range tree {

@@ -23,16 +23,16 @@ func TestAccountCLIConnectAddListRemovePrivateAndNoCredentialOverwrite(t *testin
 	if e := call([]string{"connect", "x_read", "first", "1"}, `{"auth_token":"synthetic-private-auth","ct0":"synthetic-private-csrf"}`); e != nil {
 		t.Fatal(e)
 	}
-	if e := call([]string{"connect", "codex", "first", "2"}, `{"synthetic_auth":"private-codex-fixture"}`); e != nil {
+	if e := call([]string{"connect", "x_read", "second", "2"}, `{"auth_token":"synthetic-distinct-auth","ct0":"synthetic-distinct-csrf"}`); e != nil {
 		t.Fatal(e)
 	}
 	if e := call([]string{"list"}, ""); e != nil {
 		t.Fatal(e)
 	}
-	if !json.Valid(out.Bytes()) || !strings.Contains(out.String(), "codex") {
+	if !json.Valid(out.Bytes()) || !strings.Contains(out.String(), "x_read") {
 		t.Fatal("missing safe account inventory")
 	}
-	for _, private := range []string{dir, "private-auth", "private-csrf", "private-codex-fixture"} {
+	for _, private := range []string{dir, "private-auth", "private-csrf", "distinct-auth"} {
 		if strings.Contains(out.String(), private) {
 			t.Fatal("inventory exposed private material")
 		}
@@ -42,11 +42,7 @@ func TestAccountCLIConnectAddListRemovePrivateAndNoCredentialOverwrite(t *testin
 		t.Fatal("missing persisted accounts", e)
 	}
 	for _, a := range f.Accounts {
-		path := a.Path
-		if a.Service == "codex" {
-			path = filepath.Join(path, "auth.json")
-		}
-		f, e := localfs.OpenPrivate(path)
+		f, e := localfs.OpenPrivate(a.Path)
 		if e == nil {
 			f.Close()
 		}
@@ -60,13 +56,13 @@ func TestAccountCLIConnectAddListRemovePrivateAndNoCredentialOverwrite(t *testin
 	if e := call([]string{"connect", "x_read", "invalid", "1"}, `{"auth_token":"missing csrf"}`); e == nil || strings.Contains(e.Error(), "missing csrf") {
 		t.Fatal("invalid session or raw credential error", e)
 	}
-	if e := call([]string{"add", "codex", "../escape", dir, "1"}, ""); e == nil {
+	if e := call([]string{"add", "x_read", "../escape", dir, "1"}, ""); e == nil {
 		t.Fatal("unsafe ID accepted")
 	}
-	if e := call([]string{"remove", "codex", "first"}, ""); e != nil {
+	if e := call([]string{"remove", "x_read", "second"}, ""); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := os.Stat(filepath.Join(dir, "accounts", "codex-first", "auth.json")); e != nil {
+	if _, e := os.Stat(filepath.Join(dir, "accounts", "x_read-second", "session.json")); e != nil {
 		t.Fatal("removal destroyed draining credentials")
 	}
 }
@@ -82,7 +78,7 @@ func TestAccountCLIRejectsSymlinkAndOversizedSecretInput(t *testing.T) {
 		t.Fatal("symlink configuration accepted")
 	}
 	os.Remove(filepath.Join(dir, "accounts.json"))
-	if e := fixtureAccountsCommand([]string{"connect", "codex", "one", "1"}, strings.NewReader(strings.Repeat("x", 65537)), &out); e == nil {
+	if e := fixtureAccountsCommand([]string{"connect", "x_read", "one", "1"}, strings.NewReader(strings.Repeat("x", 65537)), &out); e == nil {
 		t.Fatal("oversized secret input accepted")
 	}
 }
@@ -92,16 +88,20 @@ func TestNativeBinaryAccountCLIUsesPrivateStdin(t *testing.T) {
 		t.Skip("set SCARLETT_TEST_NODE_BINARY for native CLI coverage")
 	}
 	dir := privateTestDir(t)
-	cmd := exec.Command(binary, "accounts", "connect", "codex", "native", "1")
+	cmd := exec.Command(binary, "accounts", "connect", "x_read", "native", "1")
 	cmd.Env = append(os.Environ(), "SCARLETT_STATE_DIR="+dir, "SCARLETT_ACCOUNTS_FILE=")
-	cmd.Stdin = strings.NewReader(`{"auth_token":"synthetic-native-auth","ct0":"synthetic-native-csrf"}`)
+	cmd.Stdin = strings.NewReader(`{"auth_token":"synthetic-native-secret"}`)
 	out, e := cmd.CombinedOutput()
-	if e != nil {
-		t.Fatalf("native connect: %v %s", e, out)
+	if e == nil {
+		t.Fatalf("incomplete session accepted: %s", out)
 	}
 	if bytes.Contains(out, []byte("synthetic-native")) {
 		t.Fatal("native credential leaked")
 	}
+	session := filepath.Join(dir, "native-session.json")
+	writePrivateFixture(session, []byte(`{"auth_token":"synthetic-native-auth","ct0":"synthetic-native-csrf"}`), 0600)
+	raw, _ := json.Marshal(accountFile{Version: 1, Accounts: []providerAccount{{ID: "native", Service: "x_read", Path: session, Concurrency: 1}}})
+	writePrivateFixture(filepath.Join(dir, "accounts.json"), raw, 0600)
 	cmd = exec.Command(binary, "accounts", "list")
 	cmd.Env = append(os.Environ(), "SCARLETT_STATE_DIR="+dir, "SCARLETT_ACCOUNTS_FILE=")
 	out, e = cmd.CombinedOutput()
@@ -110,10 +110,6 @@ func TestNativeBinaryAccountCLIUsesPrivateStdin(t *testing.T) {
 	}
 }
 
-// An X session that X expired or revoked is re-imported under the same local
-// ID. Only an existing account's node-saved session is replaced, a rejected
-// replacement leaves the previous session in place, and a running pool treats
-// the account as configured again without being restarted.
 func TestAccountCLIReconnectReplacesOnlyAnExistingNodeSavedXSession(t *testing.T) {
 	dir := privateTestDir(t)
 	t.Setenv("SCARLETT_STATE_DIR", dir)
@@ -180,7 +176,7 @@ func TestAccountCLIReconnectReplacesOnlyAnExistingNodeSavedXSession(t *testing.T
 	}
 	for _, args := range [][]string{
 		{"reconnect", "x_read", "missing"},
-		{"reconnect", "codex", "first"},
+		{"reconnect", "web", "first"},
 		{"reconnect", "x_read", "../first"},
 		{"reconnect", "x_read"},
 	} {
@@ -188,7 +184,7 @@ func TestAccountCLIReconnectReplacesOnlyAnExistingNodeSavedXSession(t *testing.T
 			t.Fatalf("%v accepted", args)
 		}
 	}
-	// A session registered from an operator-chosen path is never written to.
+
 	external := filepath.Join(dir, "external-session.json")
 	writePrivateFixture(external, []byte(`{"auth_token":"synthetic-external-auth","ct0":"synthetic-external-csrf"}`), 0600)
 	if e := call([]string{"add", "x_read", "external", external, "1"}, ""); e != nil {
@@ -200,7 +196,7 @@ func TestAccountCLIReconnectReplacesOnlyAnExistingNodeSavedXSession(t *testing.T
 	if raw, _ := os.ReadFile(external); !bytes.Contains(raw, []byte("synthetic-external-auth")) {
 		t.Fatal("external session changed")
 	}
-	// A removed account is not re-imported; its retained file stays as it was.
+
 	if e := call([]string{"remove", "x_read", "first"}, ""); e != nil {
 		t.Fatal(e)
 	}

@@ -4,38 +4,71 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/teslashibe/scarlett-node/internal/diagnostics"
-	"github.com/teslashibe/scarlett-node/internal/process"
 	"io"
 	"net/http"
 	"os/exec"
 	"strings"
+
+	"github.com/teslashibe/scarlett-node/internal/diagnostics"
+	"github.com/teslashibe/scarlett-node/internal/process"
 )
 
-// XTransport is an http.RoundTripper for an x-go client. It proves each x.com
-// GraphQL GET with `scarlett-prover prove-x`: the node's own connection reaches
-// X over MPC-TLS and the verifier keeps its own copy of the response. With
-// Relay set it runs `scarlett-prover relay-x` instead: the node still opens
-// the connection to X, but the verifier is the TLS client and the node adds
-// only its session values. Other x.com API calls, including writes, are
-// refused. Everything else, such as transaction-ID bootstrap pages, goes
-// through Base unproven.
+func SHA(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])
+}
+
+func isHex(s string) bool {
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+type limitedBuffer struct {
+	bytes.Buffer
+	max     int
+	dropped bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	kept := p
+	if room := max(b.max-b.Len(), 0); len(p) > room {
+		b.dropped = true
+		kept = p[:room]
+	}
+	b.Buffer.Write(kept)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) ReadFrom(r io.Reader) (int64, error) {
+	var total int64
+	chunk := make([]byte, 32<<10)
+	for {
+		n, err := r.Read(chunk)
+		b.Write(chunk[:n])
+		total += int64(n)
+		if err == io.EOF {
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+}
+
 type XTransport struct {
 	Prover           string
 	Verifier         string
 	VerifierCA       string
 	PlaintextFixture bool
 	Token            string
-	Relay            bool
 	Base             http.RoundTripper
-	// Proxy, when set, makes the prover dial x.com:443 through the operator's
-	// HTTP CONNECT or SOCKS5 proxy, so X sees the proxy's address rather than
-	// this machine's. It carries credentials and is sent on stdin only.
-	Proxy *xProxyInput
+	Proxy            *xProxyInput
 }
 
 var errUnprovenXCall = errors.New("only X GraphQL reads can be proven")
@@ -76,11 +109,7 @@ func (t XTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	command := "prove-x"
-	if t.Relay {
-		command = "relay-x"
-	}
-	cmd := exec.CommandContext(req.Context(), t.Prover, command)
+	cmd := exec.CommandContext(req.Context(), t.Prover, "relay-x")
 	cmd.Stdin = bytes.NewReader(input)
 	var stdout, stderr limitedBuffer
 	stdout.max, stderr.max = 4<<20, 16<<10

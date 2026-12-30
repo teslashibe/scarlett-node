@@ -21,10 +21,10 @@ class WindowsSigningContracts(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name).resolve() / 'src-tauri'
-        for directory in ('runtime/codex', 'runtime/claude', 'binaries', 'target/release'):
+        for directory in ('runtime/claude', 'binaries', 'target/release'):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
         entries = []
-        for name in ('codex/provider.exe', 'claude/provider.exe', 'browser-reader-NOTICES.txt'):
+        for name in ('claude/provider.exe', 'browser-reader-NOTICES.txt'):
             file = self.root / 'runtime' / name
             file.write_bytes(b'synthetic unchanged vendor bytes')
             entries.append({'path': name, 'bytes': file.stat().st_size, 'sha256': signing.digest(file)})
@@ -34,7 +34,7 @@ class WindowsSigningContracts(unittest.TestCase):
             file.write_bytes(b'MZ synthetic native input ' + name.encode())
             sidecars.append({'name': name, 'bytes': file.stat().st_size, 'sha256': signing.digest(file)})
         (self.root / 'target/release/scarlett-node-desktop.exe').write_bytes(b'MZ synthetic desktop')
-        self.metadata = {'schemaVersion': 1, 'target': signing.TARGET, 'codexVersion': '0.159.2',
+        self.metadata = {'schemaVersion': 1, 'target': signing.TARGET,
                          'claudeVersion': '2.1.286', 'modelApiVersion': '0.1.32', 'files': entries, 'sidecars': sidecars}
         self.write_metadata()
 
@@ -50,7 +50,7 @@ class WindowsSigningContracts(unittest.TestCase):
         self.assertEqual(before, signing.digest(self.root / 'runtime/COMPONENTS.json'))
 
     def test_changed_vendor_rejected(self):
-        (self.root / 'runtime/codex/provider.exe').write_bytes(b'tampered')
+        (self.root / 'runtime/claude/provider.exe').write_bytes(b'tampered')
         with self.assertRaisesRegex(ValueError, 'Runtime bytes'):
             signing.verify_inputs(self.root)
 
@@ -66,7 +66,7 @@ class WindowsSigningContracts(unittest.TestCase):
             signing.verify_inputs(self.root)
 
     def test_runtime_symlink_rejected(self):
-        file = self.root / 'runtime/codex/provider.exe'
+        file = self.root / 'runtime/claude/provider.exe'
         target = self.root / 'outside.exe'
         target.write_bytes(file.read_bytes()); file.unlink()
         try:
@@ -280,15 +280,15 @@ class FailureDiagnostics(unittest.TestCase):
 
     def test_python_checker_reports_script_line_and_exception_class(self):
         traceback = ('Traceback (most recent call last):\n'
-                     '  File "D:\\a\\scarlett-node\\desktop\\scripts\\check-complete-bundle.py", line 83, in <module>\n'
+                     '  File "D:\\a\\scarlett-node\\desktop\\scripts\\check-complete-bundle.py", line 79, in <module>\n'
                      '    assert time.monotonic() < deadline\n'
                      'AssertionError: Bundled model API did not become ready\n')
         self.assertEqual(self.child(1, stderr=traceback),
-                         'Signing scarlett-node failed with exit code 1: check-complete-bundle.py line 83, '
+                         'Signing scarlett-node failed with exit code 1: check-complete-bundle.py line 79, '
                          'AssertionError: Bundled model API did not become ready')
         private = traceback.replace('Bundled model API did not become ready', "'D:\\\\private\\\\value'")
         self.assertEqual(self.child(1, stderr=private),
-                         'Signing scarlett-node failed with exit code 1: check-complete-bundle.py line 83, AssertionError')
+                         'Signing scarlett-node failed with exit code 1: check-complete-bundle.py line 79, AssertionError')
 
     def test_installed_acceptance_reports_only_line_numbers(self):
         stdout = 'Installed acceptance: started\n{"realProviderJobs":0,"acceptanceFailureLines":[1092,1210]}\n'

@@ -13,8 +13,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// Only offer repairs for copies of r01's exact saved Webshare endpoint.
-// Other providers, custom overrides, countries and credentials stay untouched.
 type redditRepair struct {
 	row        importRow
 	prior      worker.VerifiedRedditIdentity
@@ -66,8 +64,7 @@ func planRedditRepair(dir string, b *routeBook, account providerAccount) (reddit
 	if err != nil {
 		return none, false
 	}
-	// Bind each review to this account, prior bytes and the new endpoint.
-	// Applying one row must not invalidate unrelated rows in the same review.
+
 	digest := sha256.New()
 	fmt.Fprintf(digest, "reddit-repair-v1%q%q%q%q%q", id, account.Path, previous.Stamp, previous.ID, s.Proxy)
 	target.Override = true
@@ -75,9 +72,6 @@ func planRedditRepair(dir string, b *routeBook, account providerAccount) (reddit
 	return redditRepair{row: row, credential: raw, endpoint: s.Proxy, prior: previous}, true
 }
 
-// The account must still match the reviewed identity before any network I/O.
-// Normal reconnect validates the new route, checks the identity and compares
-// the prior bytes under the registry lock before it can replace anything.
 func (p redditRepair) apply(dir string, reg accountFile, account providerAccount, verify redditSessionVerifier) string {
 	first := true
 	changed := false

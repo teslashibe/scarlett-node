@@ -9,10 +9,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 )
 
-// The public catalog describes requests actually emitted by the pinned runtime.
-// xFixture's transports terminate locally and cannot dial X or any provider.
-// source_version stays v1.13.0 while the requests are unchanged: the snapshot
-// is x-go v1.18.8, and the coordinator pins the catalog with that label.
 func TestPublicXRequestCatalogMatchesRuntime(t *testing.T) {
 	raw, err := os.ReadFile("../../api/x-request-catalog.json")
 	var catalog struct {
@@ -37,7 +33,7 @@ func TestPublicXRequestCatalogMatchesRuntime(t *testing.T) {
 				t.Fatal("missing public operation")
 			}
 			want.Features = catalog.Features
-			// Use the runtime's integer-preserving decoder for exact comparison.
+
 			expected, _ := json.Marshal(want)
 			actual, _ := json.Marshal(captured.Exchanges[0])
 			a, ea := uniqueJSON(actual)

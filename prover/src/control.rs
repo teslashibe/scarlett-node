@@ -1,4 +1,3 @@
-//! Encrypted supplier/verifier control transport, configured on the local host.
 use anyhow::{Context, Result, bail};
 use rustls::{
     ClientConfig, RootCertStore,
@@ -7,9 +6,12 @@ use rustls::{
 use std::{
     fs::OpenOptions,
     io::{self, IoSlice, Read},
-    pin::Pin,
     path::Path,
-    sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
@@ -18,13 +20,14 @@ use tokio::{
     net::TcpStream,
 };
 use tokio_rustls::TlsConnector;
+
 use crate::diagnostics::{Phase, Trace};
+#[cfg(unix)]
+use rustls::{ServerConfig, pki_types::PrivateKeyDer};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-#[cfg(unix)]
-use rustls::{ServerConfig, pki_types::PrivateKeyDer};
 #[cfg(unix)]
 use tokio_rustls::TlsAcceptor;
 
@@ -32,10 +35,6 @@ pub trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 pub type Socket = Box<dyn Transport>;
 
-// These supplier-reported counters are operational telemetry only. They count
-// successful TCP payload reads/writes below outer TLS, including its handshake
-// and records; they exclude IP/TCP headers, acknowledgements and retransmissions.
-// Saturation never changes transport behavior, billing, or proof eligibility.
 const MAX_METERED_BYTES: u64 = 1 << 40;
 
 #[derive(Clone, Default)]
@@ -57,12 +56,13 @@ pub struct TrafficSnapshot {
 impl Traffic {
     fn add(&self, counter: &AtomicU64, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        let previous = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old.saturating_add(bytes).min(MAX_METERED_BYTES))).unwrap();
+        let previous = counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old.saturating_add(bytes).min(MAX_METERED_BYTES)))
+            .unwrap();
         if bytes > MAX_METERED_BYTES - previous {
             self.saturated.store(true, Ordering::Relaxed);
         }
     }
-    /// Bytes written and read so far.
     pub fn bytes(&self) -> (u64, u64) {
         (self.sent.load(Ordering::Relaxed), self.received.load(Ordering::Relaxed))
     }
@@ -81,7 +81,6 @@ pub struct Metered<S> {
     traffic: Traffic,
 }
 
-/// Counts the payload bytes `inner` carries in each direction.
 pub fn metered<S>(inner: S) -> (Metered<S>, Traffic) {
     let traffic = Traffic::default();
     (Metered { inner, traffic: traffic.clone() }, traffic)
@@ -99,15 +98,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
 impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(bytes)) = result { self.traffic.add(&self.traffic.sent, bytes); }
+        if let Poll::Ready(Ok(bytes)) = result {
+            self.traffic.add(&self.traffic.sent, bytes);
+        }
         result
     }
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        if let Poll::Ready(Ok(bytes)) = result { self.traffic.add(&self.traffic.sent, bytes); }
+        if let Poll::Ready(Ok(bytes)) = result {
+            self.traffic.add(&self.traffic.sent, bytes);
+        }
         result
     }
-    fn is_write_vectored(&self) -> bool { self.inner.is_write_vectored() }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
@@ -116,22 +121,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
     }
 }
 
-// This exception exists only for the unpaid loopback/Docker fixtures. A DNS
-// name cannot resolve into eligibility for a plaintext connection.
 pub fn fixture_address(address: &str) -> bool {
-    address.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback()) || address == "verifier:7047"
+    address.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
 }
-fn pem(path: &Path, private: bool) -> Result<Vec<u8>> {
+
+pub(crate) fn pem(path: &Path, private: bool) -> Result<Vec<u8>> {
     if !path.is_absolute() {
         bail!("TLS file must have an absolute path");
     }
     #[cfg(unix)]
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).context("opening TLS file")?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("opening TLS file")?;
     #[cfg(windows)]
     let file = {
-        // Windows hosts the supplier client only; no private verifier key is read.
-        if private { bail!("private verifier keys are unsupported on Windows"); }
-        OpenOptions::new().read(true).custom_flags(0x00200000).open(path).context("opening TLS CA file")?
+        if private {
+            bail!("private verifier keys are unsupported on Windows");
+        }
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(0x00200000)
+            .open(path)
+            .context("opening TLS CA file")?
     };
     let info = file.metadata()?;
     if !info.is_file() || info.len() > 1 << 20 {
@@ -152,13 +165,9 @@ fn pem(path: &Path, private: bool) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
 fn client(ca: Option<&str>) -> Result<TlsConnector> {
     let mut roots = RootCertStore::empty();
-    // Use the pinned Mozilla roots already bundled for TLSNotary. A local CA
-    // adds trust only to this control connection, never to provider proofs.
-    for root in tlsn::webpki::RootCertStore::mozilla().roots {
-        roots.add(CertificateDer::from(root.0))?;
-    }
     if let Some(ca) = ca {
         let raw = pem(Path::new(ca), false)?;
         let certs = CertificateDer::pem_slice_iter(&raw).collect::<Result<Vec<_>, _>>()?;
@@ -168,13 +177,16 @@ fn client(ca: Option<&str>) -> Result<TlsConnector> {
         for cert in certs {
             roots.add(cert)?;
         }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
     let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
 }
+
 #[cfg(test)]
 pub async fn connect(address: &str, ca: Option<&str>, plaintext_fixture: bool) -> Result<(Socket, Traffic)> {
     connect_observed(address, ca, plaintext_fixture, None).await
@@ -186,7 +198,6 @@ pub async fn connect_observed(address: &str, ca: Option<&str>, plaintext_fixture
             bail!("plaintext is restricted to explicit unpaid fixtures");
         }
         let connector = if plaintext_fixture { None } else { Some(client(ca)?) };
-        // Bracket an IPv6 literal only for parsing; certificate validation uses its IP.
         let host = if let Ok(parsed) = address.parse::<std::net::SocketAddr>() {
             parsed.ip().to_string()
         } else {
@@ -227,6 +238,7 @@ pub async fn connect_observed(address: &str, ca: Option<&str>, plaintext_fixture
     .await
     .context("verifier connection timed out")?
 }
+
 #[cfg(unix)]
 pub fn acceptor(cert: &str, key: &str) -> Result<TlsAcceptor> {
     let raw = pem(Path::new(cert), false)?;
@@ -236,7 +248,7 @@ pub fn acceptor(cert: &str, key: &str) -> Result<TlsAcceptor> {
     }
     let key = PrivateKeyDer::from_pem_slice(&pem(Path::new(key), true)?)?;
     let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(chain, key)?;
     Ok(TlsAcceptor::from(Arc::new(config)))
@@ -336,6 +348,16 @@ mod tests {
         assert!(traffic.snapshot().verifier_sent_bytes > handshake.verifier_sent_bytes + 5);
     }
     #[tokio::test]
+    async fn pinned_ca_rejects_certificates_signed_by_another_ca() {
+        let dir_a = Temp::new();
+        let dir_b = Temp::new();
+        let (cert_a, key_a, _) = certificate(&dir_a, false);
+        let (_, _, ca_b) = certificate(&dir_b, false);
+        let (port, server) = endpoint(acceptor(&cert_a, &key_a).unwrap()).await;
+        assert!(connect(&format!("localhost:{port}"), Some(&ca_b), false).await.is_err());
+        assert!(!server.await.unwrap());
+    }
+    #[tokio::test]
     async fn observed_control_tls_records_a_fixture_delay_without_changing_transport() {
         let dir = Temp::new();
         let (cert, key, ca) = certificate(&dir, false);
@@ -344,7 +366,6 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            // Wait for the ClientHello so the observed TLS span has begun.
             let mut hello = [0; 1];
             assert_eq!(tcp.peek(&mut hello).await.unwrap(), 1);
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -382,7 +403,12 @@ mod tests {
     }
     #[tokio::test]
     async fn plaintext_requires_an_explicit_local_fixture_and_never_falls_back() {
+        assert!(!fixture_address("verifier:7047"));
+        assert!(!fixture_address("localhost:7047"));
+        assert!(fixture_address("127.0.0.1:7047"));
+        assert!(fixture_address("[::1]:7047"));
         assert!(connect("example.invalid:7047", None, true).await.is_err());
+        assert!(connect("verifier:7047", None, true).await.is_err());
         assert!(connect("localhost:7047", None, true).await.is_err());
         assert!(connect("127.0.0.1:7047", Some("/test-ca.pem"), true).await.is_err());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -454,9 +480,12 @@ mod traffic_tests {
         assert_eq!(socket.read(&mut bytes).await.unwrap(), 0);
         socket.flush().await.unwrap();
         socket.shutdown().await.unwrap();
-        assert_eq!(serde_json::to_value(traffic.snapshot()).unwrap(), serde_json::json!({
-            "verifier_sent_bytes":6, "verifier_received_bytes":3, "verifier_transport_layer":"tcp_payload"
-        }));
+        assert_eq!(
+            serde_json::to_value(traffic.snapshot()).unwrap(),
+            serde_json::json!({
+                "verifier_sent_bytes":6, "verifier_received_bytes":3, "verifier_transport_layer":"tcp_payload"
+            })
+        );
     }
 
     #[test]

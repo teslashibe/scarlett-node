@@ -18,7 +18,6 @@ import (
 	"time"
 )
 
-// A local subprocess fixture stands in for Node; no Chrome or provider calls.
 func init() {
 	if len(os.Args) != 2 || filepath.Base(os.Args[1]) != "server.js" {
 		return
@@ -196,8 +195,6 @@ func TestStartupCancellationReapsHelper(t *testing.T) {
 	}
 }
 
-// Explicit local release smoke: starts the pinned helper and verifies its HTTP
-// contract without launching Chrome or making any provider requests.
 func TestPackagedRuntimeLoopbackOptIn(t *testing.T) {
 	resources := os.Getenv("SCARLETT_TEST_X_LOGIN_RESOURCES")
 	if resources == "" {
@@ -239,8 +236,6 @@ func TestPackagedRuntimeLoopbackOptIn(t *testing.T) {
 	}
 }
 
-// Container packaging smoke uses a synthetic Docker secret, private-file rules
-// and the real companion API. It performs capability reads only.
 func TestExternalEndpointPrivateBearerOptIn(t *testing.T) {
 	endpoint := os.Getenv("SCARLETT_TEST_X_LOGIN_EXTERNAL_URL")
 	if endpoint == "" {

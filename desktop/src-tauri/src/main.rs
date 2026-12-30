@@ -69,9 +69,7 @@ async fn desktop_diagnostics(
     local_window(&window)?;
     Ok(node.diagnostics().await)
 }
-/// Node and local API status only. Claude status is its own command: it hashes
-/// the whole bundled Claude binary and launches its CLI, and waiting on that
-/// kept a freshly launched, paired node showing Pair node.
+
 async fn status(node: &Node, api: &LocalApi) -> node::Snapshot {
     let (mut status, local_api) = tokio::join!(node.snapshot(), api.snapshot());
     status.local_api = local_api;
@@ -132,12 +130,7 @@ async fn control_local_api(
             {
                 return Err(Error::ModeConflict);
             }
-            api.start(
-                port.ok_or(Error::InvalidInput)?,
-                &node.accounts().await?,
-                key,
-            )
-            .await
+            api.start(port.ok_or(Error::InvalidInput)?, key).await
         }
         "stop" => api.stop().await,
         _ => Err(Error::InvalidInput),
@@ -199,8 +192,7 @@ async fn save_desktop_preferences(
     node.set_web(data.serve_web);
     preferences.updated(data)
 }
-/// "Serve web pages": saved at once and used from the next node start. A
-/// running node is never drained or restarted by it; accepted work finishes.
+
 #[tauri::command]
 async fn set_web_serving(
     window: WebviewWindow,
@@ -295,8 +287,7 @@ async fn control_node(
         return Err(Error::ModeConflict);
     }
     node.control(&action).await?;
-    // The node starts again when the app opens if the operator's last choice
-    // was Start. Quitting and updates leave the choice unchanged.
+
     if matches!(action.as_str(), "start" | "stop") {
         let resume = action == "start";
         let mut data = preferences.snapshot()?;
@@ -322,7 +313,7 @@ fn update_check(window: WebviewWindow, updater: State<'_, Arc<Updater>>) -> node
     updater.wake();
     Ok(())
 }
-/// "Update now": the same verified, drain-safe install as automatic mode.
+
 #[tauri::command]
 fn update_install(window: WebviewWindow, updater: State<'_, Arc<Updater>>) -> node::Result<()> {
     local_window(&window)?;
@@ -347,7 +338,7 @@ async fn update_later(
     local_window(&window)?;
     updater.later(&app_shell(&app)).await
 }
-/// The window finished its first render (post-update health).
+
 #[tauri::command]
 fn update_ack(window: WebviewWindow, updater: State<'_, Arc<Updater>>) -> node::Result<()> {
     local_window(&window)?;
@@ -384,7 +375,6 @@ async fn set_update_mode(
     Ok(())
 }
 
-/// The updater's view of this app.
 struct AppShell {
     app: tauri::AppHandle,
 }
@@ -581,30 +571,16 @@ async fn reddit_batch_cancel(
     node.reddit_batch_cancel().await
 }
 #[tauri::command]
-async fn connect_codex(window: WebviewWindow, node: State<'_, Arc<Node>>) -> node::Result<()> {
-    local_window(&window)?;
-    node.connect_codex(1).await
-}
-#[tauri::command]
 async fn remove_account(
     window: WebviewWindow,
     node: State<'_, Arc<Node>>,
-    api: State<'_, Arc<LocalApi>>,
     service: String,
     id: String,
     runtime: State<'_, RuntimeControl>,
 ) -> node::Result<()> {
     local_window(&window)?;
     let _guard = runtime.0.lock().await;
-    if service == "codex" {
-        api.stop().await?;
-    }
     node.remove(service, id).await
-}
-#[tauri::command]
-async fn cancel_login(window: WebviewWindow, node: State<'_, Arc<Node>>) -> node::Result<()> {
-    local_window(&window)?;
-    node.cancel_login().await
 }
 #[tauri::command]
 async fn browser_profiles(
@@ -655,8 +631,7 @@ async fn reimport_x_profile(
     }
     node.reimport_x(profile, id).await
 }
-/// Runs only the bundled node's `relay-resume`. The renderer confirms first;
-/// the supervised node is neither drained nor restarted.
+
 #[tauri::command]
 async fn resume_relay(window: WebviewWindow, node: State<'_, Arc<Node>>) -> node::Result<()> {
     local_window(&window)?;
@@ -670,8 +645,7 @@ fn open_network(
     version: Option<String>,
 ) -> node::Result<()> {
     local_window(&window)?;
-    // Links are built here from fixed origins; the renderer names only a
-    // destination and, for the changelog, a version that is validated.
+
     let url = match (destination.as_str(), version) {
         ("changelog", Some(version)) => updater::changelog_url(&version)?,
         ("changelog", None) => updater::CHANGELOG.to_owned(),
@@ -742,8 +716,7 @@ fn main() {
         ))
         .menu(|app| {
             use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-            // The native predefined macOS Quit terminates directly, bypassing
-            // asynchronous drain. Both Cmd-Q and the menu must use our handler.
+
             let quit =
                 MenuItem::with_id(app, "app-quit", "Quit Scarlett", true, Some("CmdOrCtrl+Q"))?;
             let open =
@@ -791,9 +764,7 @@ fn main() {
             reddit_batch_step,
             reddit_batch_continue,
             reddit_batch_cancel,
-            connect_codex,
             remove_account,
-            cancel_login,
             browser_profiles,
             import_x_profile,
             reconnect_x,
@@ -838,8 +809,7 @@ fn main() {
                 directory.join(format!("open-agent-api{suffix}")),
                 resources.join("runtime"),
             )));
-            // ~/Library/Logs/Scarlett Node on macOS, %LOCALAPPDATA%\Scarlett
-            // Node\logs on Windows. Without one the node's stderr is dropped.
+
             let logs = if cfg!(target_os = "macos") {
                 app.path().home_dir()
             } else {
@@ -871,8 +841,7 @@ fn main() {
                 .set_web_browser_concurrency(saved.web_browser_concurrency)
                 .map_err(|_| "invalid desktop browser concurrency")?;
             app.state::<Arc<Node>>().set_web(saved.serve_web);
-            // Device sleep and wake reach the supervised node on its owner
-            // pipe; without them the node's own clock check still notices.
+
             power::watch(app.state::<Arc<Node>>().inner().clone());
             let updater = Arc::new(Updater::new(
                 app.package_info().version.to_string(),
@@ -885,8 +854,7 @@ fn main() {
             let launch = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let shell: Arc<dyn updater::Shell> = Arc::new(app_shell(&launch));
-                // Finish or report an update first, then start serving again
-                // if the node was serving when Scarlett last closed.
+
                 let resume = updater.on_launch(shell.clone()).await;
                 let wanted = launch
                     .state::<Arc<Preferences>>()
@@ -911,14 +879,6 @@ fn main() {
                     }
                 }
                 updater.run(shell).await;
-            });
-            let login_node = app.state::<Arc<Node>>().inner().clone();
-            tauri::async_runtime::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-                loop {
-                    tick.tick().await;
-                    login_node.finish_login().await;
-                }
             });
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -1047,14 +1007,11 @@ mod tests {
         }
         assert!(local_url(&"tauri://localhost".parse().unwrap()));
     }
-    // Regression for the installed Windows round trip: a fresh app beside a
-    // paired identity, two X accounts and an attempt left pending by an earlier
-    // process must stop showing Pair node promptly. Its first status therefore
-    // never verifies or launches the bundled Claude runtime, even a valid one.
+
     #[tokio::test]
     async fn status_reports_a_paired_identity_without_the_claude_runtime() {
         use sha2::Digest;
-        // Windows creates private directories only through the real node helper.
+
         let supplied = std::env::var_os("SCARLETT_TEST_NODE_BINARY").map(std::path::PathBuf::from);
         assert!(
             cfg!(unix) || supplied.is_some(),
@@ -1089,15 +1046,14 @@ mod tests {
             "files": [{"path": format!("claude/claude{suffix}"), "bytes": runtime.len(),
                 "sha256": format!("{:x}", sha2::Sha256::digest(runtime))}]});
         std::fs::write(resources.join("COMPONENTS.json"), manifest.to_string()).unwrap();
-        // The local API's helper is the node binary beside it, as installed.
+
         let api = LocalApi::new(
             &state,
             binary.with_file_name(format!("open-agent-api{suffix}")),
             resources,
         );
         if supplied.is_some() {
-            // Seed protected synthetic inventory without authenticating with X.
-            // The helper creates the same private files and ACLs used by the app.
+
             let homes = state.join("accounts");
             node::private_dir_with_helper(&homes, &binary).unwrap();
             let mut accounts = Vec::new();
@@ -1157,7 +1113,7 @@ mod tests {
             assert_eq!(snapshot.accounts.len(), 2);
             assert!(snapshot.observation.is_some(), "local status failed");
         }
-        // Claude has its own status, which does verify this valid runtime.
+
         assert!(api.claude.snapshot().await.available);
         assert!(api.claude.integrity_checked());
     }

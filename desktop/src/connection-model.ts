@@ -67,7 +67,6 @@ export function routeSource(r?: Route) {
   if (!r) return "Unknown";
   return r.override ? "Saved override" : "Service default";
 }
-// Codex and X accept 32 accounts per device; Reddit accepts 100 (accounts.go).
 export const accountLimit = (s: string) => (s === "reddit_read" ? 100 : 32);
 export const keyOf = (a: { service: string; id: string }) => a.service + ":" + a.id;
 export function suggest(s: string, accounts: Account[], routes: Route[]) {

@@ -36,15 +36,22 @@ func redditPoolFixture(t *testing.T) (*servicePool, accountFile) {
 	return p, f
 }
 
-func TestRedditRelayAdvertisementRequiresOptIn(t *testing.T) {
+func TestRedditRelayAdvertisementFollowsRelayState(t *testing.T) {
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
 	p, _ := redditPoolFixture(t)
-	p.config.XRelay = false
-	if len(healthKind(t, p, "reddit_read").ProofModes) != 0 {
-		t.Fatal("relay advertised before opt-in")
+	if !slices.Equal(healthKind(t, p, "reddit_read").ProofModes, []string{"relay"}) {
+		t.Fatal("missing advertised Reddit relay proof mode")
 	}
-	p.config.XRelay = true
-	if !slices.Equal(healthKind(t, p, "reddit_read").ProofModes, []string{"mpc", "relay"}) {
-		t.Fatal("missing advertised Reddit proof modes")
+	worker.RestRelayForTests()
+	if len(healthKind(t, p, "reddit_read").ProofModes) != 0 {
+		t.Fatal("relay advertised while resting")
+	}
+	worker.ResetRelayHaltForTests()
+	worker.HaltRelay("synthetic misuse")
+	h := healthKind(t, p, "reddit_read")
+	if len(h.ProofModes) != 0 || h.LastErrorCode != "relay_misuse" || h.Capacity != 0 {
+		t.Fatalf("halted Reddit relay advertised %+v", h)
 	}
 }
 
@@ -91,8 +98,7 @@ func TestRedditPoolAdmitsOneHundredAccountsAndSerializesHealth(t *testing.T) {
 	for _, account := range f.Accounts {
 		saveVerifiedRedditFixture(t, p, account.Path, "t2_"+account.ID, "User-"+account.ID)
 	}
-	// Acquire up to the 32-job coordinator ceiling at once, then rotate across
-	// all 100 pooled identities and verify health serialization at 100 accounts.
+
 	seen := map[string]bool{}
 	for round := 0; len(seen) < 100; round++ {
 		leases := []*accountLease{}
@@ -129,7 +135,7 @@ func TestRedditPoolAdmitsOneHundredAccountsAndSerializesHealth(t *testing.T) {
 	if len(status) != 100 || !validAccountStatuses(status) {
 		t.Fatalf("100-account Reddit status invalid: len=%d", len(status))
 	}
-	// Reloading account-health.json with 100 resting Reddit entries must succeed.
+
 	reloaded := poolFixture(t, "reddit_read")
 	reloaded.config.StateDir = p.config.StateDir
 	reloaded.config.AccountsFile = p.config.AccountsFile
@@ -257,8 +263,6 @@ func TestRedditVerifiedAccountsStartReadyAndRecoverFromRest(t *testing.T) {
 		t.Fatalf("expected unreachable with rest window, got %+v", got)
 	}
 
-	// Expire the rest window; the next refresh should restore ready without
-	// falling back to configured or polling Reddit.
 	p.mu.Lock()
 	lease.account.entry.restUntil = time.Now().Add(-time.Second)
 	p.mu.Unlock()
@@ -270,7 +274,6 @@ func TestRedditVerifiedAccountsStartReadyAndRecoverFromRest(t *testing.T) {
 		t.Fatalf("expected account to return to ready after rest expiry, got %+v", got)
 	}
 
-	// An expired session must stay auth_required across refreshes.
 	lease2, ok := p.acquireAccount("reddit_read")
 	if !ok {
 		t.Fatal("second Reddit account unavailable")

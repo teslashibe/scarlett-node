@@ -120,8 +120,7 @@ func TestStateDirectoryAndIdentityRejectSymlinks(t *testing.T) {
 }
 
 func TestProtectedPairCodeTerminal(t *testing.T) {
-	// A local PTY check invokes this test with stdin attached to a terminal.
-	// Ordinary CI has no terminal and still covers protected pipe input above.
+
 	if os.Getenv("SCARLETT_TEST_PAIR_TTY") != "1" || !term.IsTerminal(int(os.Stdin.Fd())) {
 		t.Skip("no terminal attached")
 	}

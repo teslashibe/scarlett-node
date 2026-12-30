@@ -15,8 +15,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Executables NSIS replaces; each must be unlocked before an installer runs,
-// or NSIS stops on an abort/retry dialog.
 var installedExecutables = []string{"scarlett-node-desktop.exe", "scarlett-node.exe", "scarlett-prover.exe", "open-agent-api.exe"}
 
 func waitUnlocked(dir string, limit time.Duration) error {
@@ -49,7 +47,7 @@ func runInstaller(ctx context.Context, installer string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	// Passive (/P) shows progress only; /UPDATE keeps shortcuts and settings.
+
 	cmd := exec.CommandContext(ctx, installer, "/P", "/UPDATE")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: false}
 	if err := cmd.Run(); err != nil {
@@ -95,7 +93,7 @@ func (g *Guard) install(ctx context.Context, p *Pending) error {
 	if err := runInstaller(ctx, p.Staged); err != nil {
 		return err
 	}
-	// The installer just used is the rollback source for the next update.
+
 	return copyFile(p.Staged, filepath.Join(g.Updates, "installed", p.To+".exe"))
 }
 
@@ -129,7 +127,6 @@ func processAlive(pid int) bool {
 	return event == uint32(windows.WAIT_TIMEOUT)
 }
 
-// terminateProcess asks the app to close, or ends it with force.
 func terminateProcess(pid int, force bool) {
 	args := []string{"/PID", fmt.Sprint(pid)}
 	if force {

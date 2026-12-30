@@ -32,8 +32,7 @@ func TestWebRuntimeCheckCommand(t *testing.T) {
 	if err := webRuntimeCommand([]string{"check", "--resources", resources}, &out); err != nil || out.String() != "{\"webRuntime\":\"passed\"}\n" || got[0] != resources || got[1] != state || got[2] != false {
 		t.Fatal("check", err, out.String(), got)
 	}
-	// Without --resources the X login runtime's order applies: the desktop's
-	// SCARLETT_X_LOGIN_RESOURCE_DIR first.
+
 	t.Setenv("SCARLETT_X_LOGIN_RESOURCE_DIR", resources)
 	out.Reset()
 	if err := webRuntimeCommand([]string{"check", "--with-browser"}, &out); err != nil || got[0] != resources || got[2] != true {
@@ -53,7 +52,7 @@ func TestWebRuntimeCheckCommand(t *testing.T) {
 	if err := webRuntimeCommand([]string{"check", "--resources", resources}, &out); err == nil || out.Len() != 0 {
 		t.Fatal("failed check printed passed")
 	}
-	// The real check refuses a directory without a runtime archive.
+
 	checkWebRuntime = previous
 	out.Reset()
 	if err := webRuntimeCommand([]string{"check", "--resources", resources}, &out); err == nil || out.Len() != 0 {
@@ -66,7 +65,7 @@ func TestWebRuntimeCheckCommand(t *testing.T) {
 	if _, err := none.Fetch(context.Background(), worker.BrowserFetchRequest{}); !errors.Is(err, worker.ErrBrowserUnavailable) {
 		t.Fatal("tier without a runtime fetched", err)
 	}
-	// An unresolvable resource directory gives no runtime at all.
+
 	tier, stop := startRuntimeBrowser(context.Background(), config.Config{StateDir: state})
 	stop()
 	if s := tier.Status(); s.Ready || s.Reason != "runtime_missing" {
@@ -74,9 +73,6 @@ func TestWebRuntimeCheckCommand(t *testing.T) {
 	}
 }
 
-// The real runtime manager behind the tier: with no runtime archive in the
-// resource directory it settles on a closed reason, refuses fetches as
-// unavailable, and stops cleanly.
 func TestRuntimeBrowserWithoutArchive(t *testing.T) {
 	resources, state := privateTestDir(t), privateTestDir(t)
 	t.Setenv("SCARLETT_X_LOGIN_RESOURCE_DIR", resources)
@@ -111,8 +107,7 @@ func TestBrowserRuntimeInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The address only; the credentials travel as the configured
-	// Proxy-Authorization value.
+
 	if u := upstreamProxyURL(proxy); u.String() != "http://proxy.synthetic.invalid:3128" || u.User != nil || proxy.Authorization == "" {
 		t.Fatal("proxy URL", u.Redacted())
 	}
@@ -125,10 +120,6 @@ func TestBrowserRuntimeInputs(t *testing.T) {
 	}
 }
 
-// A browser result the coordinator does not store is logged with its status
-// and code, and the error still reaches the worker. In production the network
-// host gate answered every upload with Go's plain 404 while the node logged
-// nothing; the job was served from the re-fetch and the gap went unseen.
 func TestLogBrowserUploadRefusal(t *testing.T) {
 	const job = "11111111-1111-4111-8111-111111111111"
 	manifest := coordinator.BrowserResult{

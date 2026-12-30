@@ -26,7 +26,6 @@ func powershell(t *testing.T, script string) []byte {
 	return out
 }
 
-// browserArgv reads the browser process's command line through CIM.
 func browserArgv(t *testing.T, m *Manager, tree []procInfo) []string {
 	t.Helper()
 	for _, p := range tree {
@@ -70,8 +69,6 @@ func splitCommandLine(line string) []string {
 	return out
 }
 
-// checkSockets: no connected non-loopback TCP connection owned by a Job
-// process; UDP endpoints (unconnected by definition) are counted.
 func checkSockets(t *testing.T, tree []procInfo) {
 	t.Helper()
 	pids := make([]string, 0, len(tree))
@@ -118,8 +115,6 @@ var (
 	procWindowThread = user32.NewProc("GetWindowThreadProcessId")
 )
 
-// checkPlatform on Windows: no visible top-level window owned by a Job
-// process, and every descendant of the helper is inside the Job.
 func checkPlatform(t *testing.T, _ platformSnapshot, h *helper, tree []procInfo) {
 	t.Helper()
 	inJob := map[uint32]bool{}
@@ -168,7 +163,6 @@ func checkPlatform(t *testing.T, _ platformSnapshot, h *helper, tree []procInfo)
 	}
 }
 
-// ownBytes is one process's memory by the measure treeBytes sums (working set).
 func ownBytes(pid int) uint64 { return workingSet(uint32(pid)) }
 
 func checkUnregistered(*testing.T, string) {}

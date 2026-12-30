@@ -14,9 +14,6 @@ import (
 
 const maxRedditSessionBytes = 65536
 
-// RedditSession is the private credential schema saved by the Reddit login
-// harvester. Proxy is part of the credential's sticky network affinity and is
-// always forwarded to reddit-go for authenticated requests.
 type RedditSession struct {
 	Username string            `json:"username,omitempty"`
 	Token    string            `json:"token"`
@@ -24,8 +21,6 @@ type RedditSession struct {
 	Proxy    string            `json:"proxy,omitempty"`
 }
 
-// VerifiedRedditIdentity is the stable user returned by Reddit's authenticated
-// /api/v1/me endpoint. Stamp binds it to exact private session file content.
 type VerifiedRedditIdentity struct {
 	ID       string `json:"id"`
 	Username string `json:"username,omitempty"`
@@ -66,16 +61,13 @@ func validRedditSession(session RedditSession) bool {
 			return false
 		}
 	}
-	// A token_v2 browser credential needs its web session and CSRF cookie to
-	// mint the OAuth bearer used by MeContext. Already-minted OAuth tokens may
-	// be used without cookies.
+
 	if session.Token == session.Cookies["token_v2"] {
 		return session.Cookies["reddit_session"] != "" && session.Cookies["csrf_token"] != ""
 	}
 	return true
 }
 
-// ParseRedditSession validates a private import using the same schema as a stored session.
 func ParseRedditSession(raw []byte) (RedditSession, bool) {
 	var session RedditSession
 	if len(raw) > maxRedditSessionBytes || decodePrivateJSON(raw, &session) != nil || !validRedditSession(session) {
@@ -113,15 +105,11 @@ func RedditConfigured(path string) bool {
 	return err == nil
 }
 
-// RedditSessionStamp returns the private, locally valid session content
-// fingerprint. An empty stamp means invalid credentials.
 func RedditSessionStamp(path string) string {
 	_, stamp, _ := readRedditSession(path)
 	return stamp
 }
 
-// ReadRedditSession returns a validated session for account verification. Its
-// cookie map belongs to the returned session and may be adjusted by the caller.
 func ReadRedditSession(path string) (RedditSession, error) {
 	session, _, err := readRedditSession(path)
 	return session, err
@@ -136,8 +124,6 @@ var newRedditIdentityClient = func(options *reddit.Options) redditIdentityClient
 	return reddit.New(options)
 }
 
-// VerifyRedditSession validates the session's own credentials with MeContext.
-// Browser sessions first mint their OAuth token through the same sticky proxy.
 func VerifyRedditSession(ctx context.Context, session RedditSession) (VerifiedRedditIdentity, error) {
 	if !validRedditSession(session) {
 		return VerifiedRedditIdentity{}, errors.New("invalid Reddit session")

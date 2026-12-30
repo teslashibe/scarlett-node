@@ -10,56 +10,34 @@ import (
 	"time"
 )
 
-// X refuses some accounts rather than some reads. A suspended account still
-// passes session validation and reads posts, but X answers its searches with
-// HTTP 404 and, now and then, with HTTP 200 carrying the
-// LatestTabSrpDenySuspendedUsers gate error instead of results. A locked
-// account (code 326) is refused until its owner unlocks it on x.com. Each of
-// those searches is a job the node accepted and failed, so the identity's
-// search (or, when locked, every read) rests here instead: the heartbeat then
-// reports no runnable capacity for it and the coordinator offers that work to
-// other nodes. The rest ends on its own, so an account X restores comes back
-// without anyone at the node, and a read that X answers with data ends the
-// search backoff.
-
-// xVerdict is what one proven X answer says about the account that asked.
 type xVerdict int
 
 const (
 	xVerdictOther xVerdict = iota
-	// xVerdictSearchNotFound is a SearchTimeline HTTP 404. Healthy accounts
-	// see one now and then; a suspended account sees little else.
+
 	xVerdictSearchNotFound
-	// xVerdictSuspended is X's search gate for suspended accounts.
+
 	xVerdictSuspended
-	// xVerdictAccountSuspended is code 64: X suspended the account from reads.
+
 	xVerdictAccountSuspended
-	// xVerdictLocked is code 326: X locked the account.
+
 	xVerdictLocked
 )
 
 const (
-	// xRefusalPeek bounds the part of an answer inspected. X's refusals are
-	// under a kilobyte; a larger answer is never read as one.
 	xRefusalPeek = 16 << 10
-	// xSearchMisses SearchTimeline 404s in a row start a search rest.
+
 	xSearchMisses = 3
-	// xSearchRestBase is the first such rest; each one after it, without a
-	// search that X answered with data in between, lasts twice as long, up
-	// to xSearchRestMax. The suspended gate rests search for xSearchRestMax.
+
 	xSearchRestBase = 30 * time.Minute
 	xSearchRestMax  = 6 * time.Hour
-	// xLockedRest is how long a locked account takes no reads before the node
-	// asks X again.
+
 	xLockedRest = time.Hour
 )
 
-// xRefusal is one identity's refusal state. Callers hold XClients.mu.
 type xRefusal struct {
-	// all is when a locked account may read again; search, when it may search.
 	all, search time.Time
-	// misses counts SearchTimeline 404s since the last search with data;
-	// rests counts the search rests started since then.
+
 	misses, rests int
 }
 
@@ -71,8 +49,6 @@ func (r *xRefusal) until(operation string) time.Time {
 	return at
 }
 
-// xAnswerTap keeps the start of a proven answer as x-go reads it, so the
-// verdict costs no read of its own and x-go's decode timing is unchanged.
 type xAnswerTap struct {
 	io.ReadCloser
 	operation string
@@ -97,8 +73,6 @@ func (t *xAnswerTap) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// verdict classifies the answer once x-go has read it: by its status, and by
-// its body when that was small enough to keep whole.
 func (t *xAnswerTap) verdict() xVerdict {
 	if t == nil {
 		return xVerdictOther
@@ -162,8 +136,6 @@ func xVerdictFrom(operation string, status int, body []byte) xVerdict {
 	return xVerdictOther
 }
 
-// noteXVerdict applies one answer to identity id's refusal state. It returns
-// the end of the rest it started, or zero.
 func (c *XClients) noteXVerdict(id string, answer xVerdict, now time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -204,8 +176,6 @@ func (c *XClients) noteXVerdict(id string, answer xVerdict, now time.Time) time.
 	return time.Time{}
 }
 
-// xSearchRestDoublings is how many times xSearchRestBase doubles before it
-// reaches xSearchRestMax.
 func xSearchRestDoublings() int {
 	n := 0
 	for xSearchRestBase<<n < xSearchRestMax {
@@ -214,8 +184,6 @@ func xSearchRestDoublings() int {
 	return n
 }
 
-// noteXSearchServed ends identity id's search backoff: X answered one of its
-// searches with data.
 func (c *XClients) noteXSearchServed(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -224,8 +192,6 @@ func (c *XClients) noteXSearchServed(id string) {
 	}
 }
 
-// xRefusalLine is the node log line for a rest that answer started on
-// account (local ID) with handle username. It names no session contents.
 func xRefusalLine(account, username string, answer xVerdict, until time.Time) string {
 	who := "x account " + account
 	if username != "" {

@@ -1,8 +1,3 @@
-//! What a verifier accepts for a Reddit read: one public GET to www.reddit.com
-//! or oauth.reddit.com whose host, operation and exact request target are pinned
-//! by the job. Only Reddit's session cookies and OAuth bearer values are hidden.
-//! Listing pages after the first must use the cursor recorded from their source.
-
 use std::{collections::BTreeMap, ops::Range, str};
 
 use anyhow::{Context, Result, bail};
@@ -10,21 +5,14 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{
-    policy::find,
-    xpolicy::{self, Exchange, ProofMode},
-};
+use crate::xpolicy::{self, Exchange, ProofMode, find};
 
 pub const WWW_HOST: &str = "www.reddit.com";
 pub const OAUTH_HOST: &str = "oauth.reddit.com";
 pub const MAX_RECV: usize = 5 << 20;
-// Count serialized bytes too. Control characters and quotes can make the
-// durable representation much larger than a decoded response.
+
 const MAX_ENCODED_EXCHANGE: usize = 6 << 20;
 
-/// Reserve space for the payload, at most MAX_EXCHANGES fulfilled 200 bodies,
-/// any extra unfulfilled attempts (whose non-200 bodies are cleared), and the
-/// bounded receipt envelope.
 #[cfg(unix)]
 pub fn receipt_bound(payload_bytes: usize, attempts: usize) -> u64 {
     let fulfilled = attempts.min(MAX_EXCHANGES);
@@ -44,9 +32,6 @@ const POST_INFO: &str = "post_info";
 const POST_COMMENTS: &str = "post_comments";
 const PAGED: &[&str] = &[SEARCH, SUBREDDIT_SEARCH, SUBREDDIT_LISTING];
 
-/// One read the job pays for. `target` is the exact origin-form request target,
-/// including its encoded query. `cursor_from: k` replaces nothing in `target`:
-/// the request must add the `after` cursor returned by exchange k.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
@@ -66,7 +51,7 @@ struct Job {
     #[serde(default)]
     max_attempts: Option<usize>,
     #[serde(default)]
-    proof_mode: ProofMode,
+    proof_mode: Option<ProofMode>,
     #[serde(default)]
     proof_policy: Option<String>,
 }
@@ -74,8 +59,7 @@ struct Job {
 pub fn proof_mode(job: &Value) -> Result<ProofMode> {
     let job: Job = serde_json::from_value(job.clone()).context("invalid reddit.read job")?;
     match (job.proof_mode, job.proof_policy.as_deref()) {
-        (ProofMode::Mpc, None) => Ok(ProofMode::Mpc),
-        (ProofMode::Relay, Some(crate::relay::REDDIT_POLICY)) => Ok(ProofMode::Relay),
+        (Some(ProofMode::Relay), Some(crate::relay::REDDIT_POLICY)) => Ok(ProofMode::Relay),
         _ => bail!("Reddit proof mode and policy do not match"),
     }
 }
@@ -122,8 +106,7 @@ pub fn validate_job(job: &Value) -> Result<(Vec<Spec>, usize)> {
             }
         }
     }
-    // Each logical page has one JSON attempt and, after a 403, one exact HTML
-    // fallback attempt. Successful first reads leave the other attempt unused.
+
     let max = job.max_attempts.unwrap_or(2 * n);
     if !(n..=MAX_ATTEMPTS).contains(&max) {
         bail!("max_attempts must be between the number of exchanges and {MAX_ATTEMPTS}");
@@ -131,8 +114,6 @@ pub fn validate_job(job: &Value) -> Result<(Vec<Spec>, usize)> {
     Ok((job.exchanges, max))
 }
 
-/// All reads in one job use one TLS server name, so a relay session can be
-/// authorized before the request's public bytes arrive.
 pub fn specs_host(specs: &[Spec]) -> Result<&str> {
     let first = specs.first().context("reddit.read has no exchanges")?;
     if !valid_host(&first.host) || specs.iter().any(|s| s.host != first.host) {
@@ -145,7 +126,6 @@ pub fn valid_host(host: &str) -> bool {
     host == WWW_HOST || host == OAUTH_HOST
 }
 
-/// The read a request asks for, before a response exists.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadRequest {
     pub operation: String,
@@ -156,9 +136,7 @@ pub struct ReadRequest {
 fn exchange_for(request: ReadRequest, http_status: u16, body: String) -> Exchange {
     Exchange {
         operation: request.operation,
-        // Reddit receipts reuse the durable X exchange envelope. The empty
-        // query_id distinguishes no GraphQL operation; target and host carry
-        // the exact public request binding instead.
+
         query_id: String::new(),
         variables: json!({"target": request.target}),
         features: Some(json!({"host": request.host})),
@@ -178,8 +156,6 @@ fn request_of(exchange: &Exchange) -> Result<ReadRequest> {
     Ok(ReadRequest { operation: exchange.operation.clone(), host: host.to_owned(), target: target.to_owned() })
 }
 
-/// Whether a response fulfils its read, and the listing cursor a later page
-/// may use. Empty search/listing pages are valid completed public reads.
 pub fn outcome(exchange: &Exchange) -> (bool, Vec<String>) {
     if exchange.http_status != 200 {
         return (false, Vec::new());
@@ -232,8 +208,6 @@ fn listing(value: &Value) -> Option<&Value> {
     value.get("data")
 }
 
-/// The cursor in a faceplate-partial's src, at the same HTML attribute and
-/// query locations reddit-go reads. Other HTML-looking strings are not cursors.
 fn html_cursor(body: &str, search: bool) -> Option<String> {
     let mut rest = body;
     while let Some(start) = rest.find("<faceplate-partial") {
@@ -347,9 +321,6 @@ fn canonical_post_permalink_id(path: &str) -> Option<&str> {
     }
 }
 
-/// Exact HTML fallbacks reddit-go derives from a pinned JSON read. A listing's
-/// initial HTML URL and its cursor URL are both derived here; no other HTML
-/// endpoint can fulfil the JSON exchange.
 fn html_alternatives(spec: &Spec) -> Result<Vec<String>> {
     if spec.host != WWW_HOST {
         return Ok(Vec::new());
@@ -417,7 +388,6 @@ fn format_target(path: &str, query: &BTreeMap<String, String>) -> String {
     format!("{path}?{encoded}")
 }
 
-/// Go's url.QueryEscape, used by reddit-go for every derived HTML target.
 fn form_encode(value: &str) -> String {
     let mut out = String::new();
     for &b in value.as_bytes() {
@@ -441,10 +411,7 @@ pub fn check(server_name: &str, sent: &[u8], sent_hidden: &[Range<usize>], recei
     if received.len() > MAX_RECV {
         bail!("Reddit response is too large");
     }
-    // Persist only the decoded body. Response headers can carry session cookies.
-    // Non-200 responses (such as 301 permalink redirects or 403 refusals before
-    // HTML fallback) never contribute fulfilled data or cursors, so omit their
-    // HTML bodies from the durable receipt.
+
     let (status, mut body) = xpolicy::response_body_limit(received, MAX_RECV_BODY)?;
     if status != 200 {
         body.clear();
@@ -456,7 +423,6 @@ pub fn check(server_name: &str, sent: &[u8], sent_hidden: &[Range<usize>], recei
     Ok(exchange)
 }
 
-/// The request half of `check`, also used before a relay authorizes a read.
 pub fn check_request(sent: &[u8], sent_hidden: &[Range<usize>]) -> Result<ReadRequest> {
     let head_end = find(sent, b"\r\n\r\n").context("no request header terminator")?;
     if sent.len() != head_end + 4 {
@@ -490,7 +456,6 @@ pub fn check_request(sent: &[u8], sent_hidden: &[Range<usize>]) -> Result<ReadRe
     Ok(ReadRequest { operation, host: host.to_owned(), target: target.to_owned() })
 }
 
-/// Validate a raw supplier request and return the host to dial.
 pub fn request_host(sent: &[u8]) -> Result<String> {
     check_request(sent, &[]).map(|request| request.host)
 }
@@ -566,7 +531,7 @@ fn valid_comments_html_path(path: &str) -> bool {
     if canonical_post_permalink_id(path).is_some() {
         return true;
     }
-    // A comment continuation keeps the post id and ends in /comment/<id>/.
+
     let parts: Vec<&str> = path.split('/').collect();
     let comments = parts.iter().position(|part| *part == "comments");
     let comment = parts.iter().position(|part| *part == "comment");
@@ -580,7 +545,6 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// url.PathEscape may leave a subreddit name's escaped slash in this segment.
 fn valid_path_segment(segment: &str) -> bool {
     if segment.is_empty() || segment.len() > 128 {
         return false;
@@ -639,8 +603,6 @@ fn cursor_parameter(target: &str) -> Result<Option<&str>> {
     Ok(found)
 }
 
-/// The target without its cursor, and its decoded cursor value. Parameter
-/// order and every other encoded byte stay exact for binding.
 fn strip_cursor(target: &str) -> Result<(String, Option<String>)> {
     let Some(cursor_pair) = cursor_parameter(target)? else {
         return Ok((target.to_owned(), None));
@@ -713,8 +675,6 @@ fn header_lines<'a>(sent: &'a [u8], mut start: usize, head_end: usize, hidden: &
     Ok(lines)
 }
 
-/// Byte ranges hidden from the verifier: Reddit session cookie values and the
-/// token after an Authorization header's revealed `Bearer `.
 pub fn secret_spans(sent: &[u8], head_end: usize) -> Result<Vec<Range<usize>>> {
     let (mut spans, mut seen) = (Vec::new(), Vec::new());
     let mut once = |name: &str| {

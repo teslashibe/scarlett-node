@@ -18,20 +18,11 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// A synthetic x.com home page and ondemand.s bundle that satisfy x-go's
-// transaction-ID bootstrap, so a fixture construction makes the same four
-// unproven requests as production: Viewer, UserByRestId, the home page and
-// the script. Nothing here reaches a network.
 const (
 	xFixtureHome     = `<html><head><meta name="twitter-site-verification" content="AAAAAAAAAAA"/></head><body><svg id="loading-x-anim-0"><g><path d="M0 0 0 0 C1 2 3 4"/><path d="M0 0 0 0 C1 2 3 4 5 6 7 8 9 10 11 12"/></g></svg><script>a={,7:"ondemand.s",7:"abc123"}</script></body></html>`
 	xFixtureOndemand = `(a[0], 16)(a[1], 16)`
 )
 
-// xFakeX stands in for X behind Base: it answers the construction-time reads
-// and bootstrap fetches and counts them. brokenHome makes the home page 404,
-// which leaves a client without transaction-ID material. viewerStatus makes
-// the Viewer read answer that HTTP status instead (-1: a transport failure),
-// and down fails every request at the transport.
 type xFakeX struct {
 	validation, viewer, bootstrap atomic.Int32
 	brokenHome, down              atomic.Bool
@@ -74,9 +65,6 @@ func (f *xFakeX) counts() (validation, bootstrap int32) {
 	return f.validation.Load(), f.bootstrap.Load()
 }
 
-// xProfileProof is a proving transport for profile leases: it records the
-// screen names it was asked to prove and the auth cookie each request carried,
-// and can hold a request until released.
 type xProfileProof struct {
 	mu       sync.Mutex
 	names    []string
@@ -114,15 +102,13 @@ func (p *xProfileProof) seen() []string {
 	return append([]string(nil), p.names...)
 }
 
-// xWarmFixture is a profile lease, a fresh cache and a fake X behind Base.
 func xWarmFixture(t *testing.T, username string) (config.Config, coordinator.Lease, *XClients, *xFakeX) {
 	t.Helper()
 	c, l, _ := xFixture(t, coordinator.XRequest{Operation: "profile", Username: username})
 	c.LocalAccountID = "fixture-account"
 	clients := NewXClients()
 	clients.log = io.Discard
-	// The 1 s gap is x-go's and not under test here; the measurement test
-	// keeps it.
+
 	clients.minGap = 5 * time.Millisecond
 	t.Cleanup(clients.Stop)
 	return c, l, clients, &xFakeX{}
@@ -132,8 +118,6 @@ func xRun(c config.Config, l coordinator.Lease, clients *XClients, fake *xFakeX,
 	return X{Config: c, Base: fake, Proof: proof, Clients: clients}.Run(context.Background(), l)
 }
 
-// A second job on a warm account performs only its proven read: no
-// session-validation reads and no bootstrap fetches reach Base.
 func TestXWarmClientSecondJobDoesOnlyProvenReads(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	proof := &xProfileProof{}
@@ -159,12 +143,10 @@ func TestXWarmClientSecondJobDoesOnlyProvenReads(t *testing.T) {
 	}
 }
 
-// Each job sees only its own binding: proofs for job B carry B's request, never
-// A's, and a request without a binding, or with a finished construction, is refused.
 func TestXBindingIsolation(t *testing.T) {
 	c, lA, clients, fake := xWarmFixture(t, "alpha")
 	cB, lB, _ := xFixture(t, coordinator.XRequest{Operation: "profile", Username: "bravo"})
-	// Same account (session path) for both jobs, different leases and tokens.
+
 	cB.XSession, cB.LocalAccountID = c.XSession, c.LocalAccountID
 	lB.VerifierToken = strings.Repeat("cd", 32)
 	proofA, proofB := &xProfileProof{}, &xProfileProof{}
@@ -182,13 +164,12 @@ func TestXBindingIsolation(t *testing.T) {
 	}
 	account := clients.account(c, c.LocalAccountID, c.XSession, nil)
 	path := "https://x.com/i/api/graphql/q/UserByScreenName?variables=%7B%7D&features=%7B%7D"
-	// No binding, no construction: refused before any transport.
+
 	r, _ := http.NewRequest("GET", path, nil)
 	if _, e := account.board.RoundTrip(r); !errors.Is(e, errUnprovenXCall) {
 		t.Fatal("unbound request passed", e)
 	}
-	// A construction that has finished lets nothing more through, not even
-	// the reads it allowed while running.
+
 	done := &xConstruction{}
 	done.done.Store(true)
 	for _, u := range []string{"https://x.com/i/api/graphql/q/Viewer?variables=%7B%7D", "https://x.com/", "https://abs.twimg.com/x.js"} {
@@ -197,8 +178,7 @@ func TestXBindingIsolation(t *testing.T) {
 			t.Fatal("finished construction still passed", u, e)
 		}
 	}
-	// A running construction allows each validation read once and refuses
-	// other API reads.
+
 	running := &xConstruction{}
 	before, _ := fake.counts()
 	for i, u := range []string{"https://x.com/i/api/graphql/q/Viewer?variables=%7B%7D", "https://x.com/i/api/graphql/q/Viewer?variables=%7B%7D", "https://x.com/i/api/graphql/q/UserByScreenName?variables=%7B%7D"} {
@@ -213,8 +193,6 @@ func TestXBindingIsolation(t *testing.T) {
 	}
 }
 
-// An auth failure on a proven read drops the warm client; the rebuild runs in
-// the background and the next job uses the fresh client.
 func TestXAuthFailureDropsClientAndRebuilds(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	if code := xRun(c, l, clients, fake, &xProfileProof{}); code != "" {
@@ -225,7 +203,7 @@ func TestXAuthFailureDropsClientAndRebuilds(t *testing.T) {
 	if code := xRun(c, l, clients, fake, &xProfileProof{status: 401}); code != "auth_required" {
 		t.Fatal("auth failure classified as", code)
 	}
-	// Dropped at once; rebuilt in the background with a real validation.
+
 	account.mu.Lock()
 	dropped, build := account.current != old, account.build
 	account.mu.Unlock()
@@ -247,8 +225,6 @@ func TestXAuthFailureDropsClientAndRebuilds(t *testing.T) {
 	}
 }
 
-// A changed session file rebuilds the client; the next job proves with the
-// new cookies.
 func TestXChangedSessionFileRebuildsClient(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	first := &xProfileProof{}
@@ -269,7 +245,7 @@ func TestXChangedSessionFileRebuildsClient(t *testing.T) {
 	if !strings.Contains(first.cookies[0], "synthetic-auth") || !strings.Contains(second.cookies[0], "rotated-auth") || strings.Contains(second.cookies[0], "synthetic-auth") {
 		t.Fatal("rebuilt client did not carry the new session")
 	}
-	// Writing the same content again is not a change.
+
 	if e := localfs.WriteAtomic(c.XSession, raw, true); e != nil {
 		t.Fatal(e)
 	}
@@ -281,8 +257,6 @@ func TestXChangedSessionFileRebuildsClient(t *testing.T) {
 	}
 }
 
-// Two concurrent jobs on one account each prove exactly their own exchanges
-// and follow their own cursor chains.
 func TestXConcurrentJobsOnOneAccountProveTheirOwnExchanges(t *testing.T) {
 	c, l, _ := xFixture(t, coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: 2})
 	c.LocalAccountID = "shared"
@@ -331,9 +305,6 @@ func TestXConcurrentJobsOnOneAccountProveTheirOwnExchanges(t *testing.T) {
 	}
 }
 
-// A background refresh rebuilds only the transaction-ID material: the job in
-// flight is neither blocked nor rebound, the validation reads are not
-// repeated, and the next job uses the new client with no unproven request.
 func TestXRefreshNeitherBlocksNorRebindsInFlightJob(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	if code := xRun(c, l, clients, fake, &xProfileProof{}); code != "" {
@@ -344,12 +315,11 @@ func TestXRefreshNeitherBlocksNorRebindsInFlightJob(t *testing.T) {
 	held := &xProfileProof{hold: make(chan struct{}), entered: make(chan struct{})}
 	result := make(chan string, 1)
 	go func() { result <- xRun(c, l, clients, fake, held) }()
-	<-held.entered // job A is inside its proof, holding the old client
+	<-held.entered
 	if e := account.refreshNow(); e != nil {
 		t.Fatal("refresh failed", e)
 	}
-	// The timer's refresh asks X once whether the session still holds: one
-	// Viewer read, while UserByRestId is answered from the last validated build.
+
 	if v, b := fake.counts(); v != 3 || fake.viewer.Load() != 2 || b != 4 {
 		t.Fatalf("refresh made %d validation reads (%d Viewer) and %d bootstrap fetches in total, want 3 (2) and 4", v, fake.viewer.Load(), b)
 	}
@@ -372,12 +342,12 @@ func TestXRefreshNeitherBlocksNorRebindsInFlightJob(t *testing.T) {
 	if v, b := fake.counts(); v != 3 || b != 4 || account.generation() != 2 {
 		t.Fatal("job after refresh made unproven requests", v, b)
 	}
-	// A refresh that would lose the transaction material keeps the current client.
+
 	fake.brokenHome.Store(true)
 	if e := account.refreshNow(); e == nil || account.generation() != 2 {
 		t.Fatal("refresh without transaction material replaced a working client", e)
 	}
-	// A refresh that finds the session file gone drops the client and stops.
+
 	if e := os.Rename(c.XSession, c.XSession+".away"); e != nil {
 		t.Fatal(e)
 	}
@@ -390,8 +360,7 @@ func TestXRefreshNeitherBlocksNorRebindsInFlightJob(t *testing.T) {
 	if e := os.Rename(c.XSession+".away", c.XSession); e != nil {
 		t.Fatal(e)
 	}
-	// A client dropped while its refresh runs is not replaced by the
-	// refreshed one, whose validation was only replayed.
+
 	slow := &xFakeX{}
 	slowClients := NewXClients()
 	slowClients.log = io.Discard
@@ -426,14 +395,14 @@ func TestXRefreshNeitherBlocksNorRebindsInFlightJob(t *testing.T) {
 	if e := <-refreshed; !errors.Is(e, errXDropped) || gated.generation() != 0 {
 		t.Fatal("refresh replaced a dropped client", e, gated.generation())
 	}
-	// The next job rebuilds with a real validation.
+
 	if code := (X{Config: c, Base: gate, Proof: &xProfileProof{}, Clients: slowClients}).Run(context.Background(), l); code != "" {
 		t.Fatal(code)
 	}
 	if v, _ := slow.counts(); v != 5 || slow.viewer.Load() != 3 {
 		t.Fatal("rebuild after a dropped refresh did not validate", v)
 	}
-	// The timer drives the same refresh.
+
 	fake.brokenHome.Store(false)
 	c.XRefresh = 30 * time.Millisecond
 	timed := NewXClients()
@@ -449,7 +418,7 @@ func TestXRefreshNeitherBlocksNorRebindsInFlightJob(t *testing.T) {
 	for ticking.generation() < 3 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Each timer refresh makes its one Viewer read and never repeats UserByRestId.
+
 	refreshes := ticking.generation()
 	timed.Stop()
 	if v, _ := tickFake.counts(); refreshes < 3 || tickFake.viewer.Load() < 3 || v-tickFake.viewer.Load() != 1 {
@@ -457,9 +426,6 @@ func TestXRefreshNeitherBlocksNorRebindsInFlightJob(t *testing.T) {
 	}
 }
 
-// A lease pinning a query ID the warm client was not built with is refused
-// before any proof is spent; the job rebuilds once with the override (no
-// validation reads) and completes. Later leases with that ID need nothing.
 func TestXLeaseQueryIDOverrideRebuildsOnceWithoutRevalidation(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	if code := xRun(c, l, clients, fake, &xProfileProof{}); code != "" {
@@ -492,15 +458,11 @@ func TestXLeaseQueryIDOverrideRebuildsOnceWithoutRevalidation(t *testing.T) {
 	}
 }
 
-// Warm builds each account once at start and the job path finds it ready; a
-// failed warm-up is reported without secrets and leaves the account to the
-// job path.
 func TestXWarmBuildsAccountsAtStart(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	var log strings.Builder
 	clients.log = &log
-	// Warm itself uses the default transport; the entries are created first so
-	// the fixture stands in for X. One account's session file is missing.
+
 	missing := c.XSession + ".missing"
 	clients.account(c, "main", c.XSession, fake)
 	clients.account(c, "spare", missing, fake)
@@ -521,16 +483,13 @@ func TestXWarmBuildsAccountsAtStart(t *testing.T) {
 	}
 }
 
-// A transport failure while building the client is not X refusing the
-// session: it reports x_request_failed, not auth_required, so the account is
-// not parked until its session file changes.
 func TestXBuildTransportFailureIsNotAnAuthFailure(t *testing.T) {
 	c, l, clients, _ := xWarmFixture(t, "fixture")
 	unreachable := roundTripFunc(func(r *http.Request) (*http.Response, error) { return nil, errors.New("synthetic dial failure") })
 	if code := (X{Config: c, Base: unreachable, Proof: &xProfileProof{}, Clients: clients}).Run(context.Background(), l); code != "x_request_failed" {
 		t.Fatal("unreachable X during construction classified as", code)
 	}
-	// X answering 401 to the validation read is an auth failure.
+
 	refused := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if strings.Contains(r.URL.Path, "/i/api/graphql/") {
 			return xResponse(r, 401, `{"errors":[{"code":32,"message":"Could not authenticate you"}]}`), nil
@@ -546,9 +505,6 @@ func TestXBuildTransportFailureIsNotAnAuthFailure(t *testing.T) {
 	}
 }
 
-// Measurement: unproven requests and wall time per job, cold (a client per
-// job, as before) against warm (one client per account). Fixture latencies
-// are synthetic; the counts are the primary result.
 func TestXWarmClientMeasurement(t *testing.T) {
 	if testing.Short() {
 		t.Skip("measurement")
@@ -586,14 +542,13 @@ func TestXWarmClientMeasurement(t *testing.T) {
 	warm.log = io.Discard
 	t.Cleanup(warm.Stop)
 	run("warm back-to-back", 0, func(int) *XClients { return warm })
-	// Production jobs arrive at least a heartbeat apart, past the 1 s gap.
+
 	spaced := NewXClients()
 	spaced.log = io.Discard
 	t.Cleanup(spaced.Stop)
 	run("warm spaced", 1100*time.Millisecond, func(int) *XClients { return spaced })
 }
 
-// The per-account cache never holds a session path or value in its log lines.
 func TestXClientLogLinesCarryNoSecrets(t *testing.T) {
 	c, _, clients, fake := xWarmFixture(t, "fixture")
 	var log strings.Builder

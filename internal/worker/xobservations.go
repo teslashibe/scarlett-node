@@ -2,7 +2,6 @@ package worker
 
 import "time"
 
-// ProviderRead is the last observed outcome of one operation, never the body or query.
 type ProviderRead struct {
 	HTTP   int   `json:"http"`
 	Code   int   `json:"code,omitempty"`
@@ -11,7 +10,6 @@ type ProviderRead struct {
 	At     int64 `json:"at"`
 }
 
-// ProviderReads is bounded by the provider's public operation catalog.
 type ProviderReads struct {
 	SearchRestUntil  int64         `json:"search_rest_until,omitempty"`
 	WarmupStage      string        `json:"warmup_stage,omitempty"`
@@ -46,7 +44,7 @@ func (a *xAccount) observeRead(w *xWarm, op string, b *xBinding, served bool) {
 			r.Gate = true
 		}
 	}
-	// A successful decode of a denial is not a successful read.
+
 	r.Served = r.Served && !r.Gate && r.Code == 0 && r.HTTP >= 200 && r.HTTP < 300
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -69,7 +67,6 @@ func (a *xAccount) observeRead(w *xWarm, op string, b *xBinding, served bool) {
 	}
 }
 
-// ObservedReads returns immutable samples only for this login.
 func (c *XClients) ObservedReads(path string, id VerifiedXIdentity) ProviderReads {
 	c.mu.Lock()
 	a := c.accounts[path]

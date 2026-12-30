@@ -20,8 +20,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// BrowserPin is browser/pin.json from the runtime archive: where the node
-// downloads Chrome for Testing and the exact tree it must extract to.
 type BrowserPin struct {
 	Version         string    `json:"version"`
 	Platform        string    `json:"platform"`
@@ -34,7 +32,6 @@ type BrowserPin struct {
 	Inventory       Inventory `json:"-"`
 }
 
-// Inventory is the exact extracted Chrome for Testing tree.
 type Inventory struct {
 	Files []InventoryFile `json:"files"`
 	Links []InventoryLink `json:"links"`
@@ -52,14 +49,12 @@ type InventoryLink struct {
 	Target string `json:"target"`
 }
 
-// Browser is a verified extracted Chrome for Testing.
 type Browser struct {
 	Dir        string
 	Executable string
 	Version    string
 }
 
-// Test hooks: the download host, the HTTP transport and the time source.
 var (
 	browserDownloadHost                   = "storage.googleapis.com"
 	browserTransport    http.RoundTripper = nil
@@ -87,8 +82,6 @@ func parseBrowserPin(pinRaw, inventoryRaw []byte, pins Pins) (BrowserPin, error)
 	return pin, nil
 }
 
-// validInventory refuses unsafe names, duplicates, links that leave the tree
-// or that another listed path would pass through, and a missing executable.
 func validInventory(pin BrowserPin) error {
 	seen := map[string]bool{}
 	links := map[string]bool{}
@@ -132,7 +125,6 @@ func linkInside(p, target string) bool {
 
 func browserBase(stateDir string) string { return filepath.Join(stateDir, "web-browser-bin") }
 
-// browserDir is where a pinned zip extracts: content-addressed by its digest.
 func browserDir(stateDir string, pin BrowserPin) string {
 	return filepath.Join(browserBase(stateDir), pin.SHA256[:16])
 }
@@ -142,13 +134,6 @@ func (pin BrowserPin) browser(stateDir string) Browser {
 	return Browser{Dir: dir, Executable: filepath.Join(dir, filepath.FromSlash(pin.Executable)), Version: pin.Version}
 }
 
-// EnsureBrowser returns the extracted pinned browser, downloading it first if
-// it is not there. The download uses normal system networking (never the web
-// egress proxy), Go's default roots, redirects only to the pinned host, a
-// byte cap of the pinned size and the pinned sha256. Extraction accepts only
-// inventory paths, with exact size, hash and mode, and symlinks only where
-// listed with their exact target. One attempt; the Manager retries with
-// backoff. It does not hash an existing extraction; VerifyBrowser does.
 func EnsureBrowser(ctx context.Context, cfg Config, pin BrowserPin) (Browser, error) {
 	base := browserBase(cfg.StateDir)
 	if err := stateDir(cfg.StateDir); err != nil {
@@ -327,7 +312,7 @@ func extractBrowser(zipPath, staging string, pin BrowserPin) error {
 			return invalid("browser entry digest mismatch")
 		}
 	}
-	// Links last, so no file is ever written through one.
+
 	for _, l := range pending {
 		dst := filepath.Join(staging, filepath.FromSlash(l.Path))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil || os.Symlink(l.Target, dst) != nil {
@@ -340,9 +325,6 @@ func extractBrowser(zipPath, staging string, pin BrowserPin) error {
 	return nil
 }
 
-// VerifyBrowser hashes the whole extracted browser against its inventory:
-// every listed file with its exact size, hash and (on Unix) mode, every listed
-// link with its exact target, and nothing else.
 func VerifyBrowser(dir string, inventory Inventory) error {
 	files := map[string]InventoryFile{}
 	links := map[string]string{}
@@ -392,7 +374,6 @@ func VerifyBrowser(dir string, inventory Inventory) error {
 	return nil
 }
 
-// verifyBrowserQuick is the per-start check: sizes, modes and link targets only.
 func verifyBrowserQuick(dir string, inventory Inventory) error {
 	for _, f := range inventory.Files {
 		info, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(f.Path)))
@@ -409,7 +390,6 @@ func verifyBrowserQuick(dir string, inventory Inventory) error {
 	return nil
 }
 
-// appBundle is the macOS .app that holds a CfT executable, or "".
 func appBundle(executable string) string {
 	if i := strings.Index(executable, ".app"+string(filepath.Separator)+"Contents"); i >= 0 {
 		return executable[:i+len(".app")]
@@ -417,7 +397,6 @@ func appBundle(executable string) string {
 	return ""
 }
 
-// cleanBrowserPartials removes interrupted downloads and extractions.
 func cleanBrowserPartials(stateDir string) {
 	for _, base := range []string{browserBase(stateDir), filepath.Join(stateDir, "web-runtime")} {
 		entries, err := os.ReadDir(base)
@@ -432,9 +411,6 @@ func cleanBrowserPartials(stateDir string) {
 	}
 }
 
-// gcBrowsers removes every other extracted browser version once the current
-// one has passed its launch probe. On macOS each old .app is unregistered
-// from LaunchServices first, so no record outlives its files.
 func gcBrowsers(stateDir, keep string, unregister func(app string)) error {
 	base := browserBase(stateDir)
 	entries, err := os.ReadDir(base)

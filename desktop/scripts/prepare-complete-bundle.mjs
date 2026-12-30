@@ -1,6 +1,3 @@
-// Developer build tooling. Uses explicitly reviewed binaries and vendor packages;
-// Explicit build preparation downloads pinned helper software; it never reads
-// account profiles or calls a model provider.
 import {execFileSync} from 'node:child_process';
 import {copyFileSync, cpSync, lstatSync, readdirSync, readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync} from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -8,8 +5,8 @@ import {dirname, resolve, join, isAbsolute, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const [node, prover, api, codexPackage, claudePackage] = process.argv.slice(2);
-if (process.argv.length !== 7) throw new Error('Supply absolute native node, prover and model API binaries, then the official unpacked Codex and Claude package directories');
+const [node, prover, api, claudePackage] = process.argv.slice(2);
+if (process.argv.length !== 6) throw new Error('Supply absolute native node, prover and model API binaries, then the official unpacked Claude package directory');
 const targets = {
   'darwin-arm64': 'aarch64-apple-darwin',
   'darwin-x64': 'x86_64-apple-darwin',
@@ -40,38 +37,18 @@ for (const [binary, expectedPath] of [[node,'github.com/teslashibe/scarlett-node
   if (binary === api && !info.includes('\tmod\tgithub.com/teslashibe/open-agent-api\tv0.1.32\th1:mlJKms7JWjCv1rc85kJdhlWUVF1tBZ9KYm1LrQKnu1Y=\n') &&
       !(info.includes('\tbuild\tvcs.revision=3a2559dbe65c85a051de40e2bbafc2639fb99e73\n') && info.includes('\tbuild\tvcs.modified=false\n'))) throw new Error('The model API must come from the reviewed v0.1.32 source');
 }
-for (const path of [codexPackage, claudePackage]) checkTree(path);
-const codexMeta = JSON.parse(readFileSync(join(codexPackage,'package.json'),'utf8'));
+checkTree(claudePackage);
 const claudeMeta = JSON.parse(readFileSync(join(claudePackage,'package.json'),'utf8'));
-if (codexMeta.name !== '@openai/codex' || codexMeta.version !== `0.159.2-${platform}` ||
-    claudeMeta.name !== `@anthropic-ai/claude-code-${platform}` || claudeMeta.version !== '2.1.286') throw new Error('Unexpected pinned native provider package');
-const vendor = join(codexPackage, 'vendor', triple);
-const codexExe = join(vendor, 'bin', 'codex' + suffix);
+if (claudeMeta.name !== `@anthropic-ai/claude-code-${platform}` || claudeMeta.version !== '2.1.286') throw new Error('Unexpected pinned native provider package');
 const claudeExe = join(claudePackage, 'claude' + suffix);
-for (const path of [codexExe, claudeExe, join(claudePackage, 'LICENSE.md')]) regular(path);
-if (execFileSync(codexExe, ['--version'], {encoding:'utf8', timeout:10000}).trim() !== 'codex-cli 0.159.2' ||
-    execFileSync(claudeExe, ['--version'], {encoding:'utf8', timeout:10000}).trim() !== '2.1.286 (Claude Code)') throw new Error('Native provider executable version mismatch');
+for (const path of [claudeExe, join(claudePackage, 'LICENSE.md')]) regular(path);
+if (execFileSync(claudeExe, ['--version'], {encoding:'utf8', timeout:10000}).trim() !== '2.1.286 (Claude Code)') throw new Error('Native provider executable version mismatch');
 
-const module = execFileSync('go', ['list', '-m', '-f', '{{.Version}} {{.Dir}}', 'github.com/teslashibe/open-agent-api'], {cwd:resolve(desktop,'..'),encoding:'utf8'}).trim();
-if (!module.startsWith('v0.1.32 ')) throw new Error('The shared Codex package must be pinned to v0.1.32');
-const moduleDir = module.slice('v0.1.32 '.length);
 const runtime = join(desktop, 'src-tauri', 'runtime');
 if (existsSync(runtime)) throw new Error('Generated runtime already exists; preserve it or remove only this generated directory before preparing a new build');
 mkdirSync(runtime, {recursive:true});
-// Keep the browser reader's dependency notices with the packaged Go binary.
 copyFileSync(join(desktop, '..', 'third_party', 'browserx', 'NOTICES.txt'), join(runtime, 'browser-reader-NOTICES.txt'));
-// Preserve the complete Codex vendor layout, including helper executables,
-// dylibs, package metadata and third-party notices needed by the native CLI.
-cpSync(vendor, join(runtime,'codex'), {recursive:true, dereference:false});
-copyFileSync(join(codexPackage,'package.json'), join(runtime,'codex','vendor-package.json'));
-// Keep the Anthropic binary unmodified, together with its full package/license.
 cpSync(claudePackage, join(runtime,'claude'), {recursive:true, dereference:false});
-for (const file of ['codex_profile.json', 'codex_scaffold.json']) {
-  copyFileSync(join(moduleDir,file), join(runtime,file));
-  // Go's module cache is read-only; generated bundle inputs must be writable
-  // so Tauri can safely update its own payload directory on subsequent builds.
-  chmodSync(join(runtime,file),0o644);
-}
 const binaries = join(desktop, 'src-tauri', 'binaries');
 mkdirSync(binaries, {recursive:true});
 for (const [name, source] of [['scarlett-node',node], ['scarlett-prover',prover], ['open-agent-api',api]]) {
@@ -80,12 +57,9 @@ for (const [name, source] of [['scarlett-node',node], ['scarlett-prover',prover]
   if (!suffix) chmodSync(destination,0o755);
 }
 const sidecars = [['scarlett-node',node], ['scarlett-prover',prover], ['open-agent-api',api]].map(([name,source]) => ({name,bytes:lstatSync(source).size,sha256:createHash('sha256').update(readFileSync(source)).digest('hex')}));
-// The login helper is a complete runtime resource, verified before COMPONENTS
-// inventories it and before signing modifies native payload bytes.
+
 execFileSync(process.execPath, [join(desktop, '..', 'scripts', 'prepare-x-login-runtime.mjs'), platform, join(runtime, 'x-login-runtime')], {stdio:'inherit'});
-// The web browser runtime is one verified archive plus web-runtime.json; its
-// driver reuses the x-login runtime's Node, and the node downloads the pinned
-// browser itself, so nothing here is a new Mach-O or PE for the signers.
+
 execFileSync(process.execPath, [join(desktop, '..', 'scripts', 'prepare-web-runtime.mjs'), platform, runtime, join(runtime, 'x-login-runtime')], {stdio:'inherit'});
 const files = [];
 function record(directory) {
@@ -97,7 +71,7 @@ function record(directory) {
 }
 record(runtime);
 writeFileSync(join(runtime,'COMPONENTS.json'),JSON.stringify({schemaVersion:1,target:triple,
-  codexVersion:'0.159.2',claudeVersion:'2.1.286',modelApiVersion:'0.1.32',sidecars,files},null,2)+'\n');
+  claudeVersion:'2.1.286',modelApiVersion:'0.1.32',sidecars,files},null,2)+'\n');
 const config = {bundle:{targets: suffix ? ['nsis'] : ['app','dmg'],
   externalBin:['binaries/scarlett-node','binaries/scarlett-prover','binaries/open-agent-api'],
   resources:{'runtime/':'runtime/'}}};

@@ -52,8 +52,7 @@ func controlled(t *testing.T) (*Store, *time.Time) {
 
 func waitForClose(t *testing.T, s *Store) {
 	t.Helper()
-	// Close has a bounded shutdown budget; persistence assertions need the
-	// optional final flush to finish even when that budget expires.
+
 	wait := 10 * time.Second
 	if deadline, ok := t.Deadline(); ok && time.Until(deadline) < wait {
 		wait = time.Until(deadline)
@@ -319,11 +318,9 @@ func TestReadBoundsRecordAfterAddingDerivedFields(t *testing.T) {
 	for i := 0; i < MaxSpans; i++ {
 		record.Spans = append(record.Spans, Span{Phase: "journal_lock", Source: "node", Outcome: "success"})
 	}
-	// Fill a valid stored record close to its byte limit, leaving derived
-	// missing-phase and unclassified fields absent as older snapshots may do.
 	for i := range record.Spans {
 		old := record.Spans[i]
-		record.Spans[i] = Span{Phase: "proof_journal_complete", Source: "node", Outcome: "invalid_gateway_response", StartMS: 0.123456789012345, DurationMS: 0.123456789012345}
+		record.Spans[i] = Span{Phase: "proof_journal_complete", Source: "node", Outcome: "web_browser_unavailable", StartMS: 0.123456789012345, DurationMS: 0.123456789012345}
 		raw, _ := json.Marshal(record)
 		if len(raw) > MaxAttemptBytes {
 			record.Spans[i] = old
@@ -396,7 +393,7 @@ func TestRetentionAndPercentileGrouping(t *testing.T) {
 		*now = now.Add(time.Duration(i) * time.Millisecond)
 		a.Finish("success")
 	}
-	other := s.Begin(Metadata{ID: "other", Operation: "profile", Pages: 1, ProofMode: "mpc"})
+	other := s.Begin(Metadata{ID: "other", Operation: "profile", Pages: 1, ProofMode: "relay"})
 	*now = now.Add(75 * time.Millisecond)
 	other.Finish("success")
 	snap := s.Snapshot()
@@ -427,7 +424,7 @@ func TestIdleFlushRemovesExpiredHistory(t *testing.T) {
 	*now = now.Add(Retention + time.Hour)
 	wall = wall.Add(Retention + time.Hour)
 	s.lastFlush = time.Now().Add(-2 * time.Second)
-	s.flush(false) // The idle Run loop reaches the same flush without new work.
+	s.flush(false)
 	if a.retained || len(s.attempts) != 0 || s.retainedBytes != 0 || s.dirty {
 		t.Fatal("idle flush did not prune and publish expired history")
 	}
@@ -446,7 +443,7 @@ func TestRestartPublishesExpiredHistoryCleanupWithoutNewWork(t *testing.T) {
 		t.Run(fmt.Sprintf("keep-recent=%t", keepRecent), func(t *testing.T) {
 			dir := privateDir(t)
 			now := time.Now().UTC()
-			expired := Record{ID: strings.Repeat("a", 64), Operation: "codex", ProofMode: "none", StartedAt: now.Add(-Retention - time.Hour), Outcome: "success", Spans: []Span{}, MissingPhases: []string{}}
+			expired := Record{ID: strings.Repeat("a", 64), Operation: "other", ProofMode: "none", StartedAt: now.Add(-Retention - time.Hour), Outcome: "success", Spans: []Span{}, MissingPhases: []string{}}
 			records := []Record{expired}
 			if keepRecent {
 				recent := expired
@@ -500,7 +497,7 @@ func TestRestartPublishesExpiredHistoryCleanupWithoutNewWork(t *testing.T) {
 func TestExpiredHistoryCleanupWaitsForValidHistory(t *testing.T) {
 	dir := privateDir(t)
 	now := time.Now().UTC()
-	expired := Record{ID: strings.Repeat("a", 64), Operation: "codex", ProofMode: "none", StartedAt: now.Add(-Retention - time.Hour), Outcome: "success", Spans: []Span{}, MissingPhases: []string{}}
+	expired := Record{ID: strings.Repeat("a", 64), Operation: "other", ProofMode: "none", StartedAt: now.Add(-Retention - time.Hour), Outcome: "success", Spans: []Span{}, MissingPhases: []string{}}
 	invalid := expired
 	invalid.ID = "invalid"
 	raw, err := json.Marshal(history{Version: Version, UpdatedAt: now, Attempts: []Record{expired, invalid}})
@@ -561,9 +558,6 @@ func TestCoalescedFlushAndBoundedClose(t *testing.T) {
 	waitForClose(t, blocked)
 }
 
-// BenchmarkAttemptRecording isolates optional collector cost. Production-like
-// fixture runs should add fixed provider/proof delays and compare enable/off
-// medians and p95 separately; no timing threshold belongs in unit tests.
 func BenchmarkAttemptRecording(b *testing.B) {
 	for _, enabled := range []bool{false, true} {
 		b.Run(fmt.Sprintf("enabled=%t", enabled), func(b *testing.B) {
@@ -584,10 +578,6 @@ func BenchmarkAttemptRecording(b *testing.B) {
 	}
 }
 
-// A ten-page relay search, sized as one is measured: about 20 spans before
-// the first page, 23 for each page and a quota snapshot per page. The whole
-// record is kept, it stays inside its bounds on disk and on export, and
-// nothing past the tenth page is recorded.
 func TestTenPageSearchKeepsEveryPage(t *testing.T) {
 	s := New(privateDir(t))
 	if s.Begin(Metadata{ID: "eleven", Operation: "search", Pages: MaxExchanges + 1, ProofMode: "relay"}) != nil {

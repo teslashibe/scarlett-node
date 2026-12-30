@@ -33,13 +33,13 @@ test("Resume relay asks inside the banner and resumes only once confirmed", () =
   assert.deepEqual(f.shown(), asking);
   assert.equal(f.cancel.focused, true);
   assert.equal(f.resumed(), 0);
-  // Polling re-renders the banner while the question is open.
+
   f.confirmation.render(true);
   assert.deepEqual(f.shown(), asking);
   f.click(f.confirm);
   assert.equal(f.resumed(), 1);
   assert.deepEqual(f.shown(), idle);
-  // A stale confirm click does not resume again.
+
   f.click(f.confirm);
   assert.equal(f.resumed(), 1);
 });
@@ -69,7 +69,7 @@ test("A halt that clears while asking ends the question", () => {
   f.click(f.resume);
   assert.equal(f.resumed(), 0);
   assert.deepEqual(f.shown(), none);
-  // A later halt starts at the first step again.
+
   f.confirmation.render(true);
   assert.deepEqual(f.shown(), idle);
 });
@@ -78,6 +78,6 @@ test("The app asks with its own controls: the macOS webview shows no native dial
   assert.doesNotMatch(main, /\b(confirm|alert|prompt)\(/);
   const banner = /<section id="relay-banner"[^>]*>(.*?)<\/section>/.exec(layout)?.[1] ?? "";
   for (const id of ["relay-resume", "relay-cancel", "relay-confirm", "relay-confirm-detail"]) assert.match(banner, new RegExp(`id="${id}"`));
-  // Labels and headings carry no closing period.
+
   for (const label of banner.matchAll(/<(?:button|h2)[^>]*>([^<]*)</g)) assert.doesNotMatch(label[1], /\.$/);
 });

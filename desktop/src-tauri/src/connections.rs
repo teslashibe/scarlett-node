@@ -1,6 +1,3 @@
-//! Fixed desktop operations. The webview cannot nominate a filesystem path.
-//! The picker retains paths and preview stamps natively. An import consumes
-//! exactly one reviewed row, even if the helper times out.
 use super::{Error, Node, Result, valid_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -76,7 +73,7 @@ struct Route {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
-    // Only the selected basename is displayed. Paths stay in the picker store.
+
     #[serde(skip_deserializing)]
     name: String,
     index: usize,
@@ -143,12 +140,10 @@ impl Route {
 fn project(raw: &[u8]) -> Result<Report> {
     let r: Report = serde_json::from_slice(raw).map_err(|_| Error::CommandFailed)?;
     if !code(&r.result)
-        // web + two service bases + (enumerated + saved) per service:
-        // Reddit 100 + 100, X 32 + 32 (accounts.go ceilings).
+
         || r.routes.len() > 267
         || r.files.len() > 99
-        // changed counts one service's saved routes without an override:
-        // up to 100 for Reddit.
+
         || r.changed > 100
         || !r.routes.iter().all(Route::valid)
         || !r
@@ -220,8 +215,7 @@ impl Node {
                 .await?,
         )
     }
-    // Share the app-owned login pipe and cancellation path with X. No
-    // credentials or browser paths are accepted from the webview.
+
     async fn reddit_login(&self, id: String, reconnect: Option<bool>) -> Result<Report> {
         if !valid_id(&id) {
             return Err(Error::InvalidInput);
@@ -314,7 +308,7 @@ impl Node {
                 if login.is_some() {
                     return Err(Error::LoginBusy);
                 }
-                // A password or batch Reddit sign-in holds its route until it saves.
+
                 let reddit = self.reddit_login.try_lock().map_err(|_| Error::LoginBusy)?;
                 if reddit.is_some() {
                     return Err(Error::LoginBusy);
@@ -427,7 +421,7 @@ impl Node {
                 if login.is_some() {
                     return Err(Error::LoginBusy);
                 }
-                // A password or batch Reddit sign-in holds its route until it saves.
+
                 let reddit = self.reddit_login.try_lock().map_err(|_| Error::LoginBusy)?;
                 if reddit.is_some() {
                     return Err(Error::LoginBusy);

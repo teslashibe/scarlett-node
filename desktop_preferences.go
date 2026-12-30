@@ -11,45 +11,26 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// Preferences contain only non-secret device settings. Admission still requires
-// current authenticated account health and coordinator acceptance.
 type desktopPreferences struct {
 	Schema       int  `json:"schema"`
 	LocalAPIPort int  `json:"local_api_port"`
 	Background   bool `json:"background"`
 	XConcurrency int  `json:"x_concurrency"`
-	// Updates is "notify" (the default: report updates, install on request)
-	// or "automatic" (install when accepted jobs finish). ResumeServing starts
-	// the node when the app opens; it follows the operator's last Start/Stop.
+
 	Updates       string `json:"updates"`
 	ResumeServing bool   `json:"resume_serving"`
-	// ServeWeb serves web pages as well. It is on unless the operator turned
-	// it off, so a device that never chose serves web after updating.
+
 	ServeWeb bool `json:"serve_web"`
-	// WebConcurrency is "Web pages at once": 0 is Auto, the node's adaptive
-	// limit (SCARLETT_WEB_CONCURRENCY=auto); 1-16 is a fixed number of pages.
-	// It applies when the node next starts.
+
 	WebConcurrency int `json:"web_concurrency"`
-	// WebBrowserConcurrency is "Browser pages at once", the share of web
-	// pages the hidden browser renders together: 0 is Auto (the node picks 1
-	// below 16 GiB of memory, else 2); 1-4 is SCARLETT_WEB_BROWSER_CONCURRENCY,
-	// which the app keeps within Web pages at once. It applies when the node
-	// next starts.
+
 	WebBrowserConcurrency int `json:"web_browser_concurrency"`
 }
 
-// desktopXConcurrencyMax is the node's own ceiling for simultaneous X and
-// Reddit jobs per service (internal/config, SCARLETT_X_CONCURRENCY and
-// SCARLETT_REDDIT_CONCURRENCY 1-32).
 const desktopXConcurrencyMax = 32
 
-// desktopWebConcurrencyMax bounds the desktop setting below the node's own
-// limit of 32 until the coordinator shares the verifier's web sessions out
-// between nodes.
 const desktopWebConcurrencyMax = 16
 
-// desktopWebBrowserConcurrencyMax is the node's own ceiling for browser
-// pages at once (internal/config, SCARLETT_WEB_BROWSER_CONCURRENCY 1-4).
 const desktopWebBrowserConcurrencyMax = 4
 
 func validDesktopWebConcurrency(n int) bool {
@@ -121,8 +102,7 @@ func desktopPreferencesCommand(action, path string, input io.Reader, out io.Writ
 		if input == nil || !decodeDesktopPreferences(input, &p) {
 			return fail
 		}
-		// Keep the original representation readable by desktop 0.1.3 on rollback.
-		// New capacity settings have their own private, versioned extension file.
+
 		raw, err := json.Marshal(struct {
 			Schema       int  `json:"schema"`
 			LocalAPIPort int  `json:"local_api_port"`
@@ -150,17 +130,13 @@ func decodeDesktopPreferences(input io.Reader, p *desktopPreferences) bool {
 	if err != nil || len(raw) > 1024 {
 		return false
 	}
-	// Existing schema-1 files have no X concurrency, lifecycle or web settings.
-	// Normalize the defaults on reads without writing or changing any account.
-	// Web pages at once and Browser pages at once default to Auto (zero).
+
 	*p = desktopPreferences{XConcurrency: 2, Updates: "notify", ServeWeb: true}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	return d.Decode(p) == nil && p.valid() && d.Decode(&struct{}{}) == io.EOF
 }
 
-// A separate extension lets an older installer read its device preferences.
-// The existing preference lock serializes both private files.
 type desktopThroughputPreferences struct {
 	Schema       int `json:"schema"`
 	XConcurrency int `json:"x_concurrency"`
@@ -189,8 +165,6 @@ func readDesktopThroughputPreferences(path string) (desktopThroughputPreferences
 	return p, nil
 }
 
-// Update and resume-on-launch settings, in their own extension file so that
-// earlier releases (0.1.3-0.1.12) still read preferences.json on rollback.
 type desktopLifecyclePreferences struct {
 	Schema        int    `json:"schema"`
 	Updates       string `json:"updates"`
@@ -220,10 +194,6 @@ func readDesktopLifecyclePreferences(path string) (desktopLifecyclePreferences, 
 	return p, nil
 }
 
-// Serving web pages, in its own extension file: desktop 0.1.13 and earlier
-// decode preferences.json and the other extensions strictly, so a new field in
-// any of them would stop the previous release starting after a rollback. They
-// never open this file. Absent, web is on.
 type desktopWebPreferences struct {
 	Schema   int   `json:"schema"`
 	ServeWeb *bool `json:"serve_web"`
@@ -251,9 +221,6 @@ func readDesktopWebPreference(path string) (bool, error) {
 	return *p.ServeWeb, nil
 }
 
-// "Web pages at once", in its own extension file for the same reason as the
-// web setting: every earlier release decodes its own files strictly and never
-// opens this one, so a rollback still starts. Absent, it is Auto (zero).
 type desktopWebCapacityPreferences struct {
 	Schema         int  `json:"schema"`
 	WebConcurrency *int `json:"web_concurrency"`
@@ -281,9 +248,6 @@ func readDesktopWebConcurrency(path string) (int, error) {
 	return *p.WebConcurrency, nil
 }
 
-// "Browser pages at once", in its own extension file for the same reason:
-// 0.1.17 and earlier decode their files strictly and never open this one, so
-// a rollback still starts. Absent, it is Auto (zero).
 type desktopBrowserCapacityPreferences struct {
 	Schema                int  `json:"schema"`
 	WebBrowserConcurrency *int `json:"web_browser_concurrency"`

@@ -1,4 +1,3 @@
-// Build-time integrity verification only; never reads operator profiles.
 import {createHash} from 'node:crypto';
 import {readFileSync, readdirSync, lstatSync, realpathSync} from 'node:fs';
 import {resolve, join, relative} from 'node:path';

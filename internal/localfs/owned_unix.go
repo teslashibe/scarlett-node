@@ -8,7 +8,6 @@ import (
 	"syscall"
 )
 
-// CheckOwnedDir validates without changing existing directory ownership or mode.
 func CheckOwnedDir(path string) error {
 	if err := CheckDir(path); err != nil {
 		return err

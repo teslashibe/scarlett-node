@@ -1,15 +1,15 @@
 export type Preferences = { schema: 1; local_api_port: number; background: boolean; x_concurrency: number; updates: "notify" | "automatic"; resume_serving: boolean; serve_web: boolean; web_concurrency: number; web_browser_concurrency: number };
-/** Maximum simultaneous X and Reddit jobs per service (SCARLETT_X_CONCURRENCY and SCARLETT_REDDIT_CONCURRENCY, 1-32). */
+
 export const MAX_X_CONCURRENCY = 32;
-/** Web pages at once: 0 is Auto (SCARLETT_WEB_CONCURRENCY=auto, the node's adaptive limit). */
+
 export const WEB_CONCURRENCY_CHOICES = [0, 2, 4, 8, 12, 16] as const;
 export function validWebConcurrency(n: number): boolean { return (WEB_CONCURRENCY_CHOICES as readonly number[]).includes(n); }
-/** Browser pages at once: 0 is Auto (the node picks 1 or 2 from its memory); 1-4 is SCARLETT_WEB_BROWSER_CONCURRENCY, never above Web pages at once. */
+
 export const WEB_BROWSER_CONCURRENCY_CHOICES = [0, 1, 2, 3, 4] as const;
 export function validWebBrowserConcurrency(n: number): boolean { return (WEB_BROWSER_CONCURRENCY_CHOICES as readonly number[]).includes(n); }
 export type Account = {
   id: string;
-  service: "codex" | "x_read" | "reddit_read";
+  service: "x_read" | "reddit_read";
   concurrency: number;
   username?: string;
 };
@@ -40,47 +40,34 @@ export type ServiceHealth = {
   capacity?: number;
   in_flight?: number;
   last_error_code?: string;
-  // Absent means MPC-TLS only, as for every node before the field existed.
   proof_modes?: string[];
-  // web only: "direct" or "proxy" (a local CONNECT proxy).
   egress?: string;
-  // web only: the hidden browser tier inside web capacity.
   browser?: BrowserHealth;
 };
 export type BrowserHealth = {
-  state?: string; // "ready" or "unavailable"
-  reason?: string; // set when unavailable, for example "browser_downloading"
+  state?: string;
+  reason?: string;
   capacity?: number;
   in_flight?: number;
-  version?: string; // Chrome for Testing version, when ready
+  version?: string;
 };
 export type ClaudeStatus = { available: boolean; connected: boolean; pending: boolean; error?: string | null };
-// How the coordinator sees this node take its offers, from its last
-// heartbeat reply. While suspect_until is ahead it sends the node no realtime
-// work and at most one background job; any accepted job resets both.
+
 export type DispatchHealth = {
-  missed_streak?: number; // offers in a row the node did not take in time
-  suspect_until?: string | null; // RFC 3339, null when not suspect
+  missed_streak?: number;
+  suspect_until?: string | null;
 };
 export type Snapshot = {
   local_api?: { available: boolean; running: boolean; ready: boolean; base_url?: string | null; claude_enabled: boolean };
   runtime_available: boolean;
   accounts_available: boolean;
   helper_available: boolean;
-  codex_login_available: boolean;
   paired: boolean;
   supervised: boolean;
-  login_pending: boolean;
-  login_error?: string | null;
   accounts: Account[];
-  // The node's saved keyed-relay halt is still on disk.
   relay_halt_marker?: boolean;
-  // The saved "Serve web pages" setting. Web needs no provider account.
   web_enabled?: boolean;
-  // The running node was started with the other web setting.
   web_restart_pending?: boolean;
-  // Whether a node this app starts with web runs the hidden browser:
-  // SCARLETT_WEB_BROWSER, else the node's platform default (off on Windows).
   web_browser?: boolean;
   observation?: {
     state?: string;
@@ -88,29 +75,21 @@ export type Snapshot = {
     in_flight?: number;
     unresolved_attempts?: number;
     last_heartbeat_at?: string;
-    // When the coordinator last answered a heartbeat. Earlier nodes omit it.
     last_heartbeat_ok_at?: string;
     dispatch_health?: DispatchHealth;
-    // Read only when dispatch_health lacks its streak.
     missed_streak?: number;
     accounts?: AccountHealth[];
     services?: ServiceHealth[];
     drain_requested?: boolean;
     relay_halted?: boolean;
-    // Present while keyed relay rests after sessions the verifier ended before
-    // opening this node's request; the rest ends on its own.
     relay_rest_until?: string;
-    // The attempt journal alone stops new work.
     journal_full?: boolean;
-    // This build's release and the coordinator's last release notice.
     release?: string;
     latest_release?: string;
     update_available?: boolean;
     update_required?: boolean;
   } | null;
 };
-// The node accepts at most eight accounts per provider (node.rs MAX_CODEX_ACCOUNTS).
-export const MAX_CODEX_ACCOUNTS = 8;
 export const errorMessage = (code: unknown): string =>
   ({
     invalid_input: "Check the account ID, capacity and cookie values",
@@ -119,9 +98,6 @@ export const errorMessage = (code: unknown): string =>
       "This node build does not support account management yet",
     identity_mismatch: "This login belongs to a different account. Add it as a new account",
     duplicate_account: "This account is already connected under another local name. Use the existing entry, or remove it before adding a new name",
-    account_limit: `Remove a Codex account first. Up to ${MAX_CODEX_ACCOUNTS} Codex accounts are supported on this device`,
-    cli_unavailable:
-      "The bundled Codex runtime is missing or incompatible",
     command_failed:
       "The node could not complete that action. For pairing, check the website before requesting another code",
     command_timeout:
@@ -129,7 +105,7 @@ export const errorMessage = (code: unknown): string =>
     already_running: "This app is already running the node",
     not_paired: "Pair this node first",
     login_busy: "Finish or cancel the current provider login first",
-    login_failed: "Codex login did not complete. You can reconnect",
+    login_failed: "Provider login did not complete. You can reconnect",
     claude_unavailable: "The bundled Claude runtime is missing or failed its integrity check",
     claude_login_failed: "Claude login did not complete. Reconnect using your subscription",
     api_unavailable: "The local model API is unavailable in this build",
@@ -161,8 +137,7 @@ export function canStart(s: Snapshot): boolean {
     !externalRuntime(s)
   );
 }
-// "Serve web pages" is saved at once; a running node picks it up when the
-// operator stops and starts it, so accepted jobs are never cut short.
+
 export function webServingNote(s: Snapshot): string {
   if (!s.web_restart_pending) return "";
   return s.web_enabled
@@ -173,8 +148,7 @@ export function webServingSaved(enabled: boolean, running: boolean): string {
   if (running) return `Web pages turned ${enabled ? "on" : "off"}. Stop and start the node to apply it`;
   return enabled ? "Web pages turned on. The node serves them when it starts" : "Web pages turned off";
 }
-// With web on, a node with no X account still starts and serves web pages,
-// so the copy must not say an X account is needed to earn.
+
 export function accountsEmptyText(s: Snapshot): string {
   return s.web_enabled === true
     ? "Web pages need no account. Connect an X or Reddit account to serve network jobs too"
@@ -185,22 +159,20 @@ export function servingNote(s: Snapshot): string {
     ? "Serve web pages, and X and Reddit jobs with the accounts connected to this device"
     : "Serve X and Reddit jobs with the accounts connected to this device";
 }
-// One tile in the activity rows: a short value and the note under it.
+
 export type Metric = { value: string; note: string };
 const webEntry = (s: Snapshot): ServiceHealth | undefined =>
   s.observation?.services?.find((v) => v.kind === "web");
-// Whether the running node serves web pages, from what it reports; the saved
-// setting while it is stopped. A running node without a web entry is unknown.
+
 function webOn(s: Snapshot): boolean | undefined {
   if (!nodeLive(s)) return s.web_enabled;
   const web = webEntry(s);
   if (web?.state === undefined) return undefined;
-  // A full receipt journal marks every service exhausted, web off included
-  // (main.go). Only an enabled web service reports its egress and browser.
+
   if (s.observation?.journal_full === true) return web.egress !== undefined || web.browser !== undefined;
   return web.state !== "not_added";
 }
-// Why an enabled web service is not taking new pages (services.go refreshWeb).
+
 const WEB_PAUSED: Record<string, string> = {
   relay_misuse: "Relay paused on this node",
   execution_uncertain: "Relay resting · resumes on its own",
@@ -224,8 +196,7 @@ export function webServing(s: Snapshot): Metric {
     return { value: "Paused", note: WEB_PAUSED[web.last_error_code ?? ""] ?? "Not taking new pages" };
   return { value: "On", note: s.web_restart_pending ? "Stop and start the node to turn off" : "Serving on this device" };
 }
-// Free web slots on the running node, like availableXSlots: none while it is
-// stopped, paused or the web service is not ready, and unknown without data.
+
 export function availableWebSlots(s: Snapshot): number | undefined {
   const web = webEntry(s);
   const state = s.observation?.state;
@@ -233,7 +204,7 @@ export function availableWebSlots(s: Snapshot): number | undefined {
   if (state !== "running" || s.observation?.drain_requested || (web.state !== "configured" && web.state !== "ready")) return 0;
   return Math.max(0, web.capacity - web.in_flight);
 }
-// The closed browser-tier reasons the node reports (services.go browserReasons).
+
 const BROWSER_UNAVAILABLE: Record<string, Metric> = {
   disabled: { value: "Off", note: "Relay pages only on this device" },
   web_unavailable: { value: "Paused", note: "Waiting for web pages" },
@@ -248,9 +219,7 @@ const BROWSER_UNAVAILABLE: Record<string, Metric> = {
   sandbox_unavailable: { value: "Unavailable", note: "Browser sandbox unavailable" },
   helper_failed: { value: "Unavailable", note: "Browser failed · retrying shortly" },
 };
-// The hidden browser renders web jobs that need one, such as pages behind a
-// bot check. It runs only inside a running node that serves web pages, and
-// that node checks memory, disk and the download before it is ready.
+
 export function hiddenBrowser(s: Snapshot): Metric {
   const on = webOn(s);
   if (on === undefined) return { value: "Unknown", note: "Waiting for node status" };
@@ -259,7 +228,7 @@ export function hiddenBrowser(s: Snapshot): Metric {
     return s.web_browser === false ? BROWSER_UNAVAILABLE.disabled : { value: "Off", note: "Checked when the node runs" };
   const browser = webEntry(s)?.browser;
   if (browser?.state === "ready") {
-    // How many pages it renders at once: Browser pages at once, within web's.
+
     const pages = browser.capacity;
     return pages !== undefined && Number.isInteger(pages) && pages >= 1 && pages <= 4
       ? { value: "Ready", note: `${pages} ${pages === 1 ? "page" : "pages"} at once` }
@@ -269,7 +238,7 @@ export function hiddenBrowser(s: Snapshot): Metric {
     return BROWSER_UNAVAILABLE[browser.reason ?? ""] ?? { value: "Unavailable", note: "Browser not ready" };
   return { value: "Unknown", note: "Waiting for node status" };
 }
-// A time the node wrote, as epoch ms. Go's zero time and junk read as none.
+
 function instant(value: unknown): number | undefined {
   if (typeof value !== "string") return undefined;
   const at = Date.parse(value);
@@ -284,15 +253,14 @@ function ago(ms: number): string {
   const hours = Math.floor(minutes / 60);
   return hours < 48 ? `${hours} h ago` : `${Math.floor(hours / 24)} days ago`;
 }
-// Scarlett holds an idle heartbeat for 20 s before it answers, so a minute
-// with no answer means the node is not reaching it.
+
 export const HEARTBEAT_LATE_MS = 60_000;
-// When Scarlett last answered this node's heartbeat.
+
 export function lastHeartbeat(s: Snapshot, now = Date.now()): Metric {
   if (!s.observation) return { value: "Unknown", note: "Waiting for node status" };
   const at = instant(s.observation.last_heartbeat_ok_at);
   if (!nodeLive(s)) {
-    // The app runs a node whose status has gone stale.
+
     if (s.supervised) return { value: at === undefined ? "Unknown" : ago(now - at), note: "Waiting for node status" };
     return at === undefined ? { value: "—", note: "Sent while the node runs" } : { value: ago(now - at), note: "Node stopped" };
   }
@@ -300,8 +268,7 @@ export function lastHeartbeat(s: Snapshot, now = Date.now()): Metric {
   return { value: ago(now - at), note: now - at <= HEARTBEAT_LATE_MS ? "Connected to Scarlett" : "Not reaching Scarlett · retrying" };
 }
 const timeLeft = (ms: number) => ms < 60_000 ? "under a minute" : `${Math.ceil(ms / 60_000)} min`;
-// Offers the node missed in a row, and whether Scarlett sends it fewer jobs
-// for now, as the coordinator last told it.
+
 export function missedJobs(s: Snapshot, now = Date.now()): Metric {
   if (!nodeLive(s))
     return s.supervised ? { value: "Unknown", note: "Waiting for node status" } : { value: "—", note: "Counted while the node runs" };
@@ -315,30 +282,6 @@ export function missedJobs(s: Snapshot, now = Date.now()): Metric {
   return streak > 0
     ? { value: String(streak), note: "In a row · the next job it takes clears this" }
     : { value: "0", note: "No recent misses" };
-}
-export function codexAccountLimitReached(s: Snapshot): boolean {
-  return (
-    s.accounts.filter((a) => a.service === "codex").length >=
-    MAX_CODEX_ACCOUNTS
-  );
-}
-export function canConnectCodex(s: Snapshot): boolean {
-  return (
-    s.accounts_available &&
-    s.codex_login_available &&
-    !s.login_pending &&
-    !codexAccountLimitReached(s)
-  );
-}
-export function codexNote(s: Snapshot): string {
-  if (s.login_pending) return "Finish login in your browser";
-  if (!s.codex_login_available)
-    return "The bundled Codex runtime is missing or incompatible";
-  if (s.accounts_available && codexAccountLimitReached(s))
-    return errorMessage("account_limit");
-  return s.login_error
-    ? errorMessage(s.login_error)
-    : "Provider access is checked when it serves work";
 }
 export function claudeStatusText(c: ClaudeStatus | undefined): string {
   if (!c) return "Checking the bundled Claude runtime";
@@ -374,8 +317,7 @@ export function observedHealth(s: Snapshot, a: Account): AccountHealth | undefin
 }
 export const X_SESSION_EXPIRED =
   "X session expired or revoked. Re-import the account";
-// X reports configured until the account's client has checked its login with
-// X, then ready. A failed check reports auth_required, like a dead session.
+
 const X_STATES: Record<string, string> = {
   configured: "Warming up · checking login",
   auth_required: X_SESSION_EXPIRED,
@@ -391,7 +333,6 @@ const REDDIT_STATES: Record<string, string> = {
   duplicate_account: "Duplicate Reddit account · shares quota with another entry · remove this local entry",
 };
 export function accountTitle(s: Snapshot, a: Account): string {
-  if (a.service === "codex") return `Codex · ${a.id}`;
   const provider = a.service === "reddit_read" ? "Reddit" : "X";
   const username = a.username ?? observedHealth(s, a)?.username;
   return username ? `${provider} · @${username} · ${a.id}` : `${provider} · ${a.id}`;
@@ -399,30 +340,25 @@ export function accountTitle(s: Snapshot, a: Account): string {
 export function accountHealth(s: Snapshot, a: Account): string {
   const state = observedHealth(s, a)?.state;
   if (!state) return "Configured · access not verified";
-  if (a.service !== "codex") {
-    if (!nodeLive(s) && state !== "auth_required") return "Configured · access not verified";
-    if (state === "ready") return "Login verified";
-    if (state === "exhausted") return "Temporarily unavailable";
-  }
+  if (!nodeLive(s) && state !== "auth_required") return "Configured · access not verified";
+  if (state === "ready") return "Login verified";
+  if (state === "exhausted") return "Temporarily unavailable";
   if (a.service === "x_read") return X_STATES[state] || state.replaceAll("_", " ");
   if (a.service === "reddit_read") return REDDIT_STATES[state] || state.replaceAll("_", " ");
   return state.replaceAll("_", " ");
 }
-// The node wrote this status recently and is still running.
+
 function nodeLive(s: Snapshot): boolean {
   return s.observation?.state === "running" || s.observation?.state === "draining";
 }
 export const JOURNAL_FULL =
   "Receipt journal full · waiting for receipts to clear before taking new work";
-// The running node takes no new work because its attempt journal has no room:
-// unfinished attempts, or receipts too recent to remove, fill it.
+
 export function journalNote(s: Snapshot): string {
   return nodeLive(s) && s.observation?.journal_full === true ? JOURNAL_FULL : "";
 }
 export type UpdateNotice = { level: "required" | "available"; latest: string; text: string };
-// The coordinator offers new jobs to the latest release and the one before it.
-// A node older than that still finishes its work but gets nothing new, so the
-// notice stays up while the node is stopped too: it is the last thing it heard.
+
 export function updateNotice(s: Snapshot): UpdateNotice | null {
   const o = s.observation;
   const latest = o?.latest_release;
@@ -439,14 +375,11 @@ export function needsXReimport(s: Snapshot, a: Account): boolean {
 export function needsRedditReconnect(s: Snapshot, a: Account): boolean {
   return a.service === "reddit_read" && observedHealth(s, a)?.state === "auth_required";
 }
-// The node has not written a status since `since` (ms), so its account states
-// predate whatever changed then, such as a re-imported X session.
+
 export function statusPredates(s: Snapshot, since: number): boolean {
   return !(Date.parse(s.observation?.updated_at ?? "") > since);
 }
-// "halted": the saved halt is on disk and nobody has resumed it.
-// "resume_saved": relay-resume removed it, but the node still reports the halt
-// it holds in memory until it picks the change up.
+
 export function relayState(s: Snapshot): "halted" | "resume_saved" | "" {
   if (s.relay_halt_marker) return "halted";
   return s.observation?.relay_halted === true ? "resume_saved" : "";
@@ -456,16 +389,15 @@ function serviceProofModes(s: Snapshot, kind: "x_read" | "reddit_read"): string 
   if (!s.accounts.some((a) => a.service === kind)) return "";
   const service = s.observation?.services?.find((v) => v.kind === kind);
   if (!service) return "";
-  if (service.proof_modes?.includes("relay")) return "MPC + relay";
-  if (relayState(s)) return "MPC only · relay paused";
-  return s.observation?.relay_rest_until ? "MPC only · relay resting" : "MPC only";
+  if (service.proof_modes?.includes("relay")) return "Relay";
+  if (relayState(s)) return "Relay paused";
+  return s.observation?.relay_rest_until ? "Relay resting" : "Relay unavailable";
 }
-// What the running node advertises for X proofs. Empty while it is not
-// running or has no X account, since nothing is being offered then.
+
 export function xProofModes(s: Snapshot): string {
   return serviceProofModes(s, "x_read");
 }
-// Proof modes chip for the active X and/or Reddit services on this device.
+
 export function proofModesChip(s: Snapshot): string {
   const x = serviceProofModes(s, "x_read");
   const reddit = serviceProofModes(s, "reddit_read");
@@ -506,9 +438,6 @@ function latestRedditRead(reads?: AccountHealth["reads"]): ReadResult | undefine
   return latest;
 }
 
-// Each row contributes its latest read at most once (latest search for X,
-// latest read across all Reddit operations for Reddit). A past response
-// describes that read only, even if a cooldown has since started.
 export function searchSummary(s: Snapshot, waiting: ReadonlyMap<string, number>): string {
   if (!s.accounts_available || !nodeLive(s)) return "";
   const groups: string[] = [];
@@ -620,7 +549,7 @@ export function redditLoginMessage(result: RedditLoginStatus): string {
 export function readHealth(s: Snapshot, a: Account) {
   const rows: { label: string; detail: string; tone: string }[] = [];
   const h = observedHealth(s, a);
-  if (a.service === "codex" || !nodeLive(s) || !h) return rows;
+  if (!nodeLive(s) || !h) return rows;
   const until = Date.parse(h.rest_until ?? "");
   if (until > Date.now())
     rows.push({label: "Cooldown", detail: "Until " + new Date(until).toLocaleString(), tone: "warn"});

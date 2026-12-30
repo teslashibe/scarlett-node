@@ -1,10 +1,3 @@
-// Explicit release preparation of the web browser runtime. It downloads the
-// pinned CPython build and installs hash-locked wheels with that CPython's own
-// pip, then writes one deterministic archive plus web-runtime.json. It never
-// downloads the browser: the node fetches the pinned Chrome for Testing itself.
-//
-// usage: node scripts/prepare-web-runtime.mjs <darwin-arm64|darwin-x64|win32-x64|linux-x64> <absolute out dir> <absolute x-login-runtime dir>
-// output: <out>/web-runtime-<goPlatform>.tar.gz and <out>/web-runtime.json
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, realpathSync} from 'node:fs';
@@ -14,7 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {verify, maxArchiveBytes, cftName} from './verify-web-runtime.mjs';
 
 const release = '20261003', python = '3.13.16', scrapling = '0.4.15+scarlett.2', nodeVersion = '22.23.3';
-// Node-style platform → [python-build-standalone triple, asset sha256, Go platform].
+
 export const pins = {
  'darwin-arm64': ['aarch64-apple-darwin', '9e01f63bbb08576cd9c8bc2d0564d098cb30c8453a0cd4bcf6aef458f6d2a147', 'darwin-arm64'],
  'darwin-x64': ['x86_64-apple-darwin', 'b4dad38ba6a344555ccb71a1b08caad0a6c0dda88c5803658bc95bd7f04e9f5c', 'darwin-amd64'],
@@ -35,7 +28,7 @@ async function main() {
  const [triple, pbsSha] = pins[platform];
  const windows = platform === 'win32-x64';
  const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), source = join(root, 'third_party', 'web-browser');
- // The driver runs on the x-login runtime's pinned, publisher-signed Node.
+
  const nodeName = windows ? 'node.exe' : 'node';
  const xManifest = JSON.parse(readFileSync(join(xlogin, 'manifest.json'), 'utf8'));
  const nodeEntry = xManifest.files?.find(f => f.path === nodeName);
@@ -57,7 +50,7 @@ async function main() {
   const bytes = Buffer.from(await response.arrayBuffer());
   if (sha256(bytes) !== pbsSha) throw Error('Pinned CPython archive checksum mismatch');
   writeFileSync(join(work, 'cpython.tar.gz'), bytes);
-  // Fixed system tar, never PATH on Windows (Git's GNU tar misreads drive letters).
+
   const tar = windows ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
   execFileSync(tar, ['-xzf', join(work, 'cpython.tar.gz'), '-C', work]);
   unlinkSync(join(work, 'cpython.tar.gz'));
@@ -67,12 +60,11 @@ async function main() {
   const site = join(lib, 'site-packages');
   const env = {PATH: process.env.PATH || '', TMPDIR: scratch, TEMP: scratch, TMP: scratch, HOME: scratch, USERPROFILE: scratch,
    ...(windows ? {SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR} : {})};
-  // Release-time install only: the bundled pip, hash-locked wheels, no sdists, no build or install scripts.
+
   execFileSync(py, ['-I', '-B', '-m', 'pip', 'install', '--no-cache-dir', '--disable-pip-version-check', '--require-hashes', '--no-deps',
    '--only-binary=:all:', '--no-compile', '--no-warn-script-location', '-r', join(source, 'requirements.lock')], {stdio: 'inherit', env});
   copyFileSync(join(source, 'scarlett_web_helper.py'), join(site, 'scarlett_web_helper.py'));
-  // Prune: links, build and development surfaces, Tk, pip, console scripts
-  // (their shebangs are build paths) and both drivers' bundled Node copies.
+
   const rm = path => rmSync(path, {recursive: true, force: true});
   (function unlinkLinks(dir) { for (const name of readdirSync(dir)) { const path = join(dir, name), info = lstatSync(path); if (info.isSymbolicLink()) unlinkSync(path); else if (info.isDirectory()) unlinkLinks(path); } })(runtime);
   for (const path of ['include', 'share', 'libs', 'tcl', 'Scripts', join('lib', 'pkgconfig')]) rm(join(runtime, path));
@@ -85,17 +77,15 @@ async function main() {
   for (const name of readdirSync(site)) if (name.endsWith('.dist-info')) rm(join(site, name, 'RECORD'));
   for (const pkg of ['playwright', 'patchright']) { rm(join(site, pkg, 'driver', nodeName)); rm(join(site, pkg, 'driver', 'package', 'lib', 'tools', 'skills')); }
   (function dropCaches(dir) { for (const name of readdirSync(dir)) { const path = join(dir, name); if (!lstatSync(path).isDirectory()) continue; if (name === '__pycache__') rm(path); else dropCaches(path); } })(runtime);
-  // Unchecked-hash bytecode: used regardless of file times, never rewritten
-  // (the helper runs with -I -B), and byte-reproducible because -s/-p keep
-  // the random build directory out of every code object.
+
   execFileSync(py, ['-I', '-B', '-m', 'compileall', '-f', '-q', '-j0', '--invalidation-mode', 'unchecked-hash', '-s', work, '-p', '/web-runtime', lib], {stdio: ['ignore', 'ignore', 'inherit'], env});
-  // Import, option-set and driver smoke on the build host only.
+
   const smoke = {...env, PLAYWRIGHT_NODEJS_PATH: join(xlogin, nodeName), PLAYWRIGHT_BROWSERS_PATH: join(scratch, 'none'), PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'};
   const check = JSON.parse(execFileSync(py, ['-I', '-B', '-X', 'utf8', '-m', 'scarlett_web_helper', '--self-check'], {env: smoke, encoding: 'utf8'}));
   if (check.self_check !== 'passed' || check.python !== python || check.scrapling !== scrapling || check.patchright !== '1.63.0' || check.playwright !== '1.63.0')
    throw Error('Web runtime self-check failed');
   if (execFileSync(py, ['-I', '-B', '-m', 'patchright', '--version'], {env: smoke, encoding: 'utf8'}).trim() !== 'Version 1.63.0') throw Error('Patchright driver check failed');
-  // The pinned browser: where to download it and the exact tree it extracts to.
+
   mkdirSync(join(work, 'browser'));
   writeFileSync(join(work, 'browser', 'pin.json'), JSON.stringify({version: browsers.version, platform: goPlatform, url: browser.url, sha256: browser.sha256,
    bytes: browser.bytes, executable: browser.executable, inventory_sha256: browser.inventory_sha256, unpacked_bytes: browser.unpacked_bytes}) + '\n');
@@ -117,8 +107,7 @@ async function main() {
    lockSha256: sha256(readFileSync(join(source, 'requirements.lock'))), driverNode: {path: `x-login-runtime/${nodeName}`, sha256: nodeEntry.sha256, version: nodeVersion},
    interpreter: windows ? 'python/python.exe' : 'python/bin/python3.13', browserVersion: browsers.version, files};
   writeFileSync(join(work, 'manifest.json'), JSON.stringify(manifest, null, 1) + '\n');
-  // Deterministic archive written by the pinned interpreter's own tarfile:
-  // manifest first, recorded order, mtime 0, uid and gid 0, modes 0755/0644.
+
   mkdirSync(out, {recursive: true});
   const archive = join(out, archiveName);
   wrote = true;

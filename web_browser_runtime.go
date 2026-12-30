@@ -20,10 +20,6 @@ func init() {
 	}
 }
 
-// startRuntimeBrowser builds the runtime manager and runs it in the
-// background: memory check, runtime extraction and verification, browser
-// download and verification, launch probe, then supervision. The tier
-// reports browser_downloading and the like until that is done.
 func startRuntimeBrowser(ctx context.Context, c config.Config) (worker.BrowserTier, func()) {
 	resources, err := webRuntimeResourceDir()
 	if err != nil {
@@ -33,12 +29,12 @@ func startRuntimeBrowser(ctx context.Context, c config.Config) (worker.BrowserTi
 		ResourceDir: resources,
 		StateDir:    c.StateDir,
 		XLoginNode:  xLoginNode(resources),
-		// The same guard as every relay hop.
+
 		Guard:       worker.DefaultWebEgress(),
 		Resolver:    lookupWebHost,
-		Capacity:    c.WebBrowserConcurrency, // 0: chosen from physical memory
+		Capacity:    c.WebBrowserConcurrency,
 		IdleTimeout: c.WebBrowserIdle,
-		// State transitions and closed reasons only.
+
 		Logf: func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) },
 	}
 	if p := c.WebEgressProxy; p != nil {
@@ -64,7 +60,6 @@ func startRuntimeBrowser(ctx context.Context, c config.Config) (worker.BrowserTi
 	}
 }
 
-// runtimeBrowser adapts the runtime manager to the worker's BrowserTier.
 type runtimeBrowser struct{ m *webruntime.Manager }
 
 func (r runtimeBrowser) Status() worker.BrowserStatus {
@@ -74,10 +69,6 @@ func (r runtimeBrowser) Status() worker.BrowserStatus {
 
 func (r runtimeBrowser) Prewarm() { r.m.Prewarm() }
 
-// Fetch maps the runtime's errors to the worker's: ErrUnavailable (not ready,
-// busy, or the helper could not start) is web_browser_unavailable, and any
-// other error a failed render. An ok result's DOM file passes to the worker,
-// which deletes it.
 func (r runtimeBrowser) Fetch(ctx context.Context, req worker.BrowserFetchRequest) (worker.BrowserFetchResult, error) {
 	res, err := r.m.Fetch(ctx, webruntime.FetchRequest(req))
 	if errors.Is(err, webruntime.ErrUnavailable) {
@@ -97,7 +88,6 @@ func (r runtimeBrowser) Fetch(ctx context.Context, req worker.BrowserFetchReques
 	return out, nil
 }
 
-// runtimeSolvers hands the operator's solver accounts to the runtime, or nil.
 func runtimeSolvers(s *config.WebSolvers) *webruntime.Solvers {
 	if s == nil || len(s.Providers) == 0 {
 		return nil

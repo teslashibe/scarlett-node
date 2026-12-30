@@ -15,15 +15,11 @@ import (
 
 var errInvalid = errors.New("invalid diagnostic history")
 
-// Read returns a safe local export. It never follows a nonregular history file
-// or returns file names, decode errors, or unvalidated data to callers.
 func Read(dir string) Snapshot {
 	snapshot, _ := read(dir)
 	return snapshot
 }
 
-// read reports when validated history needs retention cleanup on disk. Read
-// remains an export-only operation; the store publishes cleanup asynchronously.
 func read(dir string) (Snapshot, bool) {
 	empty := Snapshot{Version: Version, Attempts: []Record{}, Summaries: []Summary{}}
 	if dir == "" {
@@ -91,8 +87,6 @@ func read(dir string) (Snapshot, bool) {
 	return empty, expired
 }
 
-// Numeric zero is a legitimate observation only when the field was actually
-// present. Decode defaults must not turn omitted or null timings into evidence.
 func requiredHistoryFields(raw []byte) bool {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(raw, &top) != nil || !present(top, "version", "updated_at", "attempts") {
@@ -240,8 +234,7 @@ func (s *Store) snapshotLocked() Snapshot {
 		record = boundedRecord(record)
 		result.Attempts = append(result.Attempts, record)
 	}
-	// Retained record byte bounds and the total history limit are independent of
-	// recovery retention. Prefer newer records when the export reaches its cap.
+
 	for len(result.Attempts) > 0 {
 		updated := time.Now().UTC()
 		if result.UpdatedAt != nil {
@@ -307,8 +300,7 @@ func derived(record Record) Record {
 		type interval struct{ start, end float64 }
 		intervals := make([]interval, 0, len(record.Spans))
 		for _, span := range record.Spans {
-			// Helper times have a separate clock origin. Container spans cannot
-			// explain their children or hide unmeasured node gaps.
+
 			if span.Source != "node" || span.Phase == "worker" || span.Phase == "page_wall" {
 				continue
 			}
@@ -359,8 +351,7 @@ func summarize(records []Record) []Summary {
 	}
 	groups := map[key]*cohort{}
 	for _, record := range records {
-		// Success percentiles compare complete attempts. Failure prefixes remain
-		// in history but are not folded into a success-latency distribution.
+
 		if record.Outcome != "success" || record.DurationMS == nil {
 			continue
 		}

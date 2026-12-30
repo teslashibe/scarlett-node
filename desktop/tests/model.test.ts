@@ -6,12 +6,8 @@ import {
   WEB_CONCURRENCY_CHOICES,
   validWebBrowserConcurrency,
   WEB_BROWSER_CONCURRENCY_CHOICES,
-  canConnectCodex,
   canStart,
   claudeStatusText,
-  codexAccountLimitReached,
-  codexNote,
-  MAX_CODEX_ACCOUNTS,
   MAX_X_CONCURRENCY,
   proofModesChip,
   statusText,
@@ -50,11 +46,9 @@ const base: Snapshot = {
   runtime_available: true,
   accounts_available: true,
   helper_available: true,
-  codex_login_available: true,
   paired: true,
   supervised: false,
-  login_pending: false,
-  accounts: [{ id: "work", service: "codex", concurrency: 1 }],
+  accounts: [{ id: "r01", service: "reddit_read", concurrency: 1 }],
 };
 test("Start requires real runtime, helper, pairing and account capabilities", () => {
   assert.equal(canStart(base), true);
@@ -66,7 +60,7 @@ test("Start requires real runtime, helper, pairing and account capabilities", ()
   ] as const)
     assert.equal(canStart({ ...base, [key]: false }), false);
   assert.equal(canStart({ ...base, accounts: [] }), false);
-  // A web node serves pages without any provider account.
+
   assert.equal(canStart({ ...base, accounts: [], web_enabled: true }), true);
   assert.equal(canStart({ ...base, accounts: [], web_enabled: true, paired: false }), false);
   assert.equal(canStart({ ...base, supervised: true }), false);
@@ -124,7 +118,7 @@ test("Removed accounts remain visible while draining and omitted snapshots clear
     ...base,
     observation: {
       accounts: [
-        { id: "work", service: "codex", state: "ready", in_flight: 1 },
+        { id: "r01", service: "reddit_read", state: "ready", in_flight: 1 },
         { id: "removed", service: "x_read", state: "draining", in_flight: 1 },
         { id: "old", service: "x_read", state: "ready", in_flight: 0 },
       ],
@@ -132,32 +126,6 @@ test("Removed accounts remain visible while draining and omitted snapshots clear
   };
   assert.deepEqual(drainingAccounts(s).map((a) => a.id), ["removed"]);
   assert.deepEqual(drainingAccounts({ ...s, observation: { state: "stopped" } }), []);
-});
-test("Connect Codex is disabled at the node's eight-account limit with a clear reason", () => {
-  const codex = (n: number) =>
-    Array.from({ length: n }, (_, i) => ({
-      id: `codex-${i + 1}`,
-      service: "codex" as const,
-      concurrency: 1,
-    }));
-  const x = { id: "personal-x", service: "x_read" as const, concurrency: 1 };
-  assert.equal(MAX_CODEX_ACCOUNTS, 8);
-  const below: Snapshot = { ...base, accounts: [...codex(7), x] };
-  assert.equal(codexAccountLimitReached(below), false);
-  assert.equal(canConnectCodex(below), true);
-  assert.equal(codexNote(below), "Provider access is checked when it serves work");
-  const full: Snapshot = { ...base, accounts: [...codex(8), x] };
-  assert.equal(codexAccountLimitReached(full), true);
-  assert.equal(canConnectCodex(full), false);
-  assert.match(codexNote(full), /Remove a Codex account first. Up to 8 Codex accounts/);
-  assert.equal(codexNote({ ...full, login_error: "login_failed" }), codexNote(full));
-  // The native error has its own message, distinct from missing support.
-  assert.equal(errorMessage("account_limit"), codexNote(full));
-  assert.notEqual(errorMessage("account_limit"), errorMessage("accounts_unavailable"));
-  for (const key of ["accounts_available", "codex_login_available"] as const)
-    assert.equal(canConnectCodex({ ...below, [key]: false }), false);
-  assert.equal(canConnectCodex({ ...below, login_pending: true }), false);
-  assert.equal(codexNote({ ...full, login_pending: true }), "Finish login in your browser");
 });
 
 const xAccount = { id: "personal-x", service: "x_read" as const, concurrency: 2 };
@@ -172,7 +140,7 @@ const withX = (
     ...observation,
     accounts: state
       ? [
-          { id: "work", service: "codex", state },
+          { id: "r01", service: "reddit_read", state },
           { id: xAccount.id, service: "x_read", state },
         ]
       : [],
@@ -183,8 +151,7 @@ test("A dead X session asks for a re-import of that account only", () => {
   assert.equal(accountHealth(dead, xAccount), X_SESSION_EXPIRED);
   assert.equal(X_SESSION_EXPIRED, "X session expired or revoked. Re-import the account");
   assert.equal(needsXReimport(dead, xAccount), true);
-  // Codex keeps its own wording and is never offered an X re-import.
-  assert.equal(accountHealth(dead, base.accounts[0]), "auth required");
+  assert.equal(accountHealth(dead, base.accounts[0]), REDDIT_SESSION_EXPIRED);
   assert.equal(needsXReimport(dead, base.accounts[0]), false);
   for (const state of ["configured", "ready", "exhausted", undefined])
     assert.equal(needsXReimport(withX(state), xAccount), false);
@@ -192,14 +159,14 @@ test("A dead X session asks for a re-import of that account only", () => {
 test("An X account that is checking its login reads as warming up, not an error", () => {
   assert.equal(accountHealth(withX("configured"), xAccount), "Warming up · checking login");
   assert.equal(accountHealth(withX("ready"), xAccount), "Login verified");
-  assert.equal(accountHealth(withX("configured"), base.accounts[0]), "configured");
-  // Without any node status, local configuration is still not verified access.
+  assert.equal(accountHealth(withX("configured"), base.accounts[0]), "Configured · verified on next read");
+
   assert.equal(accountHealth(withX(undefined), xAccount), "Configured · access not verified");
-  // A stopped node, or a status too old to trust, is not checking a login.
+
   for (const state of ["offline", "stopped"])
     assert.equal(accountHealth(withX("configured", { state }), xAccount), "Configured · access not verified");
   assert.equal(accountHealth(withX("configured", { state: "draining" }), xAccount), "Warming up · checking login");
-  // A dead session stays visible while the node is stopped: re-import does not need it running.
+
   assert.equal(accountHealth(withX("auth_required", { state: "offline" }), xAccount), X_SESSION_EXPIRED);
   assert.equal(needsXReimport(withX("auth_required", { state: "offline" }), xAccount), true);
 });
@@ -210,58 +177,56 @@ test("Account states written before a re-import are treated as stale", () => {
   assert.equal(statusPredates({ ...base, observation: null }, at), true);
 });
 test("A relay halt stays visible until the node itself reports it cleared", () => {
-  // Saved halt on disk: nobody has resumed it, whatever the status says.
+
   assert.equal(relayState({ ...base, relay_halt_marker: true }), "halted");
   assert.equal(
     relayState({ ...base, relay_halt_marker: true, observation: { relay_halted: true } }),
     "halted",
   );
-  // relay-resume removed the marker; the running node has not picked it up.
+
   assert.equal(
     relayState({ ...base, relay_halt_marker: false, observation: { relay_halted: true } }),
     "resume_saved",
   );
-  // Only the node's own status clears the banner.
+
   assert.equal(relayState({ ...base, observation: { relay_halted: false } }), "");
   assert.equal(relayState(base), "");
 });
 test("X proof modes come from what the running node advertises", () => {
   const advertised = (proof_modes?: string[], extra: Partial<Snapshot> = {}, state = "running") => ({
-    ...withX("ready", { state, services: [{ kind: "codex", state: "ready" }, { kind: "x_read", state: "ready", proof_modes }] }),
+    ...withX("ready", { state, services: [{ kind: "x_read", state: "ready", proof_modes }] }),
     ...extra,
   });
-  assert.equal(xProofModes(advertised(["mpc", "relay"])), "MPC + relay");
-  assert.equal(xProofModes(advertised(["mpc"])), "MPC only");
-  assert.equal(xProofModes(advertised(undefined)), "MPC only");
-  assert.equal(xProofModes(advertised(["mpc"], { relay_halt_marker: true })), "MPC only · relay paused");
-  // A rest after unopened sessions ends on its own; only a halt asks for a resume.
-  const resting = advertised(["mpc"]);
+  assert.equal(xProofModes(advertised(["relay"])), "Relay");
+  assert.equal(xProofModes(advertised([])), "Relay unavailable");
+  assert.equal(xProofModes(advertised(undefined)), "Relay unavailable");
+  assert.equal(xProofModes(advertised([], { relay_halt_marker: true })), "Relay paused");
+  const resting = advertised([]);
   resting.observation = { ...resting.observation, relay_rest_until: "2026-10-28T18:00:00Z" };
-  assert.equal(xProofModes(resting), "MPC only · relay resting");
+  assert.equal(xProofModes(resting), "Relay resting");
   assert.equal(relayState(resting), "");
-  assert.equal(xProofModes(advertised(["mpc", "relay"], {}, "draining")), "MPC + relay");
-  // A stopped node offers nothing, and a node without X accounts has no X service to show.
-  assert.equal(xProofModes(advertised(["mpc", "relay"], {}, "offline")), "");
-  assert.equal(xProofModes({ ...advertised(["mpc", "relay"]), accounts: base.accounts }), "");
-  assert.equal(proofModesChip(advertised(["mpc", "relay"])), "X proofs · MPC + relay");
+  assert.equal(xProofModes(advertised(["relay"], {}, "draining")), "Relay");
+  assert.equal(xProofModes(advertised(["relay"], {}, "offline")), "");
+  assert.equal(xProofModes({ ...advertised(["relay"]), accounts: base.accounts }), "");
+  assert.equal(proofModesChip(advertised(["relay"])), "X proofs · Relay");
   const redditOnly: Snapshot = {
     ...base,
     accounts: [{ id: "r01", service: "reddit_read", concurrency: 1 }],
-    observation: { state: "running", services: [{ kind: "reddit_read", state: "ready", proof_modes: ["mpc", "relay"] }] },
+    observation: { state: "running", services: [{ kind: "reddit_read", state: "ready", proof_modes: ["relay"] }] },
   };
-  assert.equal(proofModesChip(redditOnly), "Reddit proofs · MPC + relay");
+  assert.equal(proofModesChip(redditOnly), "Reddit proofs · Relay");
   const dual: Snapshot = {
-    ...advertised(["mpc", "relay"]),
-    accounts: [...advertised(["mpc", "relay"]).accounts, { id: "r01", service: "reddit_read", concurrency: 1 }],
+    ...advertised(["relay"]),
+    accounts: [...advertised(["relay"]).accounts, { id: "r02", service: "reddit_read", concurrency: 1 }],
     observation: {
       state: "running",
       services: [
-        { kind: "x_read", state: "ready", proof_modes: ["mpc", "relay"] },
-        { kind: "reddit_read", state: "ready", proof_modes: ["mpc", "relay"] },
+        { kind: "x_read", state: "ready", proof_modes: ["relay"] },
+        { kind: "reddit_read", state: "ready", proof_modes: ["relay"] },
       ],
     },
   };
-  assert.equal(proofModesChip(dual), "X and Reddit proofs · MPC + relay");
+  assert.equal(proofModesChip(dual), "X and Reddit proofs · Relay");
 });
 test("Claude status is checked separately and is never mistaken for a missing runtime", () => {
   assert.equal(claudeStatusText(undefined), "Checking the bundled Claude runtime");
@@ -276,7 +241,7 @@ test("X rows distinguish verified handles, unverified identity and duplicate quo
   const named = { ...xAccount, username: "known_user" };
   assert.equal(accountTitle(base, named), "X · @known_user · personal-x");
   assert.equal(accountTitle(base, xAccount), "X · personal-x");
-  assert.equal(accountTitle(base, base.accounts[0]), "Codex · work");
+  assert.equal(accountTitle(base, base.accounts[0]), "Reddit · r01");
   const observed = withX("ready");
   observed.observation!.accounts![1].username = "verified_user";
   assert.equal(accountTitle(observed, xAccount), "X · @verified_user · personal-x");
@@ -313,7 +278,7 @@ test("A full receipt journal is explained while the node runs", () => {
   assert.equal(journalNote(running), JOURNAL_FULL);
   assert.match(JOURNAL_FULL, /^Receipt journal full · waiting for receipts to clear/);
   assert.equal(journalNote({ ...running, observation: { state: "draining", journal_full: true } }), JOURNAL_FULL);
-  // Room in the journal, an older node without the field, or a stopped node: nothing to explain.
+
   assert.equal(journalNote({ ...running, observation: { state: "running", journal_full: false } }), "");
   assert.equal(journalNote({ ...running, observation: { state: "running" } }), "");
   assert.equal(journalNote({ ...running, observation: { state: "offline", journal_full: true } }), "");
@@ -322,7 +287,7 @@ test("A full receipt journal is explained while the node runs", () => {
 test("The update toast follows the coordinator's release notice", () => {
   const at = (observation: object) => ({ ...base, supervised: true, observation: { state: "running", release: "0.1.10", ...observation } });
   assert.equal(updateNotice(base), null);
-  // No notice yet, or an older node without the fields: nothing to show.
+
   assert.equal(updateNotice(at({})), null);
   assert.equal(updateNotice(at({ latest_release: "0.1.10" })), null);
   const available = updateNotice(at({ latest_release: "0.1.11", update_available: true }));
@@ -332,9 +297,9 @@ test("The update toast follows the coordinator's release notice", () => {
   const required = updateNotice(at({ latest_release: "0.1.12", update_available: true, update_required: true }));
   assert.equal(required?.level, "required");
   assert.match(required!.text, /^Update required · this version no longer receives new jobs\. Install Scarlett Node 0\.1\.12/);
-  // A stopped or offline node keeps the last notice it heard.
+
   assert.equal(updateNotice({ ...at({ latest_release: "0.1.12", update_required: true }), observation: { state: "offline", latest_release: "0.1.12", update_required: true } })?.level, "required");
-  // Anything but a plain version is ignored rather than shown.
+
   assert.equal(updateNotice(at({ latest_release: "<b>0.1.12</b>", update_required: true })), null);
 });
 test("Serve web pages applies on the next start and says so while the node runs", () => {
@@ -345,7 +310,7 @@ test("Serve web pages applies on the next start and says so while the node runs"
   assert.equal(webServingSaved(true, false), "Web pages turned on. The node serves them when it starts");
   assert.equal(webServingSaved(false, false), "Web pages turned off");
   assert.equal(webServingSaved(false, true), "Web pages turned off. Stop and start the node to apply it");
-  // With web on (the default) a paired node with no X account can start.
+
   assert.equal(canStart({ ...base, accounts: [], web_enabled: true }), true);
   assert.equal(canStart({ ...base, accounts: [], web_enabled: false }), false);
 });
@@ -359,7 +324,6 @@ test("With web on, the no-account copy does not say an X account is needed to ea
   }
 });
 
-// A paired web-only node: no X account, web on, running under this app.
 const webNode = (web?: ServiceHealth, extra: Partial<NonNullable<Snapshot["observation"]>> = {}): Snapshot => ({
   ...base,
   accounts: [],
@@ -382,26 +346,25 @@ test("The web tiles show what the running node serves, not only the saved settin
   assert.deepEqual(webServing(webNode(readyWeb)), { value: "On", note: "Serving on this device" });
   assert.equal(availableWebSlots(webNode(readyWeb)), 3);
   assert.deepEqual(hiddenBrowser(webNode(readyWeb)), { value: "Ready", note: "2 pages at once" });
-  // A configured service has not served a page yet but takes work.
+
   assert.equal(availableWebSlots(webNode({ ...readyWeb, state: "configured" })), 3);
   assert.equal(webServing(webNode({ ...readyWeb, state: "configured" })).value, "On");
-  // Every slot busy is still on, with none free.
+
   assert.equal(availableWebSlots(webNode({ ...readyWeb, in_flight: 4 })), 0);
   assert.equal(availableWebSlots(webNode({ ...readyWeb, in_flight: 9 })), 0);
-  // A node running outside the app reports the same way, and the app's own
-  // setting never claims a restart would change it.
+
   assert.deepEqual(webServing({ ...webNode(readyWeb), supervised: false, web_enabled: false }), { value: "On", note: "Serving on this device" });
 });
 test("Web off reads as off, and a pending change says how to apply it", () => {
-  // A node without web reports no egress or browser for it (services.go health).
+
   const off: ServiceHealth = { kind: "web", state: "not_added", capacity: 0, in_flight: 0 };
   const savedOff = { ...webNode(off), web_enabled: false };
   assert.deepEqual(webServing(savedOff), { value: "Off", note: "Turn on in Device settings" });
   assert.equal(availableWebSlots(savedOff), 0);
   assert.deepEqual(hiddenBrowser(savedOff), { value: "Off", note: "Web pages are off" });
-  // Turned on while the node runs without web.
+
   assert.deepEqual(webServing({ ...webNode(off), web_restart_pending: true }), { value: "Off", note: "Stop and start the node to turn on" });
-  // Turned off while the node still serves web.
+
   assert.deepEqual(webServing({ ...webNode(readyWeb), web_enabled: false, web_restart_pending: true }), { value: "On", note: "Stop and start the node to turn off" });
 });
 test("A stopped node shows the saved web setting and frees no slots", () => {
@@ -409,12 +372,10 @@ test("A stopped node shows the saved web setting and frees no slots", () => {
     const on = webNode(readyWeb, { state });
     assert.deepEqual(webServing(on), { value: "On", note: "Serves pages when the node runs" });
     assert.equal(availableWebSlots(on), 0);
-    // The running node checks memory, disk and the download first, so a
-    // stopped one promises nothing about the browser.
+
     assert.deepEqual(hiddenBrowser({ ...on, web_browser: true }), { value: "Off", note: "Checked when the node runs" });
     assert.deepEqual(hiddenBrowser(on), { value: "Off", note: "Checked when the node runs" });
-    // Windows by default, or SCARLETT_WEB_BROWSER=off: the same words the
-    // running node's "disabled" reason gets, so Start changes nothing.
+
     const relayOnly = { ...on, web_browser: false };
     assert.deepEqual(hiddenBrowser(relayOnly), { value: "Off", note: "Relay pages only on this device" });
     assert.deepEqual(hiddenBrowser(relayOnly), hiddenBrowser(webNode({ ...readyWeb, browser: { state: "unavailable", reason: "disabled" } })));
@@ -423,7 +384,7 @@ test("A stopped node shows the saved web setting and frees no slots", () => {
     assert.deepEqual(hiddenBrowser(off), { value: "Off", note: "Web pages are off" });
     assert.deepEqual(hiddenBrowser({ ...off, web_browser: false }), { value: "Off", note: "Web pages are off" });
   }
-  // Never started: no status at all.
+
   const fresh: Snapshot = { ...base, accounts: [], web_enabled: true };
   assert.equal(webServing(fresh).value, "On");
   assert.equal(availableWebSlots(fresh), undefined);
@@ -448,8 +409,7 @@ test("A paused node or web service says why it takes no new pages", () => {
   }
 });
 test("A full receipt journal pauses web without turning a node with web off on", () => {
-  // The node rewrites every service, web off included, to exhausted while its
-  // receipt journal is full; only an enabled web entry carries egress and browser.
+
   const full = { journal_full: true };
   const on = webNode({ ...readyWeb, state: "exhausted" }, full);
   assert.deepEqual(webServing(on), { value: "Paused", note: "Receipt journal full" });
@@ -459,11 +419,11 @@ test("A full receipt journal pauses web without turning a node with web off on",
   assert.deepEqual(webServing(off), { value: "Off", note: "Turn on in Device settings" });
   assert.equal(availableWebSlots(off), 0);
   assert.deepEqual(hiddenBrowser(off), { value: "Off", note: "Web pages are off" });
-  // Turned on while a node without web runs with a full journal.
+
   assert.deepEqual(webServing({ ...off, web_enabled: true, web_restart_pending: true }), { value: "Off", note: "Stop and start the node to turn on" });
-  // Draining says so first; the journal clears as accepted work finishes.
+
   assert.deepEqual(webServing(webNode({ ...readyWeb, state: "exhausted" }, { ...full, drain_requested: true })), { value: "Paused", note: "Finishing accepted work" });
-  // With room again the web entry's own state decides.
+
   assert.deepEqual(webServing(webNode(readyWeb, { journal_full: false })), { value: "On", note: "Serving on this device" });
 });
 test("Hidden browser states use plain words for every reason the node reports", () => {
@@ -476,7 +436,7 @@ test("Hidden browser states use plain words for every reason the node reports", 
   }
   assert.deepEqual(hiddenBrowser(webNode({ ...readyWeb, browser: { state: "unavailable", reason: "browser_downloading" } })), { value: "Downloading", note: "Getting the browser ready" });
   assert.deepEqual(hiddenBrowser(webNode({ ...readyWeb, browser: { state: "unavailable", reason: "disabled" } })), { value: "Off", note: "Relay pages only on this device" });
-  // Unknown reasons and missing browser data never echo raw codes.
+
   assert.deepEqual(hiddenBrowser(webNode({ ...readyWeb, browser: { state: "unavailable", reason: "launch_failed" } })), { value: "Unavailable", note: "Browser not ready" });
   assert.equal(hiddenBrowser(webNode({ ...readyWeb, browser: undefined })).value, "Unknown");
 });
@@ -496,12 +456,11 @@ test("Web pages at once offers Auto and the listed page counts only", () => {
   assert.deepEqual([...WEB_CONCURRENCY_CHOICES], [0, 2, 4, 8, 12, 16]);
   for (const n of WEB_CONCURRENCY_CHOICES) assert.ok(validWebConcurrency(n), String(n));
   for (const n of [-1, 1, 3, 17, 32, 1.5, Number.NaN]) assert.equal(validWebConcurrency(n), false, String(n));
-  // The settings menu offers exactly these choices, Auto first.
+
   const select = /<select id="web-concurrency">(.*?)<\/select>/.exec(layout)?.[1] ?? "";
   assert.deepEqual([...select.matchAll(/<option value="(\d+)">/g)].map(m => Number(m[1])), [...WEB_CONCURRENCY_CHOICES]);
   assert.match(select, /<option value="0">Auto \(recommended\)<\/option>/);
-  // Auto is the node's adaptive limit (SCARLETT_WEB_CONCURRENCY=auto), not a
-  // fixed number, and the settings copy says so.
+
   assert.match(layout, /Auto adjusts to your connection/);
   assert.doesNotMatch(layout, /Auto uses \d/);
 });
@@ -510,24 +469,22 @@ test("Browser pages at once offers Auto and 1 to 4, beside Web pages at once", (
   assert.deepEqual([...WEB_BROWSER_CONCURRENCY_CHOICES], [0, 1, 2, 3, 4]);
   for (const n of WEB_BROWSER_CONCURRENCY_CHOICES) assert.ok(validWebBrowserConcurrency(n), String(n));
   for (const n of [-1, 5, 8, 1.5, Number.NaN]) assert.equal(validWebBrowserConcurrency(n), false, String(n));
-  // The settings menu offers exactly these choices, Auto first, right after
-  // Web pages at once in the same row.
+
   const select = /<select id="web-browser-concurrency">(.*?)<\/select>/.exec(layout)?.[1] ?? "";
   assert.deepEqual([...select.matchAll(/<option value="(\d+)">/g)].map(m => Number(m[1])), [...WEB_BROWSER_CONCURRENCY_CHOICES]);
   assert.match(select, /<option value="0">Auto \(recommended\)<\/option>/);
   assert.match(layout, /<select id="web-concurrency">.*?<\/select><\/label><label>Browser pages at once<select id="web-browser-concurrency">/);
-  // The copy says it is a share of the web pages, and that Auto follows memory.
+
   assert.match(layout, /Hidden browser pages count toward the web limit\. On Auto, the browser loads 1 or 2 pages at a time based on available memory/);
 });
 test("The hidden browser tile says how many pages it renders at once", () => {
   const ready = (capacity?: number) => hiddenBrowser(webNode({ ...readyWeb, browser: { state: "ready", capacity, in_flight: 0, version: "155.0.8059.39" } }));
   assert.deepEqual(ready(1), { value: "Ready", note: "1 page at once" });
   assert.deepEqual(ready(4), { value: "Ready", note: "4 pages at once" });
-  // A missing or out-of-range count is never shown.
+
   for (const capacity of [undefined, 0, 5, 1.5]) assert.deepEqual(ready(capacity), { value: "Ready", note: "For pages behind bot checks" }, String(capacity));
 });
 
-// A node this app runs, reporting the given status fields.
 const connected = (extra: Partial<NonNullable<Snapshot["observation"]>> = {}, s: Partial<Snapshot> = {}): Snapshot => ({
   ...base, supervised: true, observation: { state: "running", ...extra }, ...s,
 });
@@ -542,22 +499,22 @@ test("Last heartbeat says when Scarlett last answered, in plain words", () => {
   assert.deepEqual(seen(6 * 60_000), { value: "6 min ago", note: "Not reaching Scarlett · retrying" });
   assert.deepEqual(seen(3 * 3_600_000), { value: "3 h ago", note: "Not reaching Scarlett · retrying" });
   assert.equal(seen(3 * 86_400_000).value, "3 days ago");
-  // The node's clock may be a moment ahead of the app's.
+
   assert.equal(seen(-2_000).value, "Just now");
-  // RFC 3339 with nanoseconds, as Go writes it.
+
   assert.equal(lastHeartbeat(connected({ last_heartbeat_ok_at: "2026-10-11T11:59:30.123456789Z" }), NOW).value, "29 s ago");
-  // Nothing answered yet, Go's zero time, junk, or a node from before the field.
+
   for (const value of [undefined, "0001-01-01T00:00:00Z", "soon", ""])
     assert.deepEqual(lastHeartbeat(connected({ last_heartbeat_ok_at: value }), NOW), { value: "Not yet", note: "Connecting to Scarlett" });
-  // Stopped, it keeps the last answer it had.
+
   const stopped: Snapshot = { ...base, observation: { state: "offline", last_heartbeat_ok_at: before(2 * 3_600_000) } };
   assert.deepEqual(lastHeartbeat(stopped, NOW), { value: "2 h ago", note: "Node stopped" });
   assert.deepEqual(lastHeartbeat({ ...base, observation: { state: "stopped" } }, NOW), { value: "—", note: "Sent while the node runs" });
-  // A node this app runs whose status has gone stale.
+
   assert.deepEqual(lastHeartbeat({ ...stopped, supervised: true }, NOW), { value: "2 h ago", note: "Waiting for node status" });
   assert.deepEqual(lastHeartbeat({ ...base, supervised: true, observation: { state: "offline" } }, NOW), { value: "Unknown", note: "Waiting for node status" });
   assert.deepEqual(lastHeartbeat({ ...base, observation: null }, NOW), { value: "Unknown", note: "Waiting for node status" });
-  // A node running outside this app is reported too.
+
   assert.equal(lastHeartbeat(connected({ last_heartbeat_ok_at: before(4_000) }, { supervised: false }), NOW).note, "Connected to Scarlett");
 });
 
@@ -566,16 +523,16 @@ test("Missed jobs shows how the coordinator sees this node and tolerates older n
   assert.deepEqual(health({ missed_streak: 0, suspect_until: null }), { value: "0", note: "No recent misses" });
   assert.deepEqual(health({ missed_streak: 3, suspect_until: before(-4 * 60_000) }), { value: "3", note: "In a row · fewer jobs here for 4 min" });
   assert.deepEqual(health({ missed_streak: 1, suspect_until: before(-30_000) }), { value: "1", note: "In a row · fewer jobs here for under a minute" });
-  // Once the suspect window ends the streak stays until the node takes a job.
+
   assert.deepEqual(health({ missed_streak: 2, suspect_until: before(1_000) }), { value: "2", note: "In a row · the next job it takes clears this" });
   assert.deepEqual(health({ missed_streak: 2 }), { value: "2", note: "In a row · the next job it takes clears this" });
-  // Older nodes and malformed values read as unknown, never as zero.
+
   for (const value of [undefined, {}, { missed_streak: -1 }, { missed_streak: 1.5 }, { missed_streak: "3" as unknown as number }, { suspect_until: before(-60_000) }])
     assert.deepEqual(health(value), { value: "Unknown", note: "Waiting for Scarlett" }, JSON.stringify(value));
-  // A streak written beside dispatch_health is read only when it lacks one.
+
   assert.deepEqual(health(undefined, { missed_streak: 2 }), { value: "2", note: "In a row · the next job it takes clears this" });
   assert.equal(health({ missed_streak: 0 }, { missed_streak: 5 }).value, "0");
-  // Stopped, or stale under this app.
+
   assert.deepEqual(missedJobs({ ...base, observation: { state: "offline", dispatch_health: { missed_streak: 4 } } }, NOW), { value: "—", note: "Counted while the node runs" });
   assert.deepEqual(missedJobs({ ...base, supervised: true, observation: { state: "offline" } }, NOW), { value: "Unknown", note: "Waiting for node status" });
 });
@@ -654,12 +611,12 @@ test("Reddit reads are specific to the operation and provider", () => {
 test("Search totals count the last result once per provider, excluding pending logins", () => {
   const s = withX("ready");
   s.accounts_available = true;
-  s.accounts.push({...xAccount, service:"reddit_read"}, {...xAccount,id:"unchecked"});
+  s.accounts = [xAccount, {...xAccount, service:"reddit_read"}, {...xAccount,id:"unchecked"}];
   s.observation!.accounts![1].reads = {search:{http:200,served:true,at:123}};
   s.observation!.accounts!.push({service:"reddit_read",id:xAccount.id,reads:{search:{http:403,served:false,at:123}}});
   assert.match(searchSummary(s, new Map()), /X .*1 succeeded · 0 failed · 1 untested\nReddit .*0 succeeded · 1 failed/);
   assert.match(searchSummary(s, new Map([["x_read:"+xAccount.id, 1]])), /0 succeeded · 0 failed · 2 untested/);
-  // Reddit crawls use subreddit_listing and post_comments; the newest read across operations drives the summary.
+
   s.observation!.accounts![2].reads = {search:{http:403,served:false,at:123}, post_comments:{http:200,served:true,at:200}};
   assert.match(searchSummary(s, new Map()), /Reddit last read this session · 1 succeeded · 0 failed · 0 untested/);
   const crawlOnly: Snapshot = {
@@ -715,11 +672,9 @@ test("X warm-up stages and daily budget render clear status rows and layout expo
     tone: "muted",
   });
 
-  // Seasoned without a positive daily limit omits the daily budget row.
   h.reads = { warmup_stage: "seasoned", day_reads: 0, day_limit: 0 };
   assert.equal(readHealth(s, xAccount)[0].label, "Search");
 
-  // Layout exposes #x-aged after the Connect X submit button so ct0 -> Connect X tab order holds.
   assert.match(
     layout,
     /<input id="x-ct0"[^>]*><\/label><button type="submit">Connect X<\/button>\s*<label id="x-aged-row" class="check"><input id="x-aged" type="checkbox">Pre-aged X account · skip new-account warm-up<\/label>/,

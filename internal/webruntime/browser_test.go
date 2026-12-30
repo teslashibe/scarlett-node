@@ -74,7 +74,6 @@ func buildZip(t *testing.T, inv Inventory, data map[string][]byte, opts *zipOpti
 	return buf.Bytes()
 }
 
-// zipServer serves the zip as storage.googleapis.com over loopback TLS.
 type zipServer struct {
 	server *httptest.Server
 	hits   atomic.Int64
@@ -98,7 +97,6 @@ func serveZip(t *testing.T, handler http.HandlerFunc) *zipServer {
 	return z
 }
 
-// browserFixture is an extracted runtime whose pin names a zip built here.
 func browserFixture(t *testing.T, opts *zipOptions, inventory func(*Inventory)) (*fixtureRuntime, Root, []byte) {
 	t.Helper()
 	inv, data := testInventory()
@@ -152,7 +150,7 @@ func TestEnsureBrowserDownloadsVerifiesAndReuses(t *testing.T) {
 			t.Fatalf("partial left behind: %s", e.Name())
 		}
 	}
-	// Tamper after extraction: one byte, then a mode bit.
+
 	data := filepath.Join(b.Dir, "chrome-test", "lib", "data.bin")
 	os.Chmod(data, 0o600)
 	os.WriteFile(data, []byte("Browser data"), 0o400)
@@ -270,7 +268,7 @@ func TestBrowserPartialsAndOldVersionsAreCollected(t *testing.T) {
 	f, root, raw := browserFixture(t, nil, nil)
 	serveZip(t, func(w http.ResponseWriter, r *http.Request) { w.Write(raw) })
 	base := filepath.Join(f.state, "web-browser-bin")
-	// A download interrupted by a restart is simply downloaded again.
+
 	if err := privateDir(base); err != nil {
 		t.Fatal(err)
 	}

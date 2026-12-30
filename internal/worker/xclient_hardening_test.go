@@ -18,7 +18,6 @@ import (
 	x "github.com/teslashibe/x-go"
 )
 
-// xObserved records what a cache reports to its observer.
 type xObserved struct {
 	mu    sync.Mutex
 	codes []string
@@ -37,7 +36,6 @@ func (o *xObserved) seen() string {
 	return strings.Join(o.codes, ",")
 }
 
-// xBuildDone waits for the account's build in progress, if any.
 func xBuildDone(a *xAccount) {
 	a.mu.Lock()
 	b := a.build
@@ -56,14 +54,11 @@ func xEventually(t *testing.T, what string, ok func() bool) {
 	}
 }
 
-// Every build that asked X to validate the session is reported to the
-// observer, with none of the cache's locks held; a build whose validation was
-// replayed, and one cancelled by Stop, are not.
 func TestXObserverSeesValidatedBuildOutcomes(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	seen := &xObserved{}
 	clients.Observe(func(path, stamp, code string) {
-		// Taking both locks here deadlocks if the caller still holds either.
+
 		clients.account(c, c.LocalAccountID, c.XSession, nil).generation()
 		seen.observe(path, stamp, code)
 	})
@@ -73,7 +68,7 @@ func TestXObserverSeesValidatedBuildOutcomes(t *testing.T) {
 	if seen.seen() != "" || len(seen.paths) != 1 || seen.paths[0] != c.XSession {
 		t.Fatalf("validated build reported %q for %v", seen.seen(), seen.paths)
 	}
-	// An override rebuild replays the validation: nothing to report.
+
 	var plan xPlan
 	if e := json.Unmarshal(l.XPayload, &plan); e != nil {
 		t.Fatal(e)
@@ -87,7 +82,7 @@ func TestXObserverSeesValidatedBuildOutcomes(t *testing.T) {
 	if len(seen.paths) != 1 {
 		t.Fatalf("replayed build was reported: %q", seen.seen())
 	}
-	// A refused session and an unreachable X are reported with their codes.
+
 	for want, status := range map[string]int32{"auth_required": 401, "x_request_failed": -1, "x_rate_limited": 429} {
 		other := NewXClients()
 		other.log, other.minGap = io.Discard, time.Millisecond
@@ -100,7 +95,7 @@ func TestXObserverSeesValidatedBuildOutcomes(t *testing.T) {
 			t.Fatalf("build against status %d: job %q, observer %q, want %q", status, code, got.seen(), want)
 		}
 	}
-	// A build cancelled by Stop says nothing about X.
+
 	stopping := NewXClients()
 	stopping.log, stopping.minGap = io.Discard, time.Millisecond
 	got := &xObserved{}
@@ -129,9 +124,6 @@ func TestXObserverSeesValidatedBuildOutcomes(t *testing.T) {
 	}
 }
 
-// A client built without transaction-ID material is installed but not called
-// ready, and the refresher retries its bootstrap long before the refresh
-// interval, without repeating the validation reads.
 func TestXClientWithoutTransactionMaterialRetriesBootstrapSoon(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	c.XRefresh = time.Hour
@@ -155,18 +147,18 @@ func TestXClientWithoutTransactionMaterialRetriesBootstrapSoon(t *testing.T) {
 	if account.generation() != 1 || !account.degraded() {
 		t.Fatal("client without transaction material was not installed")
 	}
-	// Ungated reads still work on it.
+
 	if code := xRun(c, l, clients, fake, &xProfileProof{}); code != "" {
 		t.Fatal(code)
 	}
-	// Still broken: retried, with growing pauses, and never re-validated.
+
 	xEventually(t, "a bootstrap retry", func() bool { return account.generation() >= 2 })
 	fake.brokenHome.Store(false)
 	xEventually(t, "transaction material", func() bool { return !account.degraded() })
 	if v, _ := fake.counts(); v != 2 {
 		t.Fatal("bootstrap retry repeated the validation reads", v)
 	}
-	// Healthy again: back to the refresh interval, no further fetches.
+
 	healed := account.generation()
 	_, before := fake.counts()
 	time.Sleep(150 * time.Millisecond)
@@ -175,8 +167,6 @@ func TestXClientWithoutTransactionMaterialRetriesBootstrapSoon(t *testing.T) {
 	}
 }
 
-// The bootstrap retry backs off: it doubles from the base and stops growing
-// at the refresh interval.
 func TestXBootstrapRetryBacksOff(t *testing.T) {
 	c, _, clients, fake := xWarmFixture(t, "fixture")
 	c.XRefresh = time.Hour
@@ -187,15 +177,13 @@ func TestXBootstrapRetryBacksOff(t *testing.T) {
 	if _, e := account.acquire(context.Background(), nil, false); e != nil {
 		t.Fatal(e)
 	}
-	// Retries are due 40, 120 and 280 ms after the build; a fixed 40 ms pause
-	// would reach the fourth build in about 120 ms.
+
 	xEventually(t, "three bootstrap retries", func() bool { return account.generation() >= 4 })
 	if took := time.Since(started); took < 250*time.Millisecond {
 		t.Fatal("bootstrap retries did not back off", took)
 	}
 }
 
-// xRateProof proves profile reads and answers with the given rate-limit headers.
 func xRateProof(remaining, reset string, proofs *atomic.Int32) http.RoundTripper {
 	return roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		proofs.Add(1)
@@ -207,9 +195,6 @@ func xRateProof(remaining, reset string, proofs *atomic.Int32) http.RoundTripper
 	})
 }
 
-// When X's last answer leaves no room for another read inside the lease, the
-// next job fails fast as rate limited, rests the account until the reset and
-// spends no proof.
 func TestXJobFailsFastWhenPacingCannotFitTheLease(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	var cooled atomic.Int64
@@ -229,10 +214,10 @@ func TestXJobFailsFastWhenPacingCannotFitTheLease(t *testing.T) {
 	if wait := time.Duration(cooled.Load()); wait < 9*time.Minute || wait > 10*time.Minute {
 		t.Fatal("account not rested until the reset", wait)
 	}
-	// A wait that fits the lease is not a failure.
+
 	c2, l2, clients2, fake2 := xWarmFixture(t, "fixture")
 	var proofs2 atomic.Int32
-	brief := xRateProof("1", "1", &proofs2) // one read left, window resets in a second
+	brief := xRateProof("1", "1", &proofs2)
 	for i := 0; i < 2; i++ {
 		if code := xRun(c2, l2, clients2, fake2, brief); code != "" {
 			t.Fatal("job with a fitting wait failed", i, code)
@@ -240,14 +225,10 @@ func TestXJobFailsFastWhenPacingCannotFitTheLease(t *testing.T) {
 	}
 }
 
-// A job that ends while x-go holds its read back leaves a reserved slot on
-// the shared client. The client is replaced in the background, without asking
-// X to validate again, so the next job does not wait behind that slot.
 func TestXAbandonedPacingSlotReplacesTheClient(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	var proofs atomic.Int32
-	// One read left in a window that resets in three seconds: x-go holds the
-	// next read back for about that long.
+
 	if code := xRun(c, l, clients, fake, xRateProof("1", "3", &proofs)); code != "" {
 		t.Fatal(code)
 	}
@@ -270,8 +251,6 @@ func TestXAbandonedPacingSlotReplacesTheClient(t *testing.T) {
 	}
 }
 
-// Retain closes and forgets the accounts the pool no longer holds: their
-// refresher stops and nothing more is sent to X for them.
 func TestXRetainEvictsAccountsThatAreGone(t *testing.T) {
 	c, _, clients, kept := xWarmFixture(t, "fixture")
 	c.XRefresh = 20 * time.Millisecond
@@ -309,10 +288,6 @@ func TestXRetainEvictsAccountsThatAreGone(t *testing.T) {
 	}
 }
 
-// When the timer's refresh finds that X refuses the session, the client is
-// dropped, the observer hears auth_required, and nothing asks X again until
-// the session file changes. A rate limit or a transport failure keeps the
-// client and reports nothing.
 func TestXRefreshDropsARefusedSession(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	seen := &xObserved{}
@@ -342,14 +317,14 @@ func TestXRefreshDropsARefusedSession(t *testing.T) {
 	if out := log.String(); !strings.Contains(out, "x session for account fixture-account was refused by X") || strings.Contains(out, c.XSession) || strings.Contains(out, "synthetic") {
 		t.Fatalf("log: %q", out)
 	}
-	// The background leaves a refused session alone.
+
 	asked := fake.viewer.Load()
 	clients.Ensure(c, []XAccount{{c.LocalAccountID, c.XSession}})
 	xBuildDone(account)
 	if fake.viewer.Load() != asked {
 		t.Fatal("background asked X again about a refused session")
 	}
-	// A new session file is tried at once.
+
 	fake.viewerStatus.Store(0)
 	raw, _ := json.Marshal(map[string]string{"auth_token": "rotated-auth", "ct0": "rotated-csrf"})
 	if e := localfs.WriteAtomic(c.XSession, raw, true); e != nil {
@@ -362,8 +337,6 @@ func TestXRefreshDropsARefusedSession(t *testing.T) {
 	}
 }
 
-// Ensure builds a cold account in the background, backs off after a failure,
-// and builds again once the backoff has passed; a warm account costs nothing.
 func TestXEnsureKeepsAccountsWarmInTheBackground(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	clients.retry = 50 * time.Millisecond
@@ -384,7 +357,7 @@ func TestXEnsureKeepsAccountsWarmInTheBackground(t *testing.T) {
 	if seen.seen() != "x_request_failed" || account.generation() != 0 {
 		t.Fatalf("failed background build: observer %q", seen.seen())
 	}
-	// Inside the backoff nothing is tried, even though X is back.
+
 	fake.down.Store(false)
 	clients.Ensure(c, accounts)
 	account.mu.Lock()
@@ -399,7 +372,7 @@ func TestXEnsureKeepsAccountsWarmInTheBackground(t *testing.T) {
 	if v, b := fake.counts(); account.generation() != 1 || v != 2 || b != 2 || seen.seen() != "x_request_failed," {
 		t.Fatalf("background build after the backoff: generation %d, %d validation reads, %d bootstrap fetches, observer %q", account.generation(), v, b, seen.seen())
 	}
-	// Warm: nothing more to do, and the job does only its proven read.
+
 	clients.Ensure(c, accounts)
 	account.mu.Lock()
 	started = account.build != nil
@@ -411,7 +384,7 @@ func TestXEnsureKeepsAccountsWarmInTheBackground(t *testing.T) {
 	if v, b := fake.counts(); v != 2 || b != 2 || account.generation() != 1 {
 		t.Fatal("job on a background-built client made unproven requests", v, b)
 	}
-	// A changed session file is rebuilt in the background, before any job.
+
 	raw, _ := json.Marshal(map[string]string{"auth_token": "rotated-auth", "ct0": "rotated-csrf"})
 	if e := localfs.WriteAtomic(c.XSession, raw, true); e != nil {
 		t.Fatal(e)
@@ -423,8 +396,6 @@ func TestXEnsureKeepsAccountsWarmInTheBackground(t *testing.T) {
 	}
 }
 
-// The failure backoff doubles and is capped at the refresh interval; one call
-// starts at most one build.
 func TestXEnsureBackoffAndPacing(t *testing.T) {
 	c, _, clients, fake := xWarmFixture(t, "fixture")
 	c.XRefresh = 4 * time.Minute
@@ -443,7 +414,7 @@ func TestXEnsureBackoffAndPacing(t *testing.T) {
 			t.Fatalf("backoff %v (retry in %v), want %v", got, until, want)
 		}
 	}
-	// Another file content starts over.
+
 	account.mu.Lock()
 	account.noteFailure("other", errors.New("synthetic"))
 	got := account.backoff
@@ -451,7 +422,7 @@ func TestXEnsureBackoffAndPacing(t *testing.T) {
 	if got != time.Minute {
 		t.Fatal("backoff carried over to new session content", got)
 	}
-	// Two cold accounts, one call: one build.
+
 	second := c.XSession + ".second"
 	raw, _ := json.Marshal(map[string]string{"auth_token": "second-auth", "ct0": "second-csrf"})
 	if e := localfs.WriteAtomic(second, raw, true); e != nil {
@@ -478,8 +449,6 @@ func TestXEnsureBackoffAndPacing(t *testing.T) {
 	}
 }
 
-// A job that waited on a timer refresh does not inherit its failure: when the
-// refresh ends without a client for the job, the job builds its own.
 func TestXJobDoesNotInheritARefreshFailure(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	hold := make(chan struct{})
@@ -501,8 +470,7 @@ func TestXJobDoesNotInheritARefreshFailure(t *testing.T) {
 	refreshed := make(chan error, 1)
 	go func() { refreshed <- account.refreshNow() }()
 	xEventually(t, "the refresh to reach its bootstrap", func() bool { _, b := fake.counts(); return b >= 3 })
-	// The session file changes under the refresh. The job drops the stale
-	// client and waits on the refresh, which then ends as dropped.
+
 	raw, _ := json.Marshal(map[string]string{"auth_token": "rotated-auth", "ct0": "rotated-csrf"})
 	if e := localfs.WriteAtomic(c.XSession, raw, true); e != nil {
 		t.Fatal(e)
@@ -518,18 +486,16 @@ func TestXJobDoesNotInheritARefreshFailure(t *testing.T) {
 	if code := <-result; code != "" {
 		t.Fatal("job inherited the refresh's failure:", code)
 	}
-	// The job's own build validated the new session.
+
 	if v := fake.viewer.Load(); v != 3 || account.generation() == 0 {
 		t.Fatal("job did not build its own client", v, account.generation())
 	}
 }
 
-// A job retries behind a failed swap at most twice; after that the swap's
-// error is the job's, so it cannot loop for ever behind background builds.
 func TestXAcquireBoundsInheritedFailures(t *testing.T) {
 	c, _, clients, fake := xWarmFixture(t, "fixture")
 	account := clients.account(c, "main", c.XSession, fake)
-	// A finished, failed refresh that never leaves: the worst a job can meet.
+
 	stuck := &xBuild{done: make(chan struct{}), kind: "refresh", err: errXDropped}
 	close(stuck.done)
 	account.mu.Lock()
@@ -571,9 +537,6 @@ func xRotateSession(t *testing.T, path string) {
 	}
 }
 
-// A build's outcome is about the session file content it read. When the file
-// is replaced while X answers, a refusal of the old content is not reported,
-// and the new content is built and reported on its own.
 func TestXStaleBuildOutcomeIsNotReported(t *testing.T) {
 	c, _, clients, fake := xWarmFixture(t, "fixture")
 	seen := &xObserved{}
@@ -601,9 +564,6 @@ func TestXStaleBuildOutcomeIsNotReported(t *testing.T) {
 	}
 }
 
-// When a replaced session file is refused, the client built from the old file
-// goes with it, so neither the refresher nor Ensure asks X about the refused
-// session again.
 func TestXRefusedReplacementSessionIsNotAskedAboutAgain(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	seen := &xObserved{}
@@ -630,19 +590,16 @@ func TestXRefusedReplacementSessionIsNotAskedAboutAgain(t *testing.T) {
 	}
 }
 
-// An exhausted window stays closed until its reset, however long ago the last
-// read was: a job that cannot wait for the reset fails fast without a proof,
-// and one that can waits for it before its read.
 func TestXExhaustedWindowHoldsUntilItsReset(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	var cooled atomic.Int64
 	c.AccountCooldown = func(wait time.Duration) { cooled.Store(int64(wait)) }
 	var proofs atomic.Int32
-	exhausted := xRateProof("0", "3", &proofs) // nothing left, window resets in three seconds
+	exhausted := xRateProof("0", "3", &proofs)
 	if code := xRun(c, l, clients, fake, exhausted); code != "" {
 		t.Fatal(code)
 	}
-	time.Sleep(2 * time.Second) // more than half the window
+	time.Sleep(2 * time.Second)
 	short := l
 	short.LeaseDeadline = time.Now().Add(xReportMargin + 300*time.Millisecond)
 	short.SettlementDeadline = short.LeaseDeadline
@@ -661,9 +618,6 @@ func TestXExhaustedWindowHoldsUntilItsReset(t *testing.T) {
 	}
 }
 
-// A search held back before a later page because the earlier page used up X's
-// quota keeps its client, which knows that, and rests the account: the next
-// job spends no proof.
 func TestXExhaustedQuotaMidSearchKeepsTheClient(t *testing.T) {
 	c, l, _ := xFixture(t, coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: 2})
 	c.LocalAccountID = "fixture-account"
@@ -703,9 +657,6 @@ func TestXExhaustedQuotaMidSearchKeepsTheClient(t *testing.T) {
 	}
 }
 
-// A validation X answers with not-found is not a refusal: the observer hears
-// a failed request, not auth_required, and the background tries again after
-// its backoff. A warm account is then confirmed without asking X anything.
 func TestXNotFoundValidationIsNotReportedAsRefused(t *testing.T) {
 	c, _, clients, fake := xWarmFixture(t, "fixture")
 	clients.retry = 30 * time.Millisecond
@@ -736,8 +687,6 @@ func TestXNotFoundValidationIsNotReportedAsRefused(t *testing.T) {
 	}
 }
 
-// Bootstrap fetches to x.com HTML and cross-domain abs.twimg.com scripts must
-// never carry session cookies, while authenticated GraphQL reads still do.
 func TestXBootstrapFetchesOmitCookieHeader(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	var mu sync.Mutex
@@ -771,8 +720,6 @@ func TestXBootstrapFetchesOmitCookieHeader(t *testing.T) {
 	}
 }
 
-// Authenticated requests emit Sec-Ch-Ua* headers matching Chrome/<major> and
-// platform, and omit them for non-Chrome user agents.
 func TestXSecChUaHeadersMatchUserAgent(t *testing.T) {
 	if !strings.Contains(x.DefaultUserAgent(), "Chrome/") {
 		t.Fatalf("DefaultUserAgent() = %q, expected Chrome/", x.DefaultUserAgent())
@@ -848,8 +795,6 @@ func TestXSecChUaHeadersMatchUserAgent(t *testing.T) {
 	}
 }
 
-// An idle account with no explicit refresh interval sends zero refresh
-// requests when its refresh timer expires.
 func TestXIdleAccountSkipsBackgroundRefresh(t *testing.T) {
 	c, _, clients, fake := xWarmFixture(t, "fixture")
 	account := &xAccount{
@@ -891,7 +836,7 @@ func TestXStageGapAndObserveXOutcome(t *testing.T) {
 	c.ObserveXOutcome = func(operation, verdict string, pages int) {
 		gotOp, gotVerdict, gotPages = operation, verdict, pages
 	}
-	// Warm first so the second job measures stageGap cleanly from lastReq.
+
 	if code := xRun(c, l, clients, fake, &xProfileProof{}); code != "" {
 		t.Fatal(code)
 	}

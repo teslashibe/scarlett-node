@@ -1,7 +1,5 @@
-//! App-owned loopback service. No inherited account profiles or renderer paths.
-use crate::node::{Account, Error, Result, private_dir_with_helper, regular};
+use crate::node::{Error, Result, private_dir_with_helper, regular};
 use serde::Serialize;
-use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -14,8 +12,6 @@ use tokio::{
     sync::Mutex,
 };
 
-/// The supervised API process only. Claude subscription state is polled on its
-/// own, because it verifies and launches the bundled Claude runtime.
 #[derive(Clone, Default, Serialize)]
 pub struct Snapshot {
     pub available: bool,
@@ -72,17 +68,13 @@ impl LocalApi {
     fn prepare(&self) -> Result<()> {
         private_dir_with_helper(&self.node_state, &self.helper)?;
         private_dir_with_helper(&self.state, &self.helper)?;
-        for name in ["codex", "claude", "claude-api-key", "claude-runs", "tmp"] {
+        for name in ["claude", "claude-api-key", "claude-runs", "tmp"] {
             private_dir_with_helper(&self.state.join(name), &self.helper)?;
         }
         Ok(())
     }
     fn available(&self) -> bool {
-        // Native storage and process checks run before a runtime becomes ready.
-        regular(&self.binary)
-            && regular(&self.helper)
-            && regular(&self.resources.join("codex_profile.json"))
-            && regular(&self.resources.join("codex_scaffold.json"))
+        regular(&self.binary) && regular(&self.helper)
     }
     pub fn key(&self) -> Result<String> {
         self.prepare()?;
@@ -91,7 +83,6 @@ impl LocalApi {
     fn command(
         &self,
         port: u16,
-        accounts: &[Account],
         claude_key: &str,
         subscription: bool,
     ) -> Result<Command> {
@@ -106,21 +97,6 @@ impl LocalApi {
         }
         self.prepare()?;
         let key = self.key()?;
-        let profile = self.resources.join("codex_profile.json");
-        let scaffold = self.resources.join("codex_scaffold.json");
-        let mut clients = Vec::new();
-        for account in accounts.iter().filter(|a| a.service == "codex") {
-            if !crate::node::valid_id(&account.id) || clients.len() >= 8 {
-                return Err(Error::InvalidInput);
-            }
-            let home = self.node_state.join("codex-logins").join(&account.id);
-            // Only this app's completed login profiles; never registry-provided paths.
-            private_dir_with_helper(&home, &self.helper)?;
-            if !regular(&home.join("auth.json")) {
-                return Err(Error::LoginFailed);
-            }
-            clients.push(json!({"label": account.id, "codex_home": home, "auth_path": home.join("auth.json"), "profile_path": profile, "scaffold_path": scaffold}));
-        }
         let mut cmd = Command::new(&self.helper);
         cmd.args(["desktop", "api", &port.to_string()])
             .env_clear()
@@ -130,40 +106,8 @@ impl LocalApi {
             .env("TMPDIR", self.state.join("tmp"))
             .env("TEMP", self.state.join("tmp"))
             .env("TMP", self.state.join("tmp"))
-            .env("CODEX_HOME", self.state.join("codex"))
-            .env("CODEX_AUTH_PATH", self.state.join("codex/auth.json"))
-            .env(
-                "CODEX_CLIENTS",
-                if clients.is_empty() {
-                    String::new()
-                } else {
-                    serde_json::to_string(&clients).map_err(|_| Error::InvalidInput)?
-                },
-            )
-            .env("CODEX_PROFILE_PATH", profile)
-            .env("CODEX_SCAFFOLD_PATH", scaffold)
-            .env("CODEX_USAGE_HISTORY_PATH", self.state.join("usage.json"))
-            .env(
-                "CODEX_CLIENT_MAX_INFLIGHT",
-                accounts
-                    .iter()
-                    .filter(|a| a.service == "codex")
-                    .map(|a| a.concurrency)
-                    .min()
-                    .unwrap_or(1)
-                    .clamp(1, 32)
-                    .to_string(),
-            )
             .env("GATEWAY_BEARER_SECRET", key)
-            .env(
-                "GATEWAY_PROVIDERS",
-                if claude_key.is_empty() && !subscription {
-                    "codex"
-                } else {
-                    "codex,claude"
-                },
-            )
-            // API-key mode has no subscription credential source to fall back to.
+            .env("GATEWAY_PROVIDERS", "claude")
             .env(
                 "CLAUDE_CONFIG_DIR",
                 self.state.join(if claude_key.is_empty() {
@@ -204,7 +148,7 @@ impl LocalApi {
         cmd.creation_flags(0x08000000);
         Ok(cmd)
     }
-    pub async fn start(&self, port: u16, accounts: &[Account], claude_key: String) -> Result<()> {
+    pub async fn start(&self, port: u16, claude_key: String) -> Result<()> {
         let mut running = self.running.lock().await;
         if let Some(run) = running.as_mut() {
             if run
@@ -217,14 +161,13 @@ impl LocalApi {
             }
             *running = None;
         }
-        // Refuse an occupied socket before spawning, never adopt another local API.
         let reservation =
             std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|_| Error::ApiPortInUse)?;
         if self.claude.snapshot().await.pending {
             return Err(Error::LoginBusy);
         }
         let subscription = claude_key.is_empty() && self.claude.connected().await;
-        let mut command = self.command(port, accounts, &claude_key, subscription)?;
+        let mut command = self.command(port, &claude_key, subscription)?;
         drop(reservation);
         let mut run = Running {
             child: command.spawn().map_err(|_| Error::ApiUnavailable)?,
@@ -314,9 +257,7 @@ async fn status(port: u16, path: &str, key: Option<&str>) -> Option<u16> {
             return None;
         }
         let code = line.split_whitespace().nth(1)?.parse().ok()?;
-        // Finish this Connection: close exchange before stopping its server.
-        // Dropping after only the status line can leave response data active
-        // during a Windows restart. Bound both bytes and the existing deadline.
+
         let mut received = 0_usize;
         let mut buffer = [0_u8; 8192];
         loop {
@@ -440,6 +381,7 @@ fn private_key(path: &Path, helper: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[cfg(unix)]
     #[test]
     fn bearer_is_private_stable_and_refuses_symlinks_or_shared_files() {
@@ -470,11 +412,8 @@ mod tests {
         std::fs::create_dir(&resources).unwrap();
         std::fs::write(&binary, "fixture").unwrap();
         std::fs::write(root.path().join("scarlett-node"), "fixture").unwrap();
-        for file in ["codex_profile.json", "codex_scaffold.json"] {
-            std::fs::write(resources.join(file), "{}").unwrap();
-        }
         let api = LocalApi::new(&root.path().join("state"), binary, resources);
-        let command = api.command(8088, &[], "", false).unwrap();
+        let command = api.command(8088, "", false).unwrap();
         let command = command.as_std();
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
@@ -489,12 +428,12 @@ mod tests {
         );
         assert_eq!(
             env.get(std::ffi::OsStr::new("GATEWAY_PROVIDERS")),
-            Some(&Some(std::ffi::OsStr::new("codex")))
+            Some(&Some(std::ffi::OsStr::new("claude")))
         );
         assert!(!env.contains_key(std::ffi::OsStr::new("ANTHROPIC_API_KEY")));
         assert!(!env.contains_key(std::ffi::OsStr::new("PATH")));
-        assert!(api.command(80, &[], "", false).is_err());
-        assert!(api.command(8088, &[], "key\nINJECT=value", false).is_err());
+        assert!(api.command(80, "", false).is_err());
+        assert!(api.command(8088, "key\nINJECT=value", false).is_err());
         assert!(
             !serde_json::to_string(&Snapshot::default())
                 .unwrap()
@@ -511,9 +450,6 @@ mod tests {
         let binary = root.path().join("api");
         std::fs::write(&binary, "synthetic-api").unwrap();
         std::fs::write(root.path().join("scarlett-node"), "synthetic-helper").unwrap();
-        for name in ["codex_profile.json", "codex_scaffold.json"] {
-            std::fs::write(resources.join(name), "{}").unwrap();
-        }
         let bytes = b"synthetic-cli";
         std::fs::write(resources.join("claude/claude"), bytes).unwrap();
         let target = if cfg!(target_arch = "aarch64") {
@@ -523,19 +459,19 @@ mod tests {
         };
         std::fs::write(resources.join("COMPONENTS.json"), serde_json::to_vec(&json!({"schemaVersion":1,"target":target,"claudeVersion":"2.1.286","files":[{"path":"claude/claude","bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}]})).unwrap()).unwrap();
         let api = LocalApi::new(&root.path().join("state"), binary, resources);
-        for (key, subscription, providers) in [
-            ("", false, "codex"),
-            ("", true, "codex,claude"),
-            ("synthetic-api-key", false, "codex,claude"),
+        for (key, subscription) in [
+            ("", false),
+            ("", true),
+            ("synthetic-api-key", false),
         ] {
-            let command = api.command(8088, &[], key, subscription).unwrap();
+            let command = api.command(8088, key, subscription).unwrap();
             let env = command
                 .as_std()
                 .get_envs()
                 .collect::<std::collections::HashMap<_, _>>();
             assert_eq!(
                 env.get(std::ffi::OsStr::new("GATEWAY_PROVIDERS")),
-                Some(&Some(std::ffi::OsStr::new(providers)))
+                Some(&Some(std::ffi::OsStr::new("claude")))
             );
             assert_eq!(
                 env.get(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR")),
@@ -558,7 +494,7 @@ mod tests {
         }
         std::fs::write(api.resources.join("claude/claude"), "tampered").unwrap();
         assert!(matches!(
-            api.command(8088, &[], "", true),
+            api.command(8088, "", true),
             Err(Error::ClaudeUnavailable)
         ));
     }
@@ -653,11 +589,11 @@ mod tests {
         let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = socket.local_addr().unwrap().port();
         assert_eq!(
-            api.start(port, &[], String::new()).await,
+            api.start(port, String::new()).await,
             Err(Error::ApiPortInUse)
         );
         drop(socket);
-        api.start(port, &[], String::new()).await.unwrap();
+        api.start(port, String::new()).await.unwrap();
         let status = api.snapshot().await;
         assert!(status.ready && status.running);
         assert!(!status.claude_enabled);
@@ -665,16 +601,14 @@ mod tests {
         assert!(claude.available);
         assert!(!claude.connected && !claude.pending);
         assert_eq!(
-            api.start(port, &[], String::new()).await,
+            api.start(port, String::new()).await,
             Err(Error::AlreadyRunning)
         );
-        assert!(!root.path().join("state/local-api/codex/auth.json").exists());
         api.stop().await.unwrap();
         assert!(!api.snapshot().await.running);
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
-        api.start(port, &[], String::new()).await.unwrap();
-        // OS closure of the desktop's pipe has this same observable boundary.
-        // The host must stop the API even without a native Stop invocation.
+        api.start(port, String::new()).await.unwrap();
+
         {
             let mut running = api.running.lock().await;
             drop(running.as_mut().unwrap().child.stdin.take());

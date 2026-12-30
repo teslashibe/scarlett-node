@@ -10,9 +10,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Start suspended so the helper cannot spawn a child before job assignment.
-// No breakaway flag is granted. The non-inheritable job kills all descendants
-// on cancellation, helper exit, or a node crash closing its final job handle.
 func Run(cmd *exec.Cmd) error {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -31,7 +28,7 @@ func Run(cmd *exec.Cmd) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: flags}
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Cancel = func() error {
-		// Also cover cancellation in the short suspended-start/assignment window.
+
 		windows.TerminateJobObject(job, 1)
 		return cmd.Process.Kill()
 	}

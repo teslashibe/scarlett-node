@@ -60,12 +60,8 @@ func TestDesktopPrivateHelpersUseRealPrivateStorageAndStableBearer(t *testing.T)
 	}
 }
 
-// The desktop reserves each Codex login profile with private-dir-new and then
-// checks it with private-dir, exactly as this test does. A name already taken
-// by any entry, including an older inherited-ACL directory, is reported for the
-// caller to skip and is never adopted or repaired.
 func TestDesktopPrivateDirNewReservesProtectedProfilesExclusively(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "codex-logins")
+	root := filepath.Join(t.TempDir(), "private-profiles")
 	if err := desktopCommand([]string{"private-dir", root}, strings.NewReader(""), &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +73,7 @@ func TestDesktopPrivateDirNewReservesProtectedProfilesExclusively(t *testing.T) 
 		}
 		return out.String()
 	}
-	home := filepath.Join(root, "codex-1")
+	home := filepath.Join(root, "profile-1")
 	if got := reserve(home); got != "{\"status\":\"created\"}\n" {
 		t.Fatal("unexpected reservation response")
 	}
@@ -88,7 +84,7 @@ func TestDesktopPrivateDirNewReservesProtectedProfilesExclusively(t *testing.T) 
 	if got := reserve(home); got != "{\"status\":\"exists\"}\n" {
 		t.Fatal("reserved profile was claimed twice")
 	}
-	orphan := filepath.Join(root, "codex-2")
+	orphan := filepath.Join(root, "profile-2")
 	if err := os.Mkdir(orphan, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +97,6 @@ func TestDesktopPrivateDirNewReservesProtectedProfilesExclusively(t *testing.T) 
 	if err := desktopCommand([]string{"private-dir", orphan}, strings.NewReader(""), &bytes.Buffer{}); err == nil {
 		t.Fatal("existing unprotected directory was adopted or repaired")
 	}
-	// Shared on Unix; inherited-only ACL on Windows.
 	shared := filepath.Join(t.TempDir(), "shared")
 	if err := os.Mkdir(shared, 0755); err != nil {
 		t.Fatal(err)
@@ -109,7 +104,7 @@ func TestDesktopPrivateDirNewReservesProtectedProfilesExclusively(t *testing.T) 
 	if err := os.Chmod(shared, 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"relative", filepath.Join(root, "missing", "codex-3"), filepath.Join(shared, "codex-4")} {
+	for _, path := range []string{"relative", filepath.Join(root, "missing", "profile-3"), filepath.Join(shared, "profile-4")} {
 		if err := desktopCommand([]string{"private-dir-new", path}, strings.NewReader(""), &bytes.Buffer{}); err == nil {
 			t.Fatal("reservation accepted an invalid or unprotected parent")
 		}

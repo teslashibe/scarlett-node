@@ -16,9 +16,6 @@ import (
 	yaml "go.yaml.in/yaml/v2"
 )
 
-// Availability carries the heartbeat's report without the hold or the
-// acknowledgements; a goodbye carries the node and its reason. Both are
-// answered 204 on their own routes.
 func TestAvailabilityAndGoodbyeBodies(t *testing.T) {
 	type call struct {
 		path string
@@ -37,7 +34,7 @@ func TestAvailabilityAndGoodbyeBodies(t *testing.T) {
 	}))
 	defer ts.Close()
 	c := New(ts.URL, "demo")
-	services := []ServiceHealth{{Kind: "x_read", State: "ready", Capacity: 2, ProofModes: []string{"mpc", "relay"}}}
+	services := []ServiceHealth{{Kind: "x_read", State: "ready", Capacity: 2, ProofModes: []string{"relay"}}}
 	h := Heartbeat{Version: Version, NodeID: "synthetic-node", Profile: "standard", State: "available", Bid: 100, Capacity: 2, Services: services, WaitSeconds: 20, OffersSeen: []OfferRef{ref(1)}}
 	if err := c.Availability(context.Background(), AvailabilityOf(h)); err != nil {
 		t.Fatal(err)
@@ -64,7 +61,6 @@ func TestAvailabilityAndGoodbyeBodies(t *testing.T) {
 	<-calls
 }
 
-// The reasons the node sends are exactly the coordinator's enums.
 func TestGoodbyeAndRejectReasonsMatchTheContract(t *testing.T) {
 	if got := []string{GoodbyeStop, GoodbyeQuit, GoodbyeSignal, GoodbyeUpdate, GoodbyeSleep}; !reflect.DeepEqual(got, []string{"stop", "quit", "signal", "update", "sleep"}) {
 		t.Fatal(got)
@@ -74,10 +70,6 @@ func TestGoodbyeAndRejectReasonsMatchTheContract(t *testing.T) {
 	}
 }
 
-// The spec's node-v2 pieces are the node's: every body names node-v2, the
-// heartbeat requires offers_seen with the node's bound, an answer carries at
-// most MaxLeasesPerReply leases, and the goodbye and rejection reasons are the
-// node's constants.
 func TestOpenAPIDescribesProtocolV2(t *testing.T) {
 	raw, err := os.ReadFile("../../api/node-v1.openapi.yaml")
 	if err != nil {

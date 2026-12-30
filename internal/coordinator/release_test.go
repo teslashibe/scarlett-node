@@ -39,7 +39,7 @@ func TestVersionHeadersMatchTheContract(t *testing.T) {
 			t.Fatalf("%s header %q, contract %q", name, header, f.Headers[name])
 		}
 	}
-	// A build older than the legacy release would be read as newer than it is.
+
 	if !ValidVersion(NodeRelease) || CompareVersions(NodeRelease, f.LegacyNodeVersion) < 0 {
 		t.Fatal("NodeRelease must be a version at or after the legacy release", NodeRelease)
 	}
@@ -48,8 +48,6 @@ func TestVersionHeadersMatchTheContract(t *testing.T) {
 	}
 }
 
-// Every exchange in the contract is replayed: the node reads the same notice
-// from the coordinator's reply that the coordinator meant to send.
 func TestReleaseNoticeFollowsContractExchanges(t *testing.T) {
 	for _, exchange := range readVersionFixture(t).Exchanges {
 		c := New("https://coordinator.invalid", "")
@@ -62,7 +60,7 @@ func TestReleaseNoticeFollowsContractExchanges(t *testing.T) {
 		if !ok || notice.Latest != exchange.ResponseHeaders[NodeLatestVersionHeader] || notice.Minimum != exchange.ResponseHeaders[NodeMinimumVersionHeader] || notice.Required != (exchange.ResponseHeaders[NodeUpdateRequiredHeader] == "true") {
 			t.Fatalf("exchange %v read as %+v", exchange, notice)
 		}
-		// The coordinator requires an update exactly for a node below minimum.
+
 		sent := exchange.RequestHeaders[NodeVersionHeader]
 		if (CompareVersions(sent, notice.Minimum) < 0) != notice.Required {
 			t.Fatalf("node %s, minimum %s, required %v", sent, notice.Minimum, notice.Required)
@@ -81,7 +79,7 @@ func TestEveryRequestSendsTheReleaseAndReadsTheNotice(t *testing.T) {
 		case "/api/node/v1/heartbeat":
 			w.Write([]byte(`{"leases":[]}`))
 		case "/api/node/v1/jobs/job/attempt":
-			// An unsupported reply still carries the policy.
+
 			w.WriteHeader(http.StatusNotFound)
 		default:
 			w.WriteHeader(http.StatusNoContent)
@@ -121,7 +119,7 @@ func TestReleaseNoticeIgnoresRepliesWithoutPolicy(t *testing.T) {
 	h.Set(NodeLatestVersionHeader, "0.1.10")
 	h.Set(NodeUpdateRequiredHeader, "true")
 	c.observeRelease(h)
-	// A proxy page with no headers, or garbage, keeps the last notice.
+
 	c.observeRelease(http.Header{})
 	bad := http.Header{}
 	bad.Set(NodeLatestVersionHeader, "v0.1.11")
@@ -129,7 +127,7 @@ func TestReleaseNoticeIgnoresRepliesWithoutPolicy(t *testing.T) {
 	if notice, _ := c.Release(); notice.Latest != "0.1.10" || !notice.Required {
 		t.Fatalf("%+v", notice)
 	}
-	// The coordinator lifting the requirement clears it.
+
 	ok := http.Header{}
 	ok.Set(NodeLatestVersionHeader, "0.1.10")
 	c.observeRelease(ok)

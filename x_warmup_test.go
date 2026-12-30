@@ -16,7 +16,7 @@ import (
 
 func TestXWarmupStagesAndCaps(t *testing.T) {
 	p := multiPool(t)
-	// Enroll account "one" (identity "123") at a fixed UTC hour boundary.
+
 	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	if err := enrollXAccountWarmup(p.config.StateDir, "123", base, false); err != nil {
 		t.Fatal(err)
@@ -26,7 +26,6 @@ func TestXWarmupStagesAndCaps(t *testing.T) {
 	a := p.accounts["x_read:one"]
 	p.mu.Unlock()
 
-	// Stage 0: cooloff (< 4h) holds all operations and silences keeper.
 	t0 := base.Add(1 * time.Hour)
 	p.mu.Lock()
 	for _, op := range []string{"", "search", "profile", "post", "thread"} {
@@ -44,7 +43,6 @@ func TestXWarmupStagesAndCaps(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	// Verify Stage 0 keeper silence against real clock using a freshly enrolled account.
 	now := time.Now().UTC()
 	if err := enrollXAccountWarmup(p.config.StateDir, "456", now.Add(-1*time.Hour), false); err != nil {
 		t.Fatal(err)
@@ -58,7 +56,6 @@ func TestXWarmupStagesAndCaps(t *testing.T) {
 		t.Fatal("Stage 0 cooloff account allowed refresh")
 	}
 
-	// Stage 1: light_reads (4h..72h) blocks search, allows profile/post/thread up to 4/hr and 20/day.
 	t1 := base.Add(5 * time.Hour)
 	p.mu.Lock()
 	if at := p.xWarmupReadyAt("123", "search", t1); !at.Equal(base.Add(72 * time.Hour)) {
@@ -75,7 +72,6 @@ func TestXWarmupStagesAndCaps(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	// 4 reads in one UTC hour hit Stage 1 hourly cap.
 	for i := 0; i < 4; i++ {
 		p.observeXOutcomeAt("123", "profile", "served", 1, t1.Add(time.Duration(i)*time.Minute))
 	}
@@ -86,7 +82,6 @@ func TestXWarmupStagesAndCaps(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	// Advance across 4 more hours (total 20 reads in same UTC day) -> daily cap.
 	for h := 1; h <= 4; h++ {
 		th := t1.Add(time.Duration(h) * time.Hour)
 		for i := 0; i < 4; i++ {
@@ -105,7 +100,6 @@ func TestXWarmupStagesAndCaps(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	// Stage 2: graduated_search (72h..7d) allows 3 searches/hr, 10 reads/hr, 60/day, 4s gap.
 	t2 := base.Add(73 * time.Hour)
 	p.mu.Lock()
 	if at := p.xWarmupReadyAt("123", "search", t2); !at.IsZero() {
@@ -128,7 +122,6 @@ func TestXWarmupStagesAndCaps(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	// Stage 3: seasoned (>= 7d) allows 30/hr, 240/day, 2500ms gap.
 	t3 := base.Add(7*24*time.Hour + time.Hour)
 	p.mu.Lock()
 	if gap := p.xWarmupStageGap("123", t3); gap != 2500*time.Millisecond {
@@ -143,14 +136,13 @@ func TestXWarmupStagesAndCaps(t *testing.T) {
 
 func TestXWarmupStage2FirstStrikeDemotionPersistsAcrossRestart(t *testing.T) {
 	p := multiPool(t)
-	base := time.Now().UTC().Add(-80 * time.Hour) // Stage 2 (graduated_search)
+	base := time.Now().UTC().Add(-80 * time.Hour)
 	if err := enrollXAccountWarmup(p.config.StateDir, "123", base, false); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 	p.observeXOutcomeAt("123", "search", "search_gate_suspended", 1, now)
 
-	// Reload into a fresh pool pointing to the same StateDir to verify restart durability.
 	restarted := newServicePool(p.config)
 	restarted.mu.Lock()
 	restarted.refresh(now.Add(time.Minute))
@@ -172,13 +164,12 @@ func TestXWarmupStage2FirstStrikeDemotionPersistsAcrossRestart(t *testing.T) {
 
 func TestXWarmupStage2Search404AndCooldowns(t *testing.T) {
 	p := multiPool(t)
-	base := time.Now().UTC().Add(-80 * time.Hour) // Stage 2
+	base := time.Now().UTC().Add(-80 * time.Hour)
 	if err := enrollXAccountWarmup(p.config.StateDir, "123", base, false); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
 
-	// Single search_404 does not demote; a served search resets the miss counter.
 	p.observeXOutcomeAt("123", "search", "search_404", 1, now)
 	p.observeXOutcomeAt("123", "search", "served", 1, now.Add(time.Second))
 	p.observeXOutcomeAt("123", "search", "search_404", 1, now.Add(2*time.Second))
@@ -189,7 +180,6 @@ func TestXWarmupStage2Search404AndCooldowns(t *testing.T) {
 		t.Fatalf("served search did not reset search_404 counter; stage=%q", stage)
 	}
 
-	// Second consecutive search_404 demotes for 48h.
 	p.observeXOutcomeAt("123", "search", "search_404", 1, now.Add(4*time.Second))
 	p.mu.Lock()
 	stage, _, _, _ = p.xWarmupTelemetry("123", now.Add(5*time.Second))
@@ -198,7 +188,6 @@ func TestXWarmupStage2Search404AndCooldowns(t *testing.T) {
 		t.Fatalf("2 consecutive search_404 did not demote; stage=%q", stage)
 	}
 
-	// Stage 1 rate_limited triggers 24h identity cooldown.
 	p.observeXOutcomeAt("123", "profile", "rate_limited", 1, now.Add(6*time.Second))
 	p.mu.Lock()
 	cd := p.xCooldowns["123"]
@@ -211,10 +200,9 @@ func TestXWarmupStage2Search404AndCooldowns(t *testing.T) {
 func TestXWarmupStage3UnenrolledSearchGatePersists24h(t *testing.T) {
 	p := multiPool(t)
 	now := time.Now().UTC()
-	// Account "123" is NOT enrolled in x-warmup.json initially.
+
 	p.observeXOutcomeAt("123", "search", "search_gate_suspended", 1, now)
 
-	// Reload into a new pool and verify 24h search rest + Aged=true (stays Stage 3).
 	restarted := newServicePool(p.config)
 	restarted.mu.Lock()
 	restarted.refresh(now.Add(time.Minute))
@@ -242,7 +230,7 @@ func TestXAccountCLIAgedFlagAndCleanSavedSession(t *testing.T) {
 		return worker.VerifiedXIdentity{ID: "987654", Username: "aged_user"}, nil
 	}
 	var out bytes.Buffer
-	// Connect with --aged, an input proxy that must be stripped, and empty UA that must default.
+
 	err := accountsCommandWithVerifier(
 		[]string{"connect", "x_read", "aged1", "1", "--aged"},
 		strings.NewReader(`{"auth_token":"synthetic-tok","ct0":"synthetic-ct0","proxy":"http://user:pass@proxy.example:8080"}`),
@@ -276,7 +264,6 @@ func TestXAccountCLIAgedFlagAndCleanSavedSession(t *testing.T) {
 		t.Fatalf("aged enrollment missing or invalid: %+v", rec)
 	}
 
-	// Verify reconnect --aged upgrades an existing non-aged account without resetting FirstVerifiedAt.
 	verify2 := func(context.Context, x.Session) (worker.VerifiedXIdentity, error) {
 		return worker.VerifiedXIdentity{ID: "111222", Username: "fresh_user"}, nil
 	}
@@ -322,7 +309,6 @@ func TestXAccountPoolLRUSelection(t *testing.T) {
 		t.Fatalf("expected both stamp-verified X accounts configured and leasable at startup, got %+v", statuses)
 	}
 
-	// Initial zero-lastUsed acquisitions preserve round-robin order: one, then two.
 	l1, ok := p.acquireAccount("x_read")
 	if !ok || l1.id != "one" {
 		t.Fatalf("first lease=%v ok=%v want one", l1, ok)
@@ -338,11 +324,10 @@ func TestXAccountPoolLRUSelection(t *testing.T) {
 	}
 	p.finishAccount(l2, "")
 
-	// Force account "one" to have an older lastUsed than "two", even when p.next points to "two".
 	p.mu.Lock()
 	p.accounts["x_read:one"].lastUsed = time.Now().Add(-10 * time.Minute)
 	p.accounts["x_read:two"].lastUsed = time.Now().Add(-1 * time.Minute)
-	p.next["x_read"] = 1 // points to "two"
+	p.next["x_read"] = 1
 	p.mu.Unlock()
 
 	l3, ok := p.acquireAccount("x_read")

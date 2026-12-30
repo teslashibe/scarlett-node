@@ -1,10 +1,7 @@
 import { journalNote, type Metric, type Snapshot } from "./model.ts";
 
-// The node and native projection share these closed sets (internal/diagnostics
-// schema.go and src-tauri diagnostics.rs). A web page is "scrape", and a page
-// rendered in the hidden browser has proof mode "browser".
-export type DiagnosticsOperation = "search" | "profile" | "post" | "thread" | "reddit_search" | "reddit_subreddit_search" | "reddit_listing" | "reddit_post" | "reddit_comments" | "codex" | "scrape" | "other";
-export type DiagnosticsProof = "relay" | "mpc" | "browser" | "none";
+export type DiagnosticsOperation = "search" | "profile" | "post" | "thread" | "reddit_search" | "reddit_subreddit_search" | "reddit_listing" | "reddit_post" | "reddit_comments" | "scrape" | "other";
+export type DiagnosticsProof = "relay" | "browser" | "none";
 export type DiagnosticsSpan = {
   phase: string; source: "node" | "helper"; exchange: number;
   start_ms: number; duration_ms: number; outcome: string;
@@ -22,14 +19,6 @@ export type Diagnostics = {
   available: boolean;
   snapshot?: { version: 1; updated_at?: string; load_error?: string; attempts: DiagnosticsRecord[]; summaries: DiagnosticsSummary[] };
 };
-// Display X history without changing the native snapshot or retained records.
-export function xDiagnostics(value: Diagnostics): Diagnostics {
-  if (!value.snapshot) return value;
-  return {...value, snapshot: {...value.snapshot,
-    attempts: value.snapshot.attempts.filter((r) => r.operation !== "codex"),
-    summaries: value.snapshot.summaries.filter((r) => r.operation !== "codex"),
-  }};
-}
 export const duration = (ms: number | undefined): string =>
   ms === undefined || !Number.isFinite(ms) || ms < 0 ? "Unknown" : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
 export const clockTime = (value?: string): string => {
@@ -37,9 +26,9 @@ export const clockTime = (value?: string): string => {
   return Number.isFinite(date.getTime()) ? date.toLocaleString() : "Unknown";
 };
 export const operation = (value: DiagnosticsOperation): string =>
-  ({ search: "X search", profile: "X profile", post: "X post", thread: "X thread", reddit_search: "Reddit search", reddit_subreddit_search: "Reddit subreddit search", reddit_listing: "Reddit listing", reddit_post: "Reddit post", reddit_comments: "Reddit comments", codex: "Codex", scrape: "Web page", other: "Other work" })[value] ?? "Other work";
-export const proof = (value: DiagnosticsProof): string => ({ relay: "Relay", mpc: "MPC", browser: "Hidden browser", none: "No proof" })[value] ?? "No proof";
-// A web job is always one page; its exchanges are redirect hops, not pages.
+  ({ search: "X search", profile: "X profile", post: "X post", thread: "X thread", reddit_search: "Reddit search", reddit_subreddit_search: "Reddit subreddit search", reddit_listing: "Reddit listing", reddit_post: "Reddit post", reddit_comments: "Reddit comments", scrape: "Web page", other: "Other work" })[value] ?? "Other work";
+export const proof = (value: DiagnosticsProof): string => ({ relay: "Relay", browser: "Hidden browser", none: "No proof" })[value] ?? "No proof";
+
 export const groupTitle = (value: {operation: DiagnosticsOperation; pages: number; proof_mode: DiagnosticsProof}): string =>
   value.operation === "scrape"
     ? `${operation(value.operation)} · ${proof(value.proof_mode)}`
@@ -82,30 +71,19 @@ export function outcomeCounts(records: DiagnosticsRecord[]): {outcome: string; c
   for (const record of records) counts.set(record.outcome, (counts.get(record.outcome) ?? 0) + 1);
   return [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([outcome, count]) => ({outcome, count}));
 }
-// The node keeps attempts for 24 hours, at most this many (schema.go
-// MaxAttempts), and drops its oldest sooner to keep its own size estimate
-// under MaxHistoryBytes. One attempt never estimates above MaxAttemptBytes.
+
 export const MAX_RETAINED_ATTEMPTS = 200;
 export const MAX_HISTORY_BYTES = 1 << 20;
 export const MAX_ATTEMPT_BYTES = 48 << 10;
-// The node's per-attempt estimate (quota.go estimatedBytes): 700 bytes, 144
-// per span and 512 per X quota snapshot. This app never receives the
-// snapshots, so it counts the most an attempt keeps, one per page; web pages
-// keep none.
+
 export function historyBytes(attempts: DiagnosticsRecord[]): number {
   return attempts.reduce((sum, r) => sum + 700 + 144 * r.spans.length + (r.operation === "scrape" || r.operation.startsWith("reddit_") ? 0 : 512 * r.pages), 0);
 }
-// Once the node has dropped an attempt for size, what it keeps stays within
-// one attempt of the bound until old attempts age out. A busy web node fills
-// it with about 175 pages, well before 200 attempts.
+
 export function historyMayBeTruncated(attempts: DiagnosticsRecord[]): boolean {
   return attempts.length >= MAX_RETAINED_ATTEMPTS || historyBytes(attempts) >= MAX_HISTORY_BYTES - MAX_ATTEMPT_BYTES;
 }
 const DAY_MS = 24 * 60 * 60 * 1000;
-// Web pages this node served and reported, from its local attempt history. A
-// history that may have dropped attempts counts only from the oldest one kept,
-// and says so. Pass the history before xDiagnostics hides model attempts,
-// since those count toward the limits too.
 export function webPagesServed(value: Diagnostics | undefined, now = Date.now()): Metric {
   if (!value) return { value: "—", note: "Checking local history" };
   const snapshot = value.snapshot;
@@ -161,11 +139,9 @@ export function localCapacity(s: Snapshot): string {
   return `${count(s.accounts.filter((a) => a.service === "x_read").length, "saved account")} · ${count(verifiedCount ?? "Unknown", "verified X account")} · ${count(capacity, "available X slot")}${redditText} · ${count(s.observation?.in_flight ?? "Unknown", "job")} in flight${journal ? ` · ${journal}` : ""}${next?.length ? ` · earliest cooldown end ${clockTime(new Date(Math.min(...next)).toISOString())}` : ""}${s.observation?.updated_at ? ` · status ${clockTime(s.observation.updated_at)}` : ""}`;
 }
 
-// Helper times start inside each helper process. They are never placed on the
-// node's axis or summed with overlapping parent spans.
 export function timelineAxes(record: DiagnosticsRecord): { label: string; spans: DiagnosticsSpan[] }[] {
   const axes = [{ label: "Node clock · time since attempt started", spans: record.spans.filter((s) => s.source === "node") }];
-  // Exchanges are X pages (up to three) or web hops (up to six).
+
   for (const exchange of [1, 2, 3, 4, 5, 6]) {
     const spans = record.spans.filter((s) => s.source === "helper" && s.exchange === exchange);
     if (spans.length) axes.push({ label: `Helper clock · ${record.operation === "scrape" ? "hop" : "page"} ${exchange} · time since helper started`, spans });

@@ -28,14 +28,13 @@ func TestXReconnectRechecksIdentityVerifiedDuringReplacement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Simulate an older registration before its first warm validation.
+
 			if err := os.Remove(xIdentitiesPath(dir)); err != nil {
 				t.Fatal(err)
 			}
 			output.Reset()
 			err = accountsCommandWithVerifier([]string{"reconnect", "x_read", "first"}, strings.NewReader(`{"auth_token":"synthetic-new","ct0":"new-csrf"}`), &output, func(context.Context, x.Session) (worker.VerifiedXIdentity, error) {
-				// This is the runtime observer's actual protected persistence path,
-				// executed while staged verification holds neither registry lock.
+
 				old := worker.VerifiedXIdentity{ID: "123", Username: "fixture_user", Stamp: xCredentialStamp(path)}
 				if err := saveXIdentity(dir, path, old); err != nil {
 					return worker.VerifiedXIdentity{}, err

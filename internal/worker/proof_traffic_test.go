@@ -13,10 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/teslashibe/scarlett-node/internal/attempts"
-	"github.com/teslashibe/scarlett-node/internal/config"
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 )
 
@@ -84,40 +82,31 @@ func TestProofObserverOnceAndPersistenceFault(t *testing.T) {
 	}
 }
 
-func trafficProverFixture() (config.Config, coordinator.Lease) {
-	c := config.Config{Executor: config.ExecutorCodexTLSN, Verifier: "verifier:7047", Prover: os.Args[0], Profile: "standard", MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 5 * time.Second}
-	l := coordinator.Lease{Version: coordinator.Version, JobID: "synthetic-job", SignedJobID: "synthetic-job", Profile: c.Profile, ModelID: "gpt-5.6-luna", Prompt: "hello", MaxInputTokens: 100, MaxOutputTokens: 20, InputSHA256: SHA("hello"), Attempt: "1", Fence: "f", LeaseDeadline: time.Now().Add(time.Minute), SettlementDeadline: time.Now().Add(time.Minute), CodexPayload: []byte(`{"type":"response.create","model":"gpt-5.6-luna","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`), VerifierToken: strings.Repeat("ab", 32)}
-	return c, l
-}
-
 func TestActualHelperTrafficAndPreSpawnFailure(t *testing.T) {
-	for _, tc := range []struct{ mode, reason string }{{"traffic", ""}, {"ok", "missing"}, {"fail", "helper_failed"}, {"garbage", "invalid"}} {
+	for _, tc := range []struct{ mode, reason string }{{"xtraffic", ""}, {"x", "missing"}, {"xfail", "helper_failed"}, {"xgarbage", "invalid"}} {
 		t.Run(tc.mode, func(t *testing.T) {
 			t.Setenv("SCARLETT_FAKE_PROVER", tc.mode)
 			var observed []attempts.ProofSample
 			ctx := WithProofObserver(context.Background(), func() (func(attempts.ProofSample) error, error) {
 				return func(s attempts.ProofSample) error { observed = append(observed, s); return nil }, nil
 			})
-			c, l := trafficProverFixture()
-			Prover{Config: c}.Run(ctx, l)
+			transport := XTransport{Prover: os.Args[0], Verifier: "verifier:7047", Token: strings.Repeat("ab", 32)}
+			r := mustRequest(t, http.MethodGet, "https://x.com/i/api/graphql/q/TweetResultByRestId?variables=%7B%7D").WithContext(ctx)
+			if resp, err := transport.RoundTrip(r); err == nil {
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
 			if len(observed) != 1 || observed[0].Reason != tc.reason {
 				t.Fatalf("helper observation %+v", observed)
 			}
 		})
 	}
-	t.Setenv("SCARLETT_FAKE_PROVER", "traffic")
+	t.Setenv("SCARLETT_FAKE_PROVER", "xtraffic")
 	marker := filepath.Join(t.TempDir(), "helper-started")
 	t.Setenv("SCARLETT_FAKE_PROVER_MARKER", marker)
 	ctx := WithProofObserver(context.Background(), func() (func(attempts.ProofSample) error, error) {
 		return nil, errors.New("private journal persistence failed")
 	})
-	c, l := trafficProverFixture()
-	if code, _ := (Prover{Config: c}).Run(ctx, l); code != "prover_error" {
-		t.Fatal(code)
-	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatal("helper ran before durable reservation", err)
-	}
 	transport := XTransport{Prover: os.Args[0], Verifier: "verifier:7047", Token: strings.Repeat("ab", 32)}
 	r := mustRequest(t, http.MethodGet, "https://x.com/i/api/graphql/q/TweetResultByRestId?variables=%7B%7D").WithContext(ctx)
 	if _, err := transport.RoundTrip(r); err == nil {
@@ -128,9 +117,6 @@ func TestActualHelperTrafficAndPreSpawnFailure(t *testing.T) {
 	}
 }
 
-// Every page of a signed search, up to MaxXSearchPages, reserves one durable
-// sample; the journal's bound must hold a ten-page plan, or its first page
-// would fail its reservation and the job would never run.
 func TestXHelperPaginationBoundAndBootstrapExcluded(t *testing.T) {
 	if attempts.MaxProofSamples < coordinator.MaxXSearchPages {
 		t.Fatal("the journal cannot reserve every page of the longest search")
@@ -141,9 +127,7 @@ func TestXHelperPaginationBoundAndBootstrapExcluded(t *testing.T) {
 			if got := ProofSampleLimit(c, l); got != pages {
 				t.Fatal("signed page bound", got)
 			}
-			// The existing X client pins one total helper attempt per page, so a
-			// transport retry or an extra page must fail closed at the durable
-			// boundary.
+
 			j, err := attempts.Open(filepath.Join(t.TempDir(), "attempts"))
 			if err != nil {
 				t.Fatal(err)
@@ -203,19 +187,17 @@ func TestXHelperPaginationBoundAndBootstrapExcluded(t *testing.T) {
 	}
 }
 
-// A keyed relay read reserves its sample under the same signed bound as
-// MPC-TLS, and relay-x carries the same verifier counters as prove-x. A relay
-// plan the node may not serve reserves nothing; validation refuses it first.
-func TestRelayHelperTrafficIsBoundedAndJournaledLikeMPC(t *testing.T) {
+func TestRelayHelperTrafficIsBoundedAndJournaled(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
 	c, l, plan := xFixture(t, coordinator.XRequest{Operation: "post", PostID: "20"})
-	plan.ProofMode, plan.ProofPolicy = "relay", xRelayPolicy
-	l.XPayload, _ = json.Marshal(plan)
-	if got := ProofSampleLimit(c, l); got != 0 {
-		t.Fatal("relay lease without opt-in reserved samples", got)
+	invalid := l
+	badPlan := plan
+	badPlan.ProofMode = ""
+	invalid.XPayload, _ = json.Marshal(badPlan)
+	if got := ProofSampleLimit(c, invalid); got != 0 {
+		t.Fatal("lease without relay mode reserved samples", got)
 	}
-	c.XRelay = true
 	if got := ProofSampleLimit(c, l); got != 1 {
 		t.Fatal("relay lease sample bound", got)
 	}
@@ -229,10 +211,7 @@ func TestRelayHelperTrafficIsBoundedAndJournaledLikeMPC(t *testing.T) {
 		return func(s attempts.ProofSample) error { observed = append(observed, s); return nil }, nil
 	})
 	c.Prover, c.Verifier = os.Args[0], "verifier:7047"
-	transport := xTransport(c, plan, l.VerifierToken)
-	if !transport.Relay {
-		t.Fatal("opted-in relay plan built an MPC-TLS transport")
-	}
+	transport := xTransport(c, l.VerifierToken)
 	t.Setenv("SCARLETT_FAKE_PROVER", "xrelaytraffic")
 	resp, err := transport.RoundTrip(mustRequest(t, http.MethodGet, "https://x.com/i/api/graphql/q/TweetResultByRestId?variables=%7B%7D").WithContext(ctx))
 	if err != nil {

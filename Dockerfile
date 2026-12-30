@@ -6,8 +6,7 @@ COPY third_party/reddit-go ./third_party/reddit-go
 COPY third_party/impersonate-go ./third_party/impersonate-go
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /scarlett-node . && \
-    mkdir /codex && cp "$(go list -m -f '{{.Dir}}' github.com/teslashibe/open-agent-api)"/codex_profile.json "$(go list -m -f '{{.Dir}}' github.com/teslashibe/open-agent-api)"/codex_scaffold.json /codex/
+RUN CGO_ENABLED=0 go build -o /scarlett-node .
 
 FROM rust:1.95-bookworm AS prover-builder
 WORKDIR /src/prover
@@ -19,9 +18,6 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     rm -rf /var/lib/apt/lists/* && useradd -m -u 10001 node && mkdir -m 755 /run/scarlett-browser
 COPY --from=builder /scarlett-node /usr/local/bin/scarlett-node
 COPY --from=prover-builder /src/prover/target/release/scarlett-prover /usr/local/bin/scarlett-prover
-COPY --from=builder /codex/ /usr/local/share/scarlett-node/
-ENV HOME=/home/node \
-    SCARLETT_CODEX_PROFILE=/usr/local/share/scarlett-node/codex_profile.json \
-    SCARLETT_CODEX_SCAFFOLD=/usr/local/share/scarlett-node/codex_scaffold.json
+ENV HOME=/home/node
 COPY packaging/node-container-entrypoint.sh /usr/local/bin/node-container-entrypoint.sh
 ENTRYPOINT ["/bin/sh", "/usr/local/bin/node-container-entrypoint.sh"]

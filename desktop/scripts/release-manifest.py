@@ -49,8 +49,8 @@ import sys
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import signing_identities  # noqa: E402
-import updater_signatures  # noqa: E402
+import signing_identities
+import updater_signatures
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?')
@@ -64,13 +64,10 @@ WORKFLOW_RUN = re.compile(
 CHANNELS = ('stable', 'preview')
 SCHEME = 'self-signed-stable'
 PUBLISHER = 'Scarlett (self-signed)'
-# Reviewed native runtime pins; test_version_pins.py keeps every copy in agreement.
-CODEX_VERSION = '0.159.2'
 CLAUDE_VERSION = '2.1.286'
 MODEL_API_VERSION = '0.1.32'
-# open-agent-api refs/tags/v0.1.32^{}: the revision prepare-complete-bundle.mjs accepts.
 MODEL_API_COMMIT = '3a2559dbe65c85a051de40e2bbafc2639fb99e73'
-COMPONENTS = ['claude-cli', 'codex-cli', 'desktop', 'model-api', 'node', 'prover']
+COMPONENTS = ['claude-cli', 'desktop', 'model-api', 'node', 'prover']
 SIDECARS = {'scarlett-node', 'scarlett-prover', 'open-agent-api'}
 UNTRUSTED_ROOT = '0x800B0109'
 HEADLESS_PLATFORMS = ('linux-amd64', 'darwin-arm64', 'darwin-amd64')
@@ -341,15 +338,14 @@ def check_components(components, platform, identity):
     if not isinstance(components, dict) or components.get('schemaVersion') != 1 or \
             components.get('target') != PLATFORMS[platform]['target']:
         raise ValueError('Component manifest belongs to another platform')
-    if [components.get(k) for k in ('codexVersion', 'claudeVersion', 'modelApiVersion')] != \
-            [CODEX_VERSION, CLAUDE_VERSION, MODEL_API_VERSION]:
+    if [components.get(k) for k in ('claudeVersion', 'modelApiVersion')] != \
+            [CLAUDE_VERSION, MODEL_API_VERSION]:
         raise ValueError('Component manifest does not carry the reviewed provider and model API versions')
     sidecars = components.get('sidecars')
     if not isinstance(sidecars, list) or len(sidecars) != 3 or \
             not all(isinstance(s, dict) for s in sidecars) or {s.get('name') for s in sidecars} != SIDECARS:
         raise ValueError('Component manifest must record the three signed sidecars')
     for item in sidecars:
-        # Signing replaced each sidecar's bytes and kept the unsigned digest for provenance.
         hashes = [item.get('sha256'), item.get('unsignedSha256')]
         if not all(isinstance(h, str) and SHA256.fullmatch(h) for h in hashes) or hashes[0] == hashes[1]:
             raise ValueError('Component manifest must record the three signed sidecars')
@@ -359,7 +355,6 @@ def check_components(components, platform, identity):
     else:
         expected = {'scheme': SCHEME, 'publisherThumbprint': identity['sha1'].upper(),
                     'certificateSha256': identity['sha256'], 'vendorBytesPreserved': True}
-    # Exact equality also rejects a "rehearsal" marker.
     if components.get('releaseSigning') != expected:
         raise ValueError('Component manifest was not finalized with the pinned release certificate')
 
@@ -439,7 +434,7 @@ def build_records(verified, version, channel, source, workflow_run, notes=None, 
     if updates is not None:
         manifest['updates'] = updates
     provenance = {'version': version, 'source': dict(source), 'workflowRun': workflow_run,
-                  'components': {'codex': CODEX_VERSION, 'claude': CLAUDE_VERSION, 'modelApi': MODEL_API_VERSION},
+                  'components': {'claude': CLAUDE_VERSION, 'modelApi': MODEL_API_VERSION},
                   'signing': signing}
     return manifest, provenance
 
@@ -511,7 +506,6 @@ def assemble(version, channel, node_commit, model_api_commit, workflow_run, inpu
                        item['componentManifestSha256'])
             files[name] = item['sha256']
         if bundles:
-            # Only signed bundles are published; unsigned ones stay GitHub assets.
             destination = release if updates else output / 'headless'
             destination.mkdir(exist_ok=True)
             for item in bundles:
@@ -603,7 +597,6 @@ if __name__ == '__main__':
     try:
         main()
     except (ValueError, KeyError, OSError, TypeError, AttributeError) as error:
-        # Inputs are public release files; name the failed rule, never a traceback.
         message = str(error) if isinstance(error, ValueError) else type(error).__name__
         print('Release assembly failed: ' + message, file=sys.stderr)
         raise SystemExit(1) from None

@@ -8,8 +8,8 @@ const status = (change: Partial<UpdateStatus> = {}): UpdateStatus => ({
 });
 const notes = { title: "Faster proofs", date: "2026-10-12", highlights: ["One", "Two", "Three", "Four"] };
 const snapshot = (observation: Snapshot["observation"] = {}): Snapshot => ({
-  runtime_available: true, accounts_available: true, helper_available: true, codex_login_available: true,
-  paired: true, supervised: true, login_pending: false, accounts: [], observation,
+  runtime_available: true, accounts_available: true, helper_available: true,
+  paired: true, supervised: true, accounts: [], observation,
 });
 const actions = (u: UpdateStatus, dismissed = "") => updateToast(u, undefined, dismissed)?.buttons.map((b) => b.action);
 
@@ -21,11 +21,11 @@ test("Notify mode offers Update now, What's new and Later with up to three highl
   assert.deepEqual(toast?.buttons.map((b) => b.action), ["install", "notes", "later"]);
   assert.equal(toast?.version, "0.1.14");
   assert.equal(toast?.level, "info");
-  // Later hides this version only; a newer one appears again.
+
   assert.equal(updateToast(status({ phase: "available", latest: "0.1.14" }), undefined, "0.1.14"), null);
   assert.ok(updateToast(status({ phase: "available", latest: "0.1.15" }), undefined, "0.1.14"));
   assert.equal(updateToast(status({ phase: "available", latest: "0.1.14", snoozed: true }), undefined, ""), null);
-  // A build that cannot verify the release links the download page instead.
+
   assert.deepEqual(actions(status({ phase: "available", latest: "0.1.14", can_install: false })), ["download", "notes", "later"]);
 });
 
@@ -57,7 +57,7 @@ test("Required updates are persistent alerts", () => {
 
 test("The coordinator's minimum keeps the required notice before and without a manifest check", () => {
   const below = snapshot({ latest_release: "0.1.14", update_required: true });
-  // Before the first check (no latest) and after a failed one, it stays up and cannot be dismissed.
+
   for (const u of [status(), status({ error: "network", checked_at: 1 })]) {
     const toast = updateToast(u, below, "0.1.14");
     assert.equal(toast?.level, "required");
@@ -66,10 +66,10 @@ test("The coordinator's minimum keeps the required notice before and without a m
     assert.deepEqual(toast?.buttons.map((b) => b.action), ["download", "notes"]);
     assert.equal(toast?.version, "0.1.14");
   }
-  // Once the updater has the release, Update now replaces the download link.
+
   assert.deepEqual(actions(status({ phase: "available", latest: "0.1.14" })), ["install", "notes", "later"]);
   assert.deepEqual(updateToast(status({ phase: "available", latest: "0.1.14" }), below, "0.1.14")?.buttons.map((b) => b.action), ["install", "notes"]);
-  // An optional release from the coordinator never forces the notice.
+
   assert.equal(updateToast(status(), snapshot({ latest_release: "0.1.14", update_available: true }), ""), null);
   assert.equal(updateSummary(status(), below), "Version 0.1.13 · Update required: 0.1.14");
 });
@@ -89,7 +89,7 @@ test("Without the native updater the coordinator notice still links the download
   assert.deepEqual(updateToast(undefined, s, "")?.buttons.map((b) => b.action), ["download", "later"]);
   assert.equal(updateToast(undefined, s, "0.1.14"), null);
   assert.equal(updateToast(undefined, snapshot({ latest_release: "0.1.14", update_required: true }), "0.1.14")?.level, "required");
-  // The coordinator announced a release the manifest has not listed for an hour.
+
   const stale = updateToast(status({ stale: true }), snapshot({ latest_release: "0.1.15" }), "");
   assert.deepEqual(stale?.buttons.map((b) => b.action), ["download", "later"]);
 });
@@ -126,7 +126,7 @@ test("An install that waits explains why instead of offering a silent Update now
   const busy = updateToast(status({ phase: "ready", latest: "0.1.14", error: "busy", notes }), undefined, "");
   assert.equal(busy?.title, "Scarlett Node 0.1.14 is ready to install");
   assert.match(busy?.detail ?? "", /local model API is stopped/);
-  // Cancel withdraws the pending Update now; automatic mode keeps waiting.
+
   assert.deepEqual(busy?.buttons.map((b) => b.action), ["cancel", "notes"]);
   assert.deepEqual(actions(status({ mode: "automatic", phase: "ready", latest: "0.1.14", error: "busy" })), ["notes"]);
   const required = updateToast(status({ mode: "automatic", phase: "ready", latest: "0.1.14", error: "busy", required: true }), undefined, "");

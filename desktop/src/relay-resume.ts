@@ -9,10 +9,6 @@ type ResumeControls = {
   onConfirm: () => void;
 };
 
-// The confirmation is a step inside the relay banner: the macOS webview shows
-// no window.confirm without a dialog plugin, and a native prompt would be the
-// only one in the app. Polling re-renders the banner, so the step it is on
-// is kept here, and a halt that clears while asking ends the question.
 export function relayResumeConfirmation(controls: ResumeControls) {
   let halted = false;
   let asking = false;
@@ -29,7 +25,7 @@ export function relayResumeConfirmation(controls: ResumeControls) {
     if (!halted) return;
     asking = true;
     sync();
-    // Keeping relay paused is the safe default, as Keep is for removal.
+
     controls.cancel.focus();
   });
   controls.cancel.addEventListener("click", keepPaused);

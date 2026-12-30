@@ -18,22 +18,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 )
 
-// TestWebLive fetches one real page through the real helper and a running
-// verifier, with the system resolver and the node-wide egress guard, then
-// reads the verifier's body file for the page, checks it against the receipt
-// and releases it. It is opt-in and reaches the public internet:
-//
-//	SCARLETT_VERIFIER_TLS_CERT=/absolute/server.pem SCARLETT_VERIFIER_TLS_KEY=/absolute/private-key.pem \
-//	SCARLETT_VERIFIER_KEY=... SCARLETT_VERIFIER_STATE_DIR=/absolute/state scarlett-prover verifier
-//	SCARLETT_TEST_WEB_LIVE=1 SCARLETT_TEST_WEB_VERIFIER=127.0.0.1:7047 SCARLETT_VERIFIER_API=http://127.0.0.1:7070 \
-//	SCARLETT_VERIFIER_KEY=... SCARLETT_PROVER=path/to/scarlett-prover [SCARLETT_VERIFIER_CA_FILE=/absolute/ca.pem] \
-//	[SCARLETT_TEST_WEB_URL=https://example.com/] [SCARLETT_WEB_EGRESS_PROXY=http://...] \
-//	[SCARLETT_TEST_WEB_PLAINTEXT=1] [SCARLETT_TEST_WEB_EXPECT=page_too_large] \
-//	go test -run TestWebLive -v ./internal/worker
-//
-// SCARLETT_TEST_WEB_PLAINTEXT=1 talks to a loopback verifier started with
-// SCARLETT_VERIFIER_PLAINTEXT_FIXTURE=1 (no TLS files). SCARLETT_TEST_WEB_EXPECT
-// names the failure code the job must end with instead of proven.
 func TestWebLive(t *testing.T) {
 	if os.Getenv("SCARLETT_TEST_WEB_LIVE") != "1" {
 		t.Skip("SCARLETT_TEST_WEB_LIVE is not 1")
@@ -71,7 +55,7 @@ func TestWebLive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	jobID := fmt.Sprintf("weblive-%d", time.Now().UnixNano())
-	// A web job's deadline: its creation second plus 298 s.
+
 	deadline := time.Now().Add(298 * time.Second)
 	var created struct{ Token string }
 	webVerifierAPI(t, ctx, http.MethodPost, api+"/v1/sessions", key, map[string]any{"job_id": jobID, "attempt": "1", "fence": "f1", "expires_at_ms": deadline.UnixMilli(), "payload": json.RawMessage(payload)}, &created)
@@ -117,7 +101,7 @@ func TestWebLive(t *testing.T) {
 	if !final.BodyStored {
 		t.Fatal("the final hop stored no body")
 	}
-	// The page body, streamed from the verifier's file, matches the receipt.
+
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, api+"/v1/sessions/"+jobID+"/1/body", nil)
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := http.DefaultClient.Do(req)

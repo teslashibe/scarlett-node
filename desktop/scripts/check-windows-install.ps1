@@ -344,11 +344,11 @@ function Check-XOnlyUI {
     Open-Disclosure 'Add account'
     Open-Disclosure 'Sign in to X'
     Open-Disclosure 'Device settings'
-    foreach ($name in @('Connect Codex', 'Connect Claude', 'Connect Claude subscription',
+    foreach ($name in @('Connect Claude', 'Connect Claude subscription',
         'Cancel Claude login', 'Disconnect Claude', 'Start local API', 'Stop local API')) {
         if ($null -ne (Find-Button $name)) { throw 'Installed X-only UI exposed a model control' }
     }
-    foreach ($name in @('Connect Codex', 'Local model API')) {
+    foreach ($name in @('Local model API')) {
         if ($null -ne (Find-Disclosure $name)) { throw 'Installed X-only UI exposed a model disclosure' }
     }
     if ($null -ne (Find-Input 'Saved local API port')) { throw 'Installed X-only UI exposed the model API port' }
@@ -1333,10 +1333,10 @@ function Identity-Diagnostics([string]$Name) {
         SystemRoot = $env:SystemRoot; WINDIR = $env:WINDIR; TEMP = $env:TEMP; TMP = $env:TMP; TMPDIR = $env:TMPDIR; LANG = $env:LANG
         SCARLETT_STATE_DIR = $root; SCARLETT_ACCOUNTS_FILE = (Join-Path $root 'accounts.json')
         SCARLETT_COORDINATOR = 'https://network.scarlett.ai'; SCARLETT_VERIFIER = 'verifier.scarlett.ai:7047'
-        SCARLETT_EXECUTOR = 'services'; SCARLETT_SERVICES = 'codex,x_read'; SCARLETT_PROFILE = 'standard'
+        SCARLETT_EXECUTOR = 'services'; SCARLETT_SERVICES = 'x_read,reddit_read'; SCARLETT_PROFILE = 'standard'
         SCARLETT_PROVER = (Join-Path $install 'scarlett-prover.exe')
-        SCARLETT_CODEX_HOME = (Join-Path $root 'unused-legacy-codex'); SCARLETT_X_SESSION = (Join-Path $root 'unused-legacy-x.json')
-        SCARLETT_CODEX_MANAGED_ROOT = (Join-Path $root 'codex-logins') }
+        SCARLETT_X_SESSION = (Join-Path $root 'unused-legacy-x.json')
+        SCARLETT_REDDIT_SESSION = (Join-Path $root 'unused-legacy-reddit.json') }
     $diagnostic = @{ check = $Name; recognizedSecondsAfterFailure = $late; statuses = $statuses; notices = $notices
         identityRegular = Test-Path -LiteralPath (Join-Path $root 'identity.json') -PathType Leaf
         appStateIsImportState = [System.IO.Path]::GetFullPath($root) -ieq [System.IO.Path]::GetFullPath($state)

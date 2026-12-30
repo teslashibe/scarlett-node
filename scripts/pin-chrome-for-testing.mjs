@@ -1,12 +1,3 @@
-// Developer-only pin tool; release jobs never run it. It downloads the four
-// Chrome for Testing zips of one version, records each zip's sha256 and size,
-// and writes the exact extracted tree (regular files and the macOS framework
-// symlinks) as third_party/web-browser/chrome-inventory/<platform>.json. The
-// node downloads the zip itself and accepts only that tree (internal/webruntime).
-//
-// usage: node scripts/pin-chrome-for-testing.mjs <version>
-//   PIN_CFT_DOWNLOAD_DIR  absolute directory for the zips (default: the OS temp directory)
-//   PIN_CFT_KEEP=1        keep each zip after it is inventoried
 import {createHash} from 'node:crypto';
 import {createWriteStream, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -23,13 +14,11 @@ export const platforms = {
  'linux-amd64': ['linux64', 'chrome-linux64/chrome'],
 };
 
-// A path inside the tree: relative, forward slashes, no empty, '.' or '..' part.
 export function cleanPath(path) {
  return typeof path === 'string' && path.length > 0 && path.length <= 1024 && !path.startsWith('/') && !/[\\:\0]/.test(path) &&
   path.split('/').every(part => part && part !== '.' && part !== '..');
 }
 
-// A symlink target must be relative and resolve inside the tree.
 export function insideLink(path, target) {
  if (typeof target !== 'string' || !target || target.startsWith('/') || /[\\:\0]/.test(target)) return false;
  const joined = posix.normalize(posix.join(posix.dirname(path), target));
@@ -40,8 +29,6 @@ function u16(b, o) { return b.readUInt16LE(o); }
 function u32(b, o) { return b.readUInt32LE(o); }
 function u64(b, o) { const v = b.readBigUInt64LE(o); if (v > BigInt(Number.MAX_SAFE_INTEGER)) throw Error('Zip field too large'); return Number(v); }
 
-// Reads the central directory of a whole zip held in memory. Supports zip64,
-// stored and deflated entries, and checks every CRC.
 export function readZip(buf) {
  let eocd = -1;
  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) if (u32(buf, i) === 0x06054b50) { eocd = i; break; }
@@ -90,8 +77,6 @@ export function readZip(buf) {
  }}));
 }
 
-// The exact tree a zip extracts to. Directory entries must be ancestors of a
-// listed path; anything else (devices, unknown types, unsafe names) is refused.
 export function inventory(buf) {
  const files = [], links = [], dirs = new Set(), seen = new Set();
  for (const entry of readZip(buf)) {
@@ -117,7 +102,6 @@ export function inventory(buf) {
  return {files: files.sort(byPath), links: links.sort(byPath)};
 }
 
-// One entry per line so a pin bump diffs readably; the node hashes these bytes.
 export function serializeInventory(inv) {
  const lines = [...inv.files.map(f => JSON.stringify({path: f.path, sha256: f.sha256, bytes: f.bytes, mode: f.mode}))];
  const links = inv.links.map(l => JSON.stringify({path: l.path, target: l.target}));

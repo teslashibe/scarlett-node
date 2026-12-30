@@ -9,7 +9,7 @@ import sys
 
 
 def prepare(root):
-    root.mkdir()  # Refuse an existing fixture or browser home
+    root.mkdir()
     roaming, local = root / 'Roaming', root / 'Local'
     firefox = roaming / 'Mozilla/Firefox/Profiles/isolated.default/cookies.sqlite'
     chrome = local / 'Google/Chrome/User Data/Default/Network/Cookies'

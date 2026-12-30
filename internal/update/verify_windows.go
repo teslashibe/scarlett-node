@@ -14,11 +14,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// certEUntrustedRoot is CERT_E_UNTRUSTEDROOT: the digest and signature
-// verified but the self-signed root is not trusted, which is exactly what a
-// self-signed-stable installer reports (check-windows-signatures.ps1). A
-// different result means a bad digest, no signature, or a trusted chain
-// someone added.
 const certEUntrustedRoot = 0x800B0109
 
 var (
@@ -57,7 +52,6 @@ func winVerifyTrust(path string) (uint32, error) {
 	return 0, result
 }
 
-// signerCertificate returns the DER certificate that signed path.
 func signerCertificate(path string) ([]byte, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -104,8 +98,6 @@ func fileVersion(path string) (string, error) {
 	return fmt.Sprintf("%d.%d.%d", fixed.ProductVersionMS>>16, fixed.ProductVersionMS&0xffff, fixed.ProductVersionLS>>16), nil
 }
 
-// VerifyWindowsInstaller proves an installer carries the pinned self-signed
-// Authenticode signature and the expected product version.
 func VerifyWindowsInstaller(path, version string, trust Trust) error {
 	result, err := winVerifyTrust(path)
 	if err != nil || result != certEUntrustedRoot {
@@ -128,8 +120,6 @@ func VerifyWindowsInstaller(path, version string, trust Trust) error {
 	return nil
 }
 
-// InstalledExecutable returns the running app's executable when it lives in
-// a per-user install directory Scarlett can write.
 func InstalledExecutable(exe string) (string, error) {
 	dir := filepath.Dir(exe)
 	probe := filepath.Join(dir, ".scarlett-update-probe-"+randomSuffix())

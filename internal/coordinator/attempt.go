@@ -10,13 +10,6 @@ import (
 	"net/url"
 )
 
-// AttemptStatus is the authenticated coordinator's durable attempt outcome.
-// ReplaySafe explicitly promises idempotent exact-body reports for this fence.
-// A missing/older endpoint cannot authorize a report retry or provider replay.
-// An accepted or failed attempt carries SubmissionSHA256, the hash of the
-// node report the coordinator committed, unless it was decided without one:
-// a relay web job completed or rejected from the verifier's own record
-// before the node's report arrived (design C2).
 type AttemptStatus struct {
 	Version          string `json:"version"`
 	JobID            string `json:"job_id"`
@@ -27,11 +20,6 @@ type AttemptStatus struct {
 	SubmissionSHA256 string `json:"submission_sha256,omitempty"`
 }
 
-// AttemptStatus reads the coordinator's outcome for one attempt. A request
-// that gets no HTTP answer fails with a *TransportError, and any answer other
-// than 200 with a *StatusError, so a caller can tell a rate limit or an
-// unavailable coordinator (429, 503 and its Retry-After) from a refusal of
-// this attempt (401, 404, 409).
 func (c *Client) AttemptStatus(ctx context.Context, job, attempt, fence string) (AttemptStatus, error) {
 	var result AttemptStatus
 	path, err := JobPath(job, "attempt")

@@ -15,20 +15,20 @@ import (
 
 func multiPool(t *testing.T) *servicePool {
 	t.Helper()
-	p := poolFixture(t, "codex", "x_read")
+	p := poolFixture(t, "reddit_read", "x_read")
 	dir := privateTestDir(t)
 	p.config.StateDir = dir
 	p.config.AccountsFile = filepath.Join(dir, "accounts.json")
-	p.config.CodexConcurrency = 2
+	p.config.RedditConcurrency = 2
+	p.entries["reddit_read"].capacity = 2
 	p.config.XConcurrency = 2
 	p.entries["x_read"].capacity = 2
 	f := accountFile{Version: 1, Accounts: []providerAccount{}}
-	for _, kind := range []string{"codex", "x_read"} {
+	for _, kind := range []string{"reddit_read", "x_read"} {
 		for _, id := range []string{"one", "two"} {
 			path := filepath.Join(dir, kind+"-"+id)
-			if kind == "codex" {
-				privateFixtureMkdir(path, 0700)
-				writePrivateFixture(filepath.Join(path, "auth.json"), freshSyntheticCodexAuth(), 0600)
+			if kind == "reddit_read" {
+				writePrivateFixture(path, []byte(redditCredential("saved-"+id)), 0600)
 			} else {
 				writePrivateFixture(path, []byte(`{"auth_token":"synthetic-private-auth-`+id+`","ct0":"synthetic-private-csrf"}`), 0600)
 			}
@@ -40,6 +40,8 @@ func multiPool(t *testing.T) *servicePool {
 		if a.Service == "x_read" {
 			id := map[string]string{"one": "123", "two": "456"}[a.ID]
 			saveVerifiedXFixture(t, p, a.Path, id, "fixture_"+a.ID)
+		} else if a.Service == "reddit_read" {
+			saveVerifiedRedditFixture(t, p, a.Path, "t2_"+a.ID, "User-"+a.ID)
 		}
 	}
 	return p
@@ -64,7 +66,7 @@ func saveAccountFixture(t *testing.T, p *servicePool, f accountFile) {
 }
 func TestBothProviderPoolsSelectOnceAndBoundAggregateCapacity(t *testing.T) {
 	p := multiPool(t)
-	for _, kind := range []string{"codex", "x_read"} {
+	for _, kind := range []string{"reddit_read", "x_read"} {
 		one, ok := p.acquireAccount(kind)
 		if !ok {
 			t.Fatal("first account unavailable")
@@ -79,7 +81,7 @@ func TestBothProviderPoolsSelectOnceAndBoundAggregateCapacity(t *testing.T) {
 		if one.config.LocalAccountID != one.id || two.config.LocalAccountID != two.id {
 			t.Fatal("private identity not pinned")
 		}
-		if kind == "codex" && one.config.CodexHome == two.config.CodexHome || kind == "x_read" && one.config.XSession == two.config.XSession {
+		if kind == "reddit_read" && one.config.RedditSession == two.config.RedditSession || kind == "x_read" && one.config.XSession == two.config.XSession {
 			t.Fatal("credential paths shared")
 		}
 		p.finishAccount(one, "")
@@ -92,7 +94,7 @@ func TestBothProviderPoolsSelectOnceAndBoundAggregateCapacity(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if l, ok := p.acquireAccount("codex"); ok {
+			if l, ok := p.acquireAccount("reddit_read"); ok {
 				wins.Add(1)
 				leases <- l
 			}
@@ -106,13 +108,12 @@ func TestBothProviderPoolsSelectOnceAndBoundAggregateCapacity(t *testing.T) {
 	for l := range leases {
 		p.finishAccount(l, "")
 	}
-	// A service-wide ceiling still applies even when the account limits sum higher.
-	p.config.CodexConcurrency = 1
-	l, ok := p.acquireAccount("codex")
+	p.config.RedditConcurrency = 1
+	l, ok := p.acquireAccount("reddit_read")
 	if !ok {
 		t.Fatal("missing slot")
 	}
-	if _, ok := p.acquireAccount("codex"); ok {
+	if _, ok := p.acquireAccount("reddit_read"); ok {
 		t.Fatal("service ceiling exceeded")
 	}
 	p.finishAccount(l, "")
@@ -134,7 +135,6 @@ func TestQuotaAndAuthenticationAreAccountLocalPersistedAndDoNotReplay(t *testing
 		t.Fatal("failed job was reassigned")
 	}
 	p.finishAccount(fresh, "")
-	// Restarting or replacing the account file cannot erase a provider reset.
 	restarted := newServicePool(p.config)
 	r, ok := restarted.acquireAccount("x_read")
 	if !ok || r.id == l.id {
@@ -144,8 +144,8 @@ func TestQuotaAndAuthenticationAreAccountLocalPersistedAndDoNotReplay(t *testing
 	if _, ok := restarted.acquireAccount("x_read"); ok {
 		t.Fatal("auth-required account served work")
 	}
-	if _, ok := restarted.acquireAccount("codex"); !ok {
-		t.Fatal("X failure disabled Codex")
+	if _, ok := restarted.acquireAccount("reddit_read"); !ok {
+		t.Fatal("X failure disabled Reddit")
 	}
 	if e := writePrivateFixture(original, []byte(`{"auth_token":"replacement","ct0":"synthetic-csrf"}`), 0600); e != nil {
 		t.Fatal(e)
@@ -156,7 +156,7 @@ func TestQuotaAndAuthenticationAreAccountLocalPersistedAndDoNotReplay(t *testing
 }
 func TestRemovalDrainsSelectedSnapshotAndMissingFileFailsClosed(t *testing.T) {
 	p := multiPool(t)
-	l, ok := p.acquireAccount("codex")
+	l, ok := p.acquireAccount("reddit_read")
 	if !ok {
 		t.Fatal("missing account")
 	}
@@ -166,7 +166,7 @@ func TestRemovalDrainsSelectedSnapshotAndMissingFileFailsClosed(t *testing.T) {
 	}
 	out := []providerAccount{}
 	for _, a := range f.Accounts {
-		if a.Service != "codex" || a.ID != l.id {
+		if a.Service != "reddit_read" || a.ID != l.id {
 			out = append(out, a)
 		}
 	}
@@ -175,35 +175,35 @@ func TestRemovalDrainsSelectedSnapshotAndMissingFileFailsClosed(t *testing.T) {
 	status := p.accountStatus()
 	found := false
 	for _, s := range status {
-		if s.ID == l.id && s.Service == "codex" {
+		if s.ID == l.id && s.Service == "reddit_read" {
 			found = s.State == "draining" && s.InFlight == 1 && s.Capacity == 0
 		}
 	}
 	if !found {
 		t.Fatal("removed in-flight account not draining")
 	}
-	if _, e := os.Stat(filepath.Join(l.config.CodexHome, "auth.json")); e != nil {
+	if _, e := os.Stat(l.config.RedditSession); e != nil {
 		t.Fatal("drain deleted selected credentials")
 	}
-	other, ok := p.acquireAccount("codex")
+	other, ok := p.acquireAccount("reddit_read")
 	if !ok || other.id == l.id {
 		t.Fatal("removed account reselected")
 	}
 	p.finishAccount(other, "")
 	p.finishAccount(l, "")
 	for _, s := range p.accountStatus() {
-		if s.ID == l.id && s.Service == "codex" {
+		if s.ID == l.id && s.Service == "reddit_read" {
 			t.Fatal("finished removal still active")
 		}
 	}
 	if e := os.Remove(p.config.AccountsFile); e != nil {
 		t.Fatal(e)
 	}
-	if _, ok := p.acquireAccount("codex"); ok {
+	if _, ok := p.acquireAccount("reddit_read"); ok {
 		t.Fatal("missing explicit configuration resurrected legacy account")
 	}
 	saveAccountFixture(t, p, f)
-	if _, ok := p.acquireAccount("codex"); !ok {
+	if _, ok := p.acquireAccount("reddit_read"); !ok {
 		t.Fatal("valid file did not restore admission")
 	}
 }
@@ -213,7 +213,7 @@ func TestAccountConfigurationPrivacyAndStatusRedaction(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, secret := range []string{"synthetic-private-auth", "synthetic-private-csrf", p.config.StateDir, "auth.json"} {
+	for _, secret := range []string{"synthetic-private-auth", "synthetic-private-csrf", p.config.StateDir, "saved-one"} {
 		if bytes.Contains(raw, []byte(secret)) {
 			t.Fatal("local status leaked private material")
 		}
@@ -225,13 +225,13 @@ func TestAccountConfigurationPrivacyAndStatusRedaction(t *testing.T) {
 	if e := makeFixturePublic(p.config.AccountsFile); e != nil {
 		t.Fatal(e)
 	}
-	if _, ok := p.acquireAccount("codex"); ok {
+	if _, ok := p.acquireAccount("reddit_read"); ok {
 		t.Fatal("public account configuration accepted")
 	}
 	if e := makeFixturePrivate(p.config.AccountsFile); e != nil {
 		t.Fatal(e)
 	}
-	if _, ok := p.acquireAccount("codex"); !ok {
+	if _, ok := p.acquireAccount("reddit_read"); !ok {
 		t.Fatal("private configuration did not recover")
 	}
 	if e := writePrivateFixture(p.config.AccountsFile, []byte(`{"version":1,"accounts":[],"secret":"never"}`), 0600); e != nil {
@@ -247,17 +247,17 @@ func TestConcurrentSuccessCannotClearSameAccountQuota(t *testing.T) {
 	f.Accounts = []providerAccount{f.Accounts[0]}
 	f.Accounts[0].Concurrency = 2
 	saveAccountFixture(t, p, f)
-	one, ok := p.acquireAccount("codex")
+	one, ok := p.acquireAccount("reddit_read")
 	if !ok {
 		t.Fatal("missing account")
 	}
-	two, ok := p.acquireAccount("codex")
+	two, ok := p.acquireAccount("reddit_read")
 	if !ok || one.id != two.id {
 		t.Fatal("per-account capacity unavailable")
 	}
-	p.finishAccount(one, "capacity_unavailable")
+	p.finishAccount(one, "reddit_rate_limited")
 	p.finishAccount(two, "")
-	if _, ok := p.acquireAccount("codex"); ok {
+	if _, ok := p.acquireAccount("reddit_read"); ok {
 		t.Fatal("older success cleared quota")
 	}
 }
@@ -267,7 +267,7 @@ func TestCorruptAccountHealthFailsClosed(t *testing.T) {
 		t.Fatal(e)
 	}
 	r := newServicePool(p.config)
-	if _, ok := r.acquireAccount("codex"); ok {
+	if _, ok := r.acquireAccount("reddit_read"); ok {
 		t.Fatal("invalid health state was ignored")
 	}
 }
@@ -276,7 +276,7 @@ func TestExplicitMissingFileAndDuplicateCredentialAliasesFailClosed(t *testing.T
 	p := multiPool(t)
 	p.config.AccountsRequired = true
 	os.Remove(p.config.AccountsFile)
-	if _, ok := p.acquireAccount("codex"); ok {
+	if _, ok := p.acquireAccount("reddit_read"); ok {
 		t.Fatal("explicit missing file enabled legacy fallback")
 	}
 	p = multiPool(t)
@@ -284,14 +284,14 @@ func TestExplicitMissingFileAndDuplicateCredentialAliasesFailClosed(t *testing.T
 	if e != nil {
 		t.Fatal(e)
 	}
-	alias := filepath.Join(privateTestDir(t), "home-alias")
+	alias := filepath.Join(privateTestDir(t), "session-alias.json")
 	if e = os.Symlink(f.Accounts[0].Path, alias); e != nil {
 		t.Fatal(e)
 	}
 	f.Accounts[1].Path = alias
 	raw, _ := json.Marshal(f)
 	writePrivateFixture(p.config.AccountsFile, raw, 0600)
-	if _, ok := p.acquireAccount("codex"); ok {
+	if _, ok := p.acquireAccount("reddit_read"); ok {
 		t.Fatal("duplicate credential inode accepted under another local name")
 	}
 }
@@ -302,17 +302,17 @@ func TestConcurrentResultAndHelperRepairCannotClearAuthentication(t *testing.T) 
 	f.Accounts = []providerAccount{f.Accounts[0]}
 	f.Accounts[0].Concurrency = 2
 	saveAccountFixture(t, p, f)
-	one, _ := p.acquireAccount("codex")
-	two, _ := p.acquireAccount("codex")
+	one, _ := p.acquireAccount("reddit_read")
+	two, _ := p.acquireAccount("reddit_read")
 	p.finishAccount(one, "auth_required")
 	p.finishAccount(two, "")
-	if _, ok := p.acquireAccount("codex"); ok {
+	if _, ok := p.acquireAccount("reddit_read"); ok {
 		t.Fatal("older success repaired failed authentication")
 	}
 	os.Chmod(p.config.Prover, 0600)
 	p.health()
 	os.Chmod(p.config.Prover, 0700)
-	if _, ok := p.acquireAccount("codex"); ok {
+	if _, ok := p.acquireAccount("reddit_read"); ok {
 		t.Fatal("helper installation repaired failed authentication")
 	}
 }
@@ -338,16 +338,14 @@ func TestManagedAdmissionNeverResurrectsLegacyAfterRestart(t *testing.T) {
 		t.Fatal(e)
 	}
 	restarted := newServicePool(p.config)
-	if _, ok := restarted.acquireAccount("codex"); ok {
-		t.Fatal("restart resurrected legacy Codex home after managed file removal")
+	if _, ok := restarted.acquireAccount("reddit_read"); ok {
+		t.Fatal("restart resurrected legacy Reddit session after managed file removal")
 	}
 	if _, ok := restarted.acquireAccount("x_read"); ok {
 		t.Fatal("restart resurrected legacy X session")
 	}
 }
 
-// These are the coordinator's typed report invariants, independent of account
-// selection or private account-status capacity (which is zero while draining).
 func assertTypedHeartbeatInFlight(t *testing.T, p *servicePool, kind, state string, wantFlight int) {
 	t.Helper()
 	total := 0
@@ -383,10 +381,10 @@ func assertTypedHeartbeatInFlight(t *testing.T, p *servicePool, kind, state stri
 	}
 }
 func TestTypedCooldownAndAuthenticationRetainAnotherAcceptedSlot(t *testing.T) {
-	for _, code := range []string{"auth_required", "capacity_unavailable", "x_rate_limited"} {
+	for _, code := range []string{"auth_required", "reddit_rate_limited", "x_rate_limited"} {
 		t.Run(code, func(t *testing.T) {
 			p := multiPool(t)
-			kind := "codex"
+			kind := "reddit_read"
 			if code == "x_rate_limited" {
 				kind = "x_read"
 			}
@@ -429,11 +427,11 @@ func TestTypedSoleAccountRemovalAndInvalidFileRetainAcceptedSlots(t *testing.T) 
 			f.Accounts = []providerAccount{f.Accounts[0]}
 			f.Accounts[0].Concurrency = 2
 			saveAccountFixture(t, p, f)
-			one, ok := p.acquireAccount("codex")
+			one, ok := p.acquireAccount("reddit_read")
 			if !ok {
 				t.Fatal("missing first slot")
 			}
-			two, ok := p.acquireAccount("codex")
+			two, ok := p.acquireAccount("reddit_read")
 			if !ok {
 				t.Fatal("missing second slot")
 			}
@@ -445,37 +443,44 @@ func TestTypedSoleAccountRemovalAndInvalidFileRetainAcceptedSlots(t *testing.T) 
 				f.Accounts = []providerAccount{}
 				saveAccountFixture(t, p, f)
 			}
-			assertTypedHeartbeatInFlight(t, p, "codex", state, 2)
-			if _, ok := p.acquireAccount("codex"); ok {
+			assertTypedHeartbeatInFlight(t, p, "reddit_read", state, 2)
+			if _, ok := p.acquireAccount("reddit_read"); ok {
 				t.Fatal("removed/invalid account accepted fresh work")
 			}
 			p.finishAccount(one, "")
-			assertTypedHeartbeatInFlight(t, p, "codex", state, 1)
+			assertTypedHeartbeatInFlight(t, p, "reddit_read", state, 1)
 			p.finishAccount(two, "")
-			assertTypedHeartbeatInFlight(t, p, "codex", state, 0)
+			assertTypedHeartbeatInFlight(t, p, "reddit_read", state, 0)
 		})
 	}
 }
 func TestTypedLegacyToManagedTransitionRetainsSelectedLegacySlot(t *testing.T) {
-	p := poolFixture(t, "codex")
+	p := poolFixture(t, "reddit_read")
 	p.config.StateDir = privateTestDir(t)
 	p.config.AccountsFile = filepath.Join(p.config.StateDir, "accounts.json")
-	selected, ok := p.acquireAccount("codex")
+	if err := saveRedditIdentity(p.config.StateDir, p.config.RedditSession, worker.VerifiedRedditIdentity{ID: "t2_legacy", Username: "User-legacy", Stamp: worker.RedditSessionStamp(p.config.RedditSession)}); err != nil {
+		t.Fatal(err)
+	}
+	selected, ok := p.acquireAccount("reddit_read")
 	if !ok {
 		t.Fatal("missing legacy slot")
 	}
 	saveAccountFixture(t, p, accountFile{Version: 1, Accounts: []providerAccount{}})
-	assertTypedHeartbeatInFlight(t, p, "codex", "auth_required", 1)
+	assertTypedHeartbeatInFlight(t, p, "reddit_read", "auth_required", 1)
 	if selected.id != "legacy" {
 		t.Fatal("selected legacy identity changed")
 	}
 	p.finishAccount(selected, "")
-	assertTypedHeartbeatInFlight(t, p, "codex", "auth_required", 0)
+	assertTypedHeartbeatInFlight(t, p, "reddit_read", "auth_required", 0)
 }
 
 func TestConcurrentTransientFailurePreservesProviderQuotaCooldown(t *testing.T) {
-	for _, service := range []string{"codex", "x_read"} {
-		for _, transient := range []string{"prover_error", "x_request_failed"} {
+	for _, service := range []string{"reddit_read", "x_read"} {
+		transients := []string{"prover_error", "reddit_request_failed"}
+		if service == "x_read" {
+			transients = []string{"prover_error", "x_request_failed"}
+		}
+		for _, transient := range transients {
 			t.Run(service+"/"+transient, func(t *testing.T) {
 				p := multiPool(t)
 				f, err := loadAccounts(p.config.AccountsFile)
@@ -498,7 +503,7 @@ func TestConcurrentTransientFailurePreservesProviderQuotaCooldown(t *testing.T) 
 				if !ok {
 					t.Fatal("missing quota-limited attempt")
 				}
-				quotaCode := "capacity_unavailable"
+				quotaCode := "reddit_rate_limited"
 				if service == "x_read" {
 					limited.config.AccountCooldown(2 * time.Hour)
 					quotaCode = "x_rate_limited"
@@ -538,19 +543,19 @@ func TestQuotaExpiryDoesNotRepairAuthoritativeAuthentication(t *testing.T) {
 			f.Accounts = []providerAccount{f.Accounts[0]}
 			f.Accounts[0].Concurrency = 2
 			saveAccountFixture(t, p, f)
-			l, ok := p.acquireAccount("codex")
+			l, ok := p.acquireAccount("reddit_read")
 			if !ok {
 				t.Fatal("missing account")
 			}
-			older, ok := p.acquireAccount("codex")
+			older, ok := p.acquireAccount("reddit_read")
 			if !ok {
 				t.Fatal("missing concurrent attempt")
 			}
-			p.finishAccount(l, "capacity_unavailable")
+			p.finishAccount(l, "reddit_rate_limited")
 			reset := l.account.entry.restUntil
 			if outOfPolicy {
 				older.config.AccountCooldown(31 * 24 * time.Hour)
-				p.finishAccount(older, "x_rate_limited")
+				p.finishAccount(older, "reddit_rate_limited")
 			} else {
 				p.finishAccount(older, "auth_required")
 			}
@@ -566,11 +571,12 @@ func TestQuotaExpiryDoesNotRepairAuthoritativeAuthentication(t *testing.T) {
 			if len(status) != 1 || status[0].State != "auth_required" || status[0].LastError != "auth_required" {
 				t.Fatalf("restart repaired authentication: %+v", status)
 			}
-			if _, ok := restarted.acquireAccount("codex"); ok {
+			if _, ok := restarted.acquireAccount("reddit_read"); ok {
 				t.Fatal("authentication-blocked account accepted work")
 			}
-			// An actual credential change after expiry can repair authentication.
-			replaceCredentialFixture(t, filepath.Join(l.config.CodexHome, "auth.json"), syntheticCodexAuth(time.Now().Add(366*24*time.Hour)))
+			if err := writePrivateFixture(l.config.RedditSession, []byte(redditCredential("fresh-replacement")), 0600); err != nil {
+				t.Fatal(err)
+			}
 			refreshAccount(l.account, reset.Add(2*time.Second), false)
 			if l.account.entry.state != "configured" {
 				t.Fatal("credential change did not restore configuration")

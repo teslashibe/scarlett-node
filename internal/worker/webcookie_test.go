@@ -54,8 +54,6 @@ func readBrowserVectors(t *testing.T) browserVectors {
 	return v
 }
 
-// The node shares the cookie grammar and the clearance allowlist with the
-// verifier through api/web-vectors.json; grammar and names are separate checks.
 func TestCookieVectors(t *testing.T) {
 	v := readBrowserVectors(t)
 	if len(v.Cookies.Valid) == 0 || len(v.Cookies.Invalid) == 0 || len(v.CookieNames.Allowed) == 0 || len(v.CookieNames.Refused) == 0 {
@@ -88,7 +86,7 @@ func TestCookieVectors(t *testing.T) {
 		if !slicesEqualHeaders(r.Headers, webBrowserHeaders) || r.URL != "https://example.com/" || r.Cookie != "" && (!ValidCookie(r.Cookie) || SHA(r.Cookie) != r.CookieSHA256) {
 			t.Fatalf("browser request vector %+v", r.URL)
 		}
-		// The node builds the same Cookie value from the browser's jar.
+
 		if r.Cookie != "" {
 			jar := []BrowserCookie{{Name: "cf_clearance", Value: "abc.DEF-123_456", Domain: ".example.com", Path: "/", Expires: -1}, {Name: "__cf_bm", Value: "x1y2", Domain: "example.com", Path: "/", Expires: -1}}
 			if got := CookieHeader(jar, r.URL, time.Now()); got != r.Cookie {
@@ -162,7 +160,7 @@ func TestCookieHeaderCaps(t *testing.T) {
 	if pairs := strings.Split(got, "; "); len(pairs) != 50 || pairs[0] != "_px0=v" || pairs[49] != "_px49=v" || !ValidCookie(got) {
 		t.Fatalf("pair cap: %d pairs", len(pairs))
 	}
-	// A pair that would pass 4096 bytes is skipped; smaller ones still fit.
+
 	big := []BrowserCookie{
 		{Name: "cf_clearance", Value: strings.Repeat("a", 3000), Domain: ".example.com", Path: "/", Expires: -1},
 		{Name: "datadome", Value: strings.Repeat("b", 1500), Domain: ".example.com", Path: "/", Expires: -1},

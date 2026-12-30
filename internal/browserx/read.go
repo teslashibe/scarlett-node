@@ -1,5 +1,3 @@
-// Package browserx imports only X session cookies from an explicitly selected
-// local browser profile. It never returns credentials to the desktop renderer.
 package browserx
 
 import (
@@ -98,8 +96,6 @@ func domain(raw string) string {
 
 func cookieName(name string) bool { return name == "auth_token" || name == "ct0" }
 
-// ReadSession returns credential JSON solely for the private account writer.
-// All errors are fixed codes, never paths, cookie values or OS command output.
 func ReadSession(ctx context.Context, browser, path string) (raw []byte, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -178,9 +174,7 @@ func openStore(path string, limit int64) (*os.File, os.FileInfo, error) {
 }
 
 func checkJournals(path string) error {
-	// Immutable SQLite reads never create or update browser files. A populated
-	// journal means that snapshot may be stale: ask the operator to close the
-	// selected browser, rather than silently ignoring its committed WAL data.
+
 	for _, suffix := range []string{"-wal", "-journal"} {
 		info, err := os.Lstat(path + suffix)
 		if os.IsNotExist(err) {

@@ -31,7 +31,6 @@ def main():
         run(['docker', 'build', '--platform', 'linux/amd64', '-t', go_image, str(work)])
         try:
             run(['docker', 'run', '-d', '--name', helper, '--platform', 'linux/amd64', '--init', '--network', 'none', '--mount', f'type=bind,src={secret},dst=/run/secrets/x_login_bearer,readonly', '--mount', f'type=volume,src={volume},dst=/profiles', 'scarlett-x-login:acceptance'], capture_output=True)
-            # Every request is loopback, inside a container with no network route.
             check = "const u='http://127.0.0.1:8090';for(let i=0;;i++){try{if((await fetch(u+'/v1/ready')).status===200)break}catch{}if(i===100)throw Error('readiness failed');await new Promise(r=>setTimeout(r,100))}if((await fetch(u+'/v1/capabilities')).status!==401)throw Error('bearer missing');console.log('loopback readiness and bearer protection passed')"
             run(['docker', 'exec', helper, 'node', '--input-type=module', '-e', check])
             run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'container:' + helper, '--mount', f'type=bind,src={secret},dst=/run/secrets/x_login_bearer,readonly', '-e', 'SCARLETT_TEST_X_LOGIN_EXTERNAL_URL=http://127.0.0.1:8090', go_image, '-test.run=TestExternalEndpointPrivateBearerOptIn', '-test.v'])

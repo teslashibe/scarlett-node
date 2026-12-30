@@ -23,7 +23,7 @@ func TestStateRoundTripsAndRefusesUnknownFields(t *testing.T) {
 		t.Fatal("missing state is not a fresh one")
 	}
 	_, err = f.Update(func(s *State) error {
-		// Native absolute paths: the state file refuses anything else.
+
 		s.Pending = &Pending{Phase: PhaseStaged, From: "0.1.13", To: "0.1.14", Kind: "mac-app", Staged: filepath.Join(dir, "updates", "stage-0.1.14-x", "Scarlett Node.app"),
 			App: filepath.Join(dir, "Applications", "Scarlett Node.app"), DrainOwner: "none", StartedAt: time.Now().Unix()}
 		s.MarkFailed("0.1.12")
@@ -74,10 +74,6 @@ func TestRolloutOffsetIsStableAndInsideTheWindow(t *testing.T) {
 	}
 }
 
-// The desktop shell (updater.rs) round-trips these exact documents; both sides
-// must accept them. A state file never leaves its platform, and its paths are
-// checked as native absolute paths, so each desktop platform reads its own
-// document and refuses the other's.
 func TestStateMatchesTheDesktopShellSchema(t *testing.T) {
 	own, other := "desktop-state-mac-app.json", "desktop-state-nsis.json"
 	if runtime.GOOS == "windows" {

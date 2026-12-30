@@ -21,31 +21,16 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// startBrowserTier starts this node's browser tier for web jobs in browser
-// mode and returns it with its stop function. The runtime-backed version
-// (web_browser_runtime.go) prepares the bundled runtime and the pinned
-// browser in the background and never blocks here; tests replace it.
 var startBrowserTier = func(ctx context.Context, c config.Config) (worker.BrowserTier, func()) {
 	return unavailableBrowser{reason: "runtime_missing"}, func() {}
 }
 
-// checkWebRuntime verifies a web runtime the way `scarlett-node web-runtime
-// check` does: the archive, its extraction and the helper's self-check, and
-// with withBrowser the browser download and a launch probe too. The runtime
-// wiring sets it; tests replace it.
 var checkWebRuntime = func(ctx context.Context, resources, state string, withBrowser bool) error {
 	return errors.New("web runtime is not part of this build")
 }
 
-// browserUploadFunc is coordinator.Client.UploadBrowserResult.
 type browserUploadFunc func(ctx context.Context, jobID string, manifest coordinator.BrowserResult, gzipPath string, report time.Time) (coordinator.UploadStats, error)
 
-// logBrowserUpload logs each browser result upload that the coordinator did
-// not store, with the route, status and error code ("PUT part: coordinator
-// HTTP 503 network_unavailable"), and the part counts and retries of every
-// upload that sent parts. The worker serves the job from the proven re-fetch
-// either way, so without this line a refused upload shows only as a failed
-// browser_upload diagnostic.
 func logBrowserUpload(upload browserUploadFunc, out io.Writer) func(ctx context.Context, jobID string, manifest coordinator.BrowserResult, gzipPath string, report time.Time) error {
 	return func(ctx context.Context, jobID string, manifest coordinator.BrowserResult, gzipPath string, report time.Time) error {
 		stats, err := upload(ctx, jobID, manifest, gzipPath, report)
@@ -58,8 +43,6 @@ func logBrowserUpload(upload browserUploadFunc, out io.Writer) func(ctx context.
 	}
 }
 
-// unavailableBrowser is a browser tier that never runs: it reports one closed
-// reason and refuses every fetch.
 type unavailableBrowser struct{ reason string }
 
 func (u unavailableBrowser) Status() worker.BrowserStatus {
@@ -70,10 +53,6 @@ func (unavailableBrowser) Fetch(context.Context, worker.BrowserFetchRequest) (wo
 	return worker.BrowserFetchResult{}, worker.ErrBrowserUnavailable
 }
 
-// webRuntimeResourceDir finds the directory holding web-runtime-*.tar.gz and
-// x-login-runtime/, in the same order as the X login runtime:
-// SCARLETT_X_LOGIN_RESOURCE_DIR when set (the desktop sets it), else the
-// installed layout beside this executable.
 func webRuntimeResourceDir() (string, error) {
 	if dir := os.Getenv("SCARLETT_X_LOGIN_RESOURCE_DIR"); dir != "" {
 		if !filepath.IsAbs(dir) {
@@ -88,8 +67,6 @@ func webRuntimeResourceDir() (string, error) {
 	return installedXLoginResourceDir(exe)
 }
 
-// xLoginNode is the Node binary of the x-login runtime, which the browser
-// helper's driver reuses.
 func xLoginNode(resources string) string {
 	name := "node"
 	if runtime.GOOS == "windows" {
@@ -98,14 +75,10 @@ func xLoginNode(resources string) string {
 	return filepath.Join(resources, "x-login-runtime", name)
 }
 
-// lookupWebHost is the resolver the browser's egress proxy uses.
 func lookupWebHost(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-// upstreamProxyURL is SCARLETT_WEB_EGRESS_PROXY's address for the browser's
-// egress proxy. The browser applies the same gateway policy as the relay.
-// Proxy-Authorization travels separately, exactly as configured.
 func upstreamProxyURL(p *config.WebProxy) *url.URL {
 	if p == nil {
 		return nil
@@ -113,9 +86,6 @@ func upstreamProxyURL(p *config.WebProxy) *url.URL {
 	return &url.URL{Scheme: "http", Host: net.JoinHostPort(p.Host, strconv.Itoa(p.Port))}
 }
 
-// webRuntimeCommand is `scarlett-node web-runtime check [--resources DIR]
-// [--with-browser]`: release checks verify a bundled web runtime without
-// pairing or running a node. It prints {"webRuntime":"passed"} on success.
 func webRuntimeCommand(args []string, out io.Writer) error {
 	usage := errors.New("usage: scarlett-node web-runtime check [--resources DIR] [--with-browser]")
 	if len(args) < 1 || args[0] != "check" {

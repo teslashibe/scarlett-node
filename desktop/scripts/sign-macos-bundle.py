@@ -26,7 +26,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import signing_identities  # noqa: E402
+import signing_identities
 
 DEVELOPER_ID = 'anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
 SIDECARS = {'scarlett-node', 'scarlett-prover', 'open-agent-api'}
@@ -62,8 +62,6 @@ def failure_summary(error):
 
 
 def run(args, timeout=60):
-    # Native tool output can contain local paths and signing configuration.
-    # Return it only to internal parsers; failures disclose the operation name.
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
@@ -117,7 +115,6 @@ def verify_input(app):
     main = contents / 'MacOS' / 'scarlett-node-desktop'
     if not main.is_file():
         raise ValueError('Desktop executable missing')
-    # Every native vendor object keeps its official signature and exact bytes.
     vendors = []
     for item in entries:
         path = runtime / item['path']
@@ -189,8 +186,6 @@ class SelfSigned:
         return signing_identities.designated_requirement(self.identity['identifiers'][name], self.identity['sha1'])
 
     def sign(self, path, name, runtime=True):
-        # Apple's timestamp service may refuse non-Apple identities, and a secure
-        # timestamp matters only for notarization. The certificate outlives releases.
         arguments = ['/usr/bin/codesign', '--force', '--sign', self.identity['sha1'], '--keychain', self.keychain,
                      '--identifier', self.identity['identifiers'][name]]
         if runtime:
@@ -215,7 +210,6 @@ def signing_keychain(value, sha1):
     if not value or not keychain.is_absolute() or keychain.is_symlink() or not keychain.is_file() or \
             keychain.name.startswith('login.keychain'):
         raise ValueError('Self-signed mode requires an absolute temporary keychain in SCARLETT_MAC_KEYCHAIN')
-    # Without -v: an untrusted self-signed identity is expected and still listed.
     output, _ = run(['/usr/bin/security', 'find-identity', '-p', 'codesigning', str(keychain)])
     if not re.search(r'^\s*\d+\)\s+' + sha1.upper() + r'\s', output, re.MULTILINE):
         raise ValueError('The temporary keychain does not hold the pinned signing identity')
@@ -266,7 +260,6 @@ def notarize(path, profile):
 def sign_app(app, identity=None, team=None, signer=None):
     signer = signer or DeveloperID(identity, team)
     contents, metadata_path, metadata, vendors = verify_input(app)
-    # Vendor objects keep their publishers' Developer ID signatures in every scheme.
     with release_phase('vendor-signature'):
         for path in vendors:
             verify_signature(path)
@@ -276,8 +269,6 @@ def sign_app(app, identity=None, team=None, signer=None):
         with release_phase('own-signature'):
             signer.sign(path, key)
             signer.verify(path, key)
-    # Only our successfully verified sidecars may receive new signed hashes.
-    # Vendor entries remain immutable; preserve the input digests for provenance.
     for item in metadata['sidecars']:
         path = contents / 'MacOS' / item['name']
         item['unsignedSha256'], item['unsignedBytes'] = item['sha256'], item['bytes']
@@ -286,8 +277,6 @@ def sign_app(app, identity=None, team=None, signer=None):
     temporary = metadata_path.with_name('COMPONENTS.signing.tmp')
     temporary.write_text(json.dumps(metadata, indent=2) + '\n')
     temporary.replace(metadata_path)
-    # Seal only after the signed-byte inventory is final. Never use --deep to sign
-    # vendor code: its published identity and notices must remain unchanged.
     with release_phase('bundle-seal'):
         signer.sign(app, 'app')
         run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(app)])
@@ -300,7 +289,6 @@ def sign_app(app, identity=None, team=None, signer=None):
 
 @release_phase('model-api')
 def check_bundle(app):
-    # Prove the revised manifest and packaged local API under the new signatures.
     run([sys.executable, str(Path(__file__).with_name('check-complete-bundle.py')), str(app / 'Contents' / 'MacOS'), str(app / 'Contents' / 'Resources')], timeout=90)
 
 
@@ -319,8 +307,6 @@ def staged_bytes(root):
 def stage_disk_image(app, dmg, folder):
     stage = Path(folder) / 'disk'
     stage.mkdir()
-    # ditto retains the sealed bundle. The only link is the normal
-    # drag-to-Applications shortcut in the disk image, outside the app.
     run(['/usr/bin/ditto', str(app), str(stage / 'Scarlett Node.app')], timeout=180)
     (stage / 'Applications').symlink_to('/Applications')
     size_arg = '%dm' % max(256, staged_bytes(stage) // (1024 * 1024) + 256)
@@ -376,8 +362,6 @@ def self_signed_release(app, dmg):
             stage_disk_image(app, dmg, folder)
             with release_phase('dmg'):
                 signer.sign(dmg, 'dmg', runtime=False)
-    # No notarization, stapling or Gatekeeper assessment exists for this scheme:
-    # users approve the unverified developer in Privacy & Security.
     with release_phase('dmg'):
         signer.verify(dmg, 'dmg', runtime=False)
     evidence = {'schemaVersion': 1, 'signature': signer.scheme, 'certificateSha1': identity['sha1'],
@@ -418,6 +402,5 @@ if __name__ == '__main__':
     try:
         main()
     except (ValueError, KeyError, OSError, TypeError) as error:
-        # Tool output, arguments and parser/path/keychain payloads stay private.
         print('Mac release signing failed; artifact is not approved for publication. ' + failure_summary(error), file=sys.stderr)
         raise SystemExit(1) from None

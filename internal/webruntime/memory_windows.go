@@ -6,7 +6,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// processMemoryCounters is PROCESS_MEMORY_COUNTERS.
 type processMemoryCounters struct {
 	cb                         uint32
 	PageFaultCount             uint32
@@ -26,7 +25,6 @@ var (
 	procGlobalMemoryStatusEx = kernel32.NewProc("GlobalMemoryStatusEx")
 )
 
-// treeBytes sums the working set of every process in the Job.
 func (p *proc) treeBytes() (uint64, error) {
 	pids, err := p.jobPIDs()
 	if err != nil {
@@ -39,7 +37,6 @@ func (p *proc) treeBytes() (uint64, error) {
 	return total, nil
 }
 
-// workingSet is one process's working set, or 0 when it cannot be read.
 func workingSet(pid uint32) uint64 {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
@@ -54,7 +51,6 @@ func workingSet(pid uint32) uint64 {
 	return uint64(counters.WorkingSetSize)
 }
 
-// memoryStatusEx is MEMORYSTATUSEX.
 type memoryStatusEx struct {
 	Length               uint32
 	MemoryLoad           uint32

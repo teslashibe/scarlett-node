@@ -270,7 +270,7 @@ func TestProfileMetadataDoesNotReadOrExposeCookiePaths(t *testing.T) {
 	if err := os.MkdirAll(profile, 0700); err != nil {
 		t.Fatal(err)
 	}
-	// Deliberately unreadable/invalid contents: discovery must not read cookies.
+
 	path := filepath.Join(profile, "Cookies")
 	if err := os.WriteFile(path, []byte("invalid synthetic cookie database"), 0000); err != nil {
 		t.Fatal(err)

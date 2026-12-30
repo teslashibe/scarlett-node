@@ -1,15 +1,3 @@
-//! Page body files.
-//!
-//! The final hop's entity is streamed to `<name>.body.partial` beside the
-//! receipts by a writer on the blocking pool, so a session's async task
-//! never touches the file system. Once the response is complete the file is
-//! flushed and fsynced, renamed to `<name>.body` and the directory fsynced,
-//! all before the receipt that names it is committed. A body that never
-//! reaches its receipt is removed: `Sink` removes its partial file when
-//! dropped unfinished, and `Stored` removes the final file when dropped
-//! uncommitted. A crash leaves at most an orphan file, which the store
-//! deletes when it opens.
-
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
@@ -20,18 +8,15 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::{sync::mpsc, task::JoinHandle};
 
-/// Bytes handed to the writer at a time, and how many may wait for it.
 const CHUNK: usize = 64 << 10;
 const QUEUE: usize = 16;
-/// The writer's buffer.
+
 const BUFFER: usize = 1 << 20;
 
-/// The suffix of a body file's final name.
 pub const SUFFIX: &str = ".body";
-/// The suffix of a body file still being written.
+
 pub const PARTIAL_SUFFIX: &str = ".body.partial";
 
-/// The partial name of a body file.
 pub fn partial_path(body: &Path) -> PathBuf {
     let mut name = body.as_os_str().to_owned();
     name.push(".partial");
@@ -41,7 +26,6 @@ pub fn partial_path(body: &Path) -> PathBuf {
 #[cfg(test)]
 pub(crate) static SLOW_SYNC: std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>> = std::sync::Mutex::new(Vec::new());
 
-/// fsync, slowed for tests that register the file's directory.
 fn sync(file: &File, _path: &Path) -> io::Result<()> {
     #[cfg(test)]
     {
@@ -66,8 +50,6 @@ fn remove(path: &Path) {
     }
 }
 
-/// Removes `paths` on the blocking pool once `writer` (if any) has let go
-/// of them; inline when there is no runtime.
 fn remove_later(writer: Option<JoinHandle<io::Result<u64>>>, paths: Vec<PathBuf>) {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
@@ -82,7 +64,6 @@ fn remove_later(writer: Option<JoinHandle<io::Result<u64>>>, paths: Vec<PathBuf>
     }
 }
 
-/// The writer of one body file.
 pub struct Sink {
     path: PathBuf,
     tx: Option<mpsc::Sender<Vec<u8>>>,
@@ -92,9 +73,7 @@ pub struct Sink {
 }
 
 impl Sink {
-    /// Starts a writer for the body file `path` (its final `.body` name).
-    /// The file is created private and exclusive under its partial name; a
-    /// partial file left from before is replaced.
+
     pub fn open(path: PathBuf) -> Self {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
         let partial = partial_path(&path);
@@ -117,7 +96,6 @@ impl Sink {
         Self { path, tx: Some(tx), writer: Some(writer), pending: Vec::with_capacity(CHUNK), finished: false }
     }
 
-    /// Appends entity bytes. Waits when the writer is 16 chunks behind.
     pub async fn write(&mut self, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
             let take = (CHUNK - self.pending.len()).min(data.len());
@@ -139,7 +117,6 @@ impl Sink {
         if sent { Ok(()) } else { Err(self.failure().await) }
     }
 
-    /// Why the writer stopped.
     async fn failure(&mut self) -> anyhow::Error {
         match self.writer.take() {
             Some(writer) => match writer.await {
@@ -150,9 +127,6 @@ impl Sink {
         }
     }
 
-    /// Closes the file with exactly `bytes` written: flushed, fsynced,
-    /// renamed to its final name and the directory fsynced. The result must
-    /// be committed once its receipt is.
     pub async fn finish(mut self, bytes: u64) -> Result<Stored> {
         if !self.pending.is_empty() {
             self.send().await?;
@@ -195,20 +169,18 @@ impl Drop for Sink {
         if self.finished {
             return;
         }
-        // Unfinished: the partial file goes once the writer has let go of it.
+
         drop(self.tx.take());
         remove_later(self.writer.take(), vec![partial_path(&self.path)]);
     }
 }
 
-/// A body file under its final name, before its receipt is committed.
-/// Dropped without `commit`, the file is removed.
 pub struct Stored {
     path: Option<PathBuf>,
 }
 
 impl Stored {
-    /// The receipt that names this file is committed; keep it.
+
     pub fn commit(mut self) {
         self.path = None;
     }
@@ -242,7 +214,7 @@ mod tests {
     }
 
     async fn settle() {
-        // Removal runs on the blocking pool after the writer ends.
+
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -265,7 +237,7 @@ mod tests {
         stored.commit();
         settle().await;
         assert!(path.exists());
-        // An empty body is a file too.
+
         let empty = dir.0.join("empty.body");
         Sink::open(empty.clone()).finish(0).await.unwrap().commit();
         assert_eq!(fs::read(&empty).unwrap(), b"");
@@ -280,19 +252,19 @@ mod tests {
         drop(sink);
         settle().await;
         assert!(!partial_path(&path).exists() && !path.exists());
-        // A count that does not match what was written is refused.
+
         let mut sink = Sink::open(path.clone());
         sink.write(b"four").await.unwrap();
         assert!(sink.finish(5).await.is_err());
         settle().await;
         assert!(!partial_path(&path).exists() && !path.exists());
-        // Renamed but never committed.
+
         let mut sink = Sink::open(path.clone());
         sink.write(b"page").await.unwrap();
         drop(sink.finish(4).await.unwrap());
         settle().await;
         assert!(!path.exists());
-        // A stale partial from a crash is replaced, never appended to.
+
         fs::write(partial_path(&path), b"stale").unwrap();
         fs::set_permissions(partial_path(&path), fs::Permissions::from_mode(0o644)).unwrap();
         let mut sink = Sink::open(path.clone());

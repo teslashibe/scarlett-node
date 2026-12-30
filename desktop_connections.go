@@ -20,8 +20,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// Only the native picker supplies paths. All requests, including proxy values,
-// use bounded stdin. No helper error includes file contents, names or endpoints.
 type connectionRequest struct {
 	Op         string   `json:"op"`
 	Service    string   `json:"service,omitempty"`
@@ -51,7 +49,7 @@ type importRow struct {
 	Index  int      `json:"index"`
 	Route  routeRow `json:"route"`
 	Result string   `json:"result"`
-	Stamp  string   `json:"stamp"` // native only, excluded from webview responses
+	Stamp  string   `json:"stamp"`
 }
 type connectionReport struct {
 	Routes  []routeRow  `json:"routes,omitempty"`
@@ -74,8 +72,6 @@ type routeBook struct {
 
 func routeIndex(s, id string) string { return s + "/" + id }
 
-// Only change a known Webshare gateway username with a sticky or rotating suffix.
-// Reject ambiguous usernames instead of guessing where the account ID ends.
 var webshareUser = regexp.MustCompile(`(?i)^([a-z0-9_]+)(?:-([a-z]{2}))?-(rotate|[1-9][0-9]*)$`)
 
 func ukEndpoint(p *config.WebProxy) (string, error) {
@@ -137,7 +133,7 @@ func describeRoute(s, id string, p *config.WebProxy, override bool) routeRow {
 	}
 	r.Kind = "webshare"
 	r.Number = n
-	// Compare subscription and geography privately, never return a username.
+
 	r.key = strings.ToLower(name[:i+1]) + strconv.Itoa(n)
 	return r
 }
@@ -196,7 +192,6 @@ func validDesktopProxy(service string, p *config.WebProxy) bool {
 	return false
 }
 
-// Only a provider name crosses the bridge when retaining a private URL.
 func (q *connectionRequest) prepare(dir string) bool {
 	name := proxyNames[q.Service]
 	if name == "" {
@@ -276,7 +271,7 @@ func loadRoutes(dir string, reg accountFile, q connectionRequest) (*routeBook, e
 			return nil, errConnection
 		}
 	}
-	// A sticky web route reserves its number too. Rotating requests have no fixed number.
+
 	if web := b.route("web", "", ""); web.key != "" {
 		b.owners[web.key] = "web/pages"
 	}
@@ -318,7 +313,7 @@ func (b *routeBook) rows(reg accountFile) []routeRow {
 	out := []routeRow{b.route("web", "", "")}
 	for _, s := range []string{"reddit_read", "x_read"} {
 		out = append(out, b.route(s, s[:1]+"01", ""))
-		out[len(out)-1].ID = "" // base label, independent of a saved override
+		out[len(out)-1].ID = ""
 		for n := 1; n <= maxAccountsForService(s); n++ {
 			id := fmt.Sprintf("%s%02d", s[:1], n)
 			if _, ok := b.saved[routeIndex(s, id)]; !ok {
@@ -339,8 +334,6 @@ func (b *routeBook) rows(reg accountFile) []routeRow {
 	return out
 }
 
-// A preview is bound to the bytes read, the service, the proposed local ID
-// and the effective route. A changed file or route requires a fresh preview.
 func planImport(b *routeBook, path, id string) (importRow, []byte) {
 	row := importRow{Result: "unreadable"}
 	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), ".json") {
@@ -387,7 +380,7 @@ func planImport(b *routeBook, path, id string) (importRow, []byte) {
 	if id != "" && !validAccountID(id) {
 		return row, nil
 	}
-	// Prefer a free, non-overlapping number. Never move existing accounts.
+
 	for i := 1; i <= maxAccountsForService(s); i++ {
 		next := fmt.Sprintf("%s%02d", s[:1], i)
 		if id != "" && id != next {
@@ -478,7 +471,7 @@ func connectionCommandWithVerifier(input io.Reader, out io.Writer, connect func(
 		report.Routes = b.rows(reg)
 	case "preview", "save":
 		report.Routes = b.rows(reg)
-		// Include current assignments and the proposal. Refuse stale confirmation.
+
 		digest := sha256.New()
 		for _, s := range []string{"x_read", "reddit_read", "web"} {
 			first, second, e := config.ReadProxyPair(dir, proxyNames[s])
@@ -589,14 +582,14 @@ func connectionCommandWithVerifier(input io.Reader, out io.Writer, connect func(
 			if row.Stamp != q.Stamp {
 				return send("changed")
 			}
-			lock.Close() // account admission takes its own lock and validates the actual identity
+			lock.Close()
 			var reply bytes.Buffer
 			if err := connect([]string{"connect", row.Route.Service, row.Route.ID, "1"}, bytes.NewReader(credential), &reply); err != nil {
 				var r struct{ Code string }
 				if json.Unmarshal(reply.Bytes(), &r) == nil && r.Code == "duplicate_account" {
 					return send("duplicate")
 				}
-				// A post-commit warm-up failure must not automatically repeat provider work.
+
 				current, readErr := loadAccounts(accountFilePath(dir))
 				if readErr != nil && !os.IsNotExist(readErr) {
 					return send("check")

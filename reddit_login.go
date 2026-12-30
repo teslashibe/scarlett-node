@@ -25,9 +25,6 @@ import (
 	"golang.org/x/term"
 )
 
-// Only this process owns Reddit browser login operations and credentials.
-// JSON responses are fixed safe projections; no cookies, tokens, passwords or
-// proxy URLs are ever written to output or logs.
 type redditLoginMessage struct {
 	Action      string `json:"action"`
 	ID          string `json:"id"`
@@ -339,7 +336,7 @@ type redditLoginOperation struct {
 	backend      redditLoginBackend
 	verify       redditSessionVerifier
 	now          func() time.Time
-	request      redditLoginMessage // Password/Code are never retained here.
+	request      redditLoginMessage
 	operation    redditBrowserLoginOperation
 	pending      *redditBrowserLoginChallenge
 	stickyProxy  string
@@ -468,8 +465,7 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 	if err := prepareStateDir(o.dir); err != nil {
 		return fail("private_storage_unavailable")
 	}
-	// Single Reddit login lock across single sign-in and batch entry points so
-	// two browsers are never driven at once for any Reddit account ID.
+
 	lock, err := localfs.LockPrivate(filepath.Join(o.dir, "reddit-login.lock"))
 	if err != nil {
 		return fail("login_busy")
@@ -514,8 +510,7 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 		candidate.Accounts = append(candidate.Accounts, providerAccount{ID: m.ID, Service: "reddit_read", Path: filepath.Join(o.dir, "accounts", "reddit_read-"+m.ID, "session.json"), Concurrency: 1})
 		if !validAccounts(candidate) {
 			err = errors.New("duplicate or over-limit account")
-			// Say full, as the window sign-in does, when a new ID has no
-			// Reddit slot left; redditTarget's own check sees the same count.
+
 			reddit := 0
 			for _, a := range f.Accounts {
 				if a.Service == "reddit_read" {
@@ -554,9 +549,6 @@ func (o *redditLoginOperation) handle(ctx context.Context, m redditLoginMessage)
 		},
 	}
 
-	// The same route book as the window sign-in: a new login needs a
-	// Webshare or Decodo route of its own (route_unavailable, route_conflict,
-	// full), and a reconnect keeps the saved session's exact override.
 	target, code := redditTarget(o.dir, m.ID, m.Reconnect)
 	if code != "" {
 		o.close()
@@ -713,9 +705,7 @@ func (o *redditLoginOperation) finish(ctx context.Context, result *redditBrowser
 	if ctx.Err() != nil {
 		return failure("cancelled")
 	}
-	// As the window sign-in: the route must not have changed during the
-	// login, and the saved session keeps only an exact override, so a
-	// default route follows later Webshare/Decodo changes like reads do.
+
 	if current, code := redditTarget(o.dir, o.request.ID, o.request.Reconnect); code != "" || current != o.target {
 		return failure("account_changed")
 	}
@@ -847,9 +837,6 @@ func (o *redditLoginOperation) commit(ctx context.Context, session worker.Reddit
 	return nil
 }
 
-// redditLoginCommand is a private JSON-lines conversation for persistent-browser
-// Reddit sign-in. EOF cancels the in-flight request, disposes the browser hold
-// and closes the browser helper.
 func redditLoginCommand(input io.Reader, output io.Writer) error {
 	return redditLoginCommandWithBackend(input, output, nil, nil)
 }
@@ -971,7 +958,6 @@ func redditLoginCommandWithBackend(input io.Reader, output io.Writer, backend re
 	}
 }
 
-// redditLoginTerminalCommand keeps credentials off argv and never echoes input.
 func redditLoginTerminalCommand(args []string, input io.Reader, output io.Writer) error {
 	if len(args) != 1 && len(args) != 2 {
 		return errors.New("usage: accounts login-reddit ID [reconnect]")

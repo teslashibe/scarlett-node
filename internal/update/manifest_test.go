@@ -65,7 +65,7 @@ func TestManifestDerivesEveryPathAndKeepsUnknownKeysHarmless(t *testing.T) {
 	if _, err = m.Headless("windows-amd64"); err == nil {
 		t.Fatal("unknown headless platform returned")
 	}
-	// The 0.1.12 manifest shape (no notes, no updates) still parses.
+
 	old := manifestFixture(t, k, "0.1.12", nil)
 	delete(old, "notes")
 	delete(old, "updates")

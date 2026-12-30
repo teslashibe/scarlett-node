@@ -26,36 +26,35 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// ownedNode is a synthetic node run with an owner pipe, as `desktop run` is.
 type ownedNode struct {
 	c     config.Config
 	owner *io.PipeWriter
 	stop  func()
-	// conns counts the TCP connections the coordinator accepted.
+
 	conns *atomic.Int32
 }
 
-// startOwnedNode runs a synthetic node against handler. Without services it
-// is a legacy Codex node that advertises available until something local
-// changes; with services it serves Codex with a fresh credential and one slot.
-func startOwnedNode(t *testing.T, handler http.HandlerFunc, services bool, prepare func(*config.Config)) *ownedNode {
+func startOwnedNode(t *testing.T, handler http.HandlerFunc, _ bool, prepare func(*config.Config)) *ownedNode {
 	t.Helper()
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
 	dir := privateTestDir(t)
-	home := filepath.Join(dir, "codex")
-	if err := privateFixtureMkdir(home, 0700); err != nil {
+	stateDir := filepath.Join(dir, "state")
+	if err := privateFixtureMkdir(stateDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	auth := syntheticCodexAuth(time.Now().Add(-time.Hour))
-	if services {
-		auth = freshSyntheticCodexAuth()
-	}
-	if err := writePrivateFixture(filepath.Join(home, "auth.json"), auth, 0600); err != nil {
+	redditSession := filepath.Join(dir, "reddit-session.json")
+	if err := writePrivateFixture(redditSession, []byte(redditCredential("owned")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c := config.Config{Executor: config.ExecutorCodexTLSN, Profile: "standard", StateDir: filepath.Join(dir, "state"), CodexHome: home, Credential: "synthetic-credential", NodeID: "synthetic-node", Concurrency: 1, Bid: 100, Verifier: "locally-configured.invalid:7047", Prover: filepath.Join(dir, "synthetic-prover-never-run"), JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second, LocalFixture: true}
-	if services {
-		c.Executor, c.Services, c.AccountsFile, c.CodexConcurrency, c.XConcurrency, c.Prover = config.ExecutorServices, []string{"codex"}, filepath.Join(dir, "state", "accounts.json"), 1, 1, os.Args[0]
+	if err := saveRedditIdentity(stateDir, redditSession, worker.VerifiedRedditIdentity{ID: "t2_owned", Username: "User-owned", Stamp: worker.RedditSessionStamp(redditSession)}); err != nil {
+		t.Fatal(err)
 	}
+	helper := fixtureHelperPath(dir)
+	if err := installFixtureHelper(helper); err != nil {
+		t.Fatal(err)
+	}
+	c := config.Config{Executor: config.ExecutorServices, Services: []string{"reddit_read"}, Profile: "standard", StateDir: stateDir, AccountsFile: filepath.Join(stateDir, "accounts.json"), RedditSession: redditSession, Credential: "synthetic-credential", NodeID: "synthetic-node", RedditConcurrency: 1, XConcurrency: 1, WebConcurrency: 1, Bid: 100, Verifier: "locally-configured.invalid:7047", Prover: helper, JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 1024, InferenceTimeout: 3 * time.Second, LocalFixture: true}
 	conns := &atomic.Int32{}
 	server := httptest.NewUnstartedServer(handler)
 	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
@@ -95,16 +94,16 @@ func startOwnedNode(t *testing.T, handler http.HandlerFunc, services bool, prepa
 	return &ownedNode{c: c, owner: writer, stop: stop, conns: conns}
 }
 
-func uuidN(group, n int) string { return fmt.Sprintf("00000000-0000-4000-%d000-%012d", 8+group, n) }
+func uuidN(group, n int) string { return fmt.Sprintf("00000000-0000-4000-%x000-%012d", 8+group, n) }
 
-// codexOffer is a funded Codex offer that passes ValidOffer. Its worker fails
-// locally after acceptance (it carries no payload), so it calls no provider.
-func codexOffer(n int) coordinator.Lease {
+func redditOffer(n int) coordinator.Lease {
 	l := testLease()
-	l.ServiceType, l.AcceptanceRequired = "codex", true
+	l.ServiceType, l.AcceptanceRequired = "reddit_read", true
+	l.VerifierToken = ""
 	l.SettlementDeadline = l.LeaseDeadline
 	l.SignedJobID, l.RequestSHA256 = strings.Repeat("a", 64), strings.Repeat("b", 64)
 	l.JobID, l.Attempt, l.Fence = uuidN(0, n), uuidN(1, n), uuidN(2, n)
+	l.RedditPayload = json.RawMessage(`{"type":"reddit.read","proof_mode":"relay","proof_policy":"reddit-relay-v1"}`)
 	return l
 }
 
@@ -133,14 +132,8 @@ func readStatus(t *testing.T, dir string) runtimeStatus {
 	return s
 }
 
-// One answer may carry several offers. The node starts what it can and
-// rejects every other offer at once with its reason, never waiting for a
-// slot: an offer for which no slot is free (no_slot), one that fails
-// ValidOffer or does not decode (invalid_offer), and another attempt of a job
-// it already runs (busy). A redelivery of the running attempt is ignored. The
-// next heartbeat follows at once and acknowledges every offer once.
 func TestRunLoopTakesSeveralOffersAndRejectsWithoutBlocking(t *testing.T) {
-	running, full, invalid, busy := codexOffer(1), codexOffer(2), codexOffer(3), codexOffer(1)
+	running, full, invalid, busy := redditOffer(1), redditOffer(2), redditOffer(3), redditOffer(1)
 	invalid.Version = "node-v1"
 	busy.Attempt, busy.Fence = uuidN(1, 9), uuidN(2, 9)
 	unreadable := fmt.Sprintf(`{"version":%q,"job_id":%q,"attempt":%q,"fence":%q,"lease_deadline":"soon"}`, coordinator.Version, uuidN(0, 4), uuidN(1, 4), uuidN(2, 4))
@@ -152,8 +145,7 @@ func TestRunLoopTakesSeveralOffersAndRejectsWithoutBlocking(t *testing.T) {
 	answered := make(chan time.Time, 1)
 	reportHeld := make(chan struct{}, 1)
 	release := make(chan struct{})
-	// Ends the held heartbeats once the rejections are in, so the next
-	// heartbeat saves status.json (it is written once per heartbeat).
+
 	endHolds := make(chan struct{})
 	var endHoldsOnce sync.Once
 	defer endHoldsOnce.Do(func() { close(endHolds) })
@@ -171,9 +163,7 @@ func TestRunLoopTakesSeveralOffersAndRejectsWithoutBlocking(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			// The test reads only the first two heartbeats. Once the holds
-			// end, the node heartbeats in a loop, so a full channel must not
-			// block here, or the server never closes.
+
 			select {
 			case arrivals <- arrival{h, time.Now()}:
 			default:
@@ -211,8 +201,7 @@ func TestRunLoopTakesSeveralOffersAndRejectsWithoutBlocking(t *testing.T) {
 			a.VerifierToken = strings.Repeat("c", 64)
 			json.NewEncoder(w).Encode(coordinator.LeaseAcceptance{Version: coordinator.Version, State: "leased", FundingAuthority: "production_receipt", Lease: a})
 		case strings.HasSuffix(r.URL.Path, "/fail"):
-			// Keep the slot taken until the test is done. A retried report
-			// must not block here, or the server never closes.
+
 			select {
 			case reportHeld <- struct{}{}:
 			default:
@@ -258,8 +247,7 @@ func TestRunLoopTakesSeveralOffersAndRejectsWithoutBlocking(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// status.json is saved once per heartbeat, so the counts reach it on the
-	// heartbeat after the rejections: end the held one and wait for it.
+
 	endHoldsOnce.Do(func() { close(endHolds) })
 	for statusDeadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		s := readStatus(t, node.c.StateDir)
@@ -274,10 +262,6 @@ func TestRunLoopTakesSeveralOffersAndRejectsWithoutBlocking(t *testing.T) {
 	node.stop()
 }
 
-// The owner pipe's sleep says goodbye for sleep, then ends the held heartbeat
-// and holds further heartbeats; wake heartbeats again at once on a new
-// connection. Unknown and over-long lines change nothing, and a sleep with no
-// wake ends after sleepPauseLimit.
 func TestOwnerPipeSleepAndWake(t *testing.T) {
 	restore := sleepPauseLimit
 	t.Cleanup(func() { sleepPauseLimit = restore })
@@ -345,7 +329,7 @@ func TestOwnerPipeSleepAndWake(t *testing.T) {
 	if d := s.HeartbeatDiagnostics; d == nil || d.Sleeps != 1 || d.Wakes != 1 || d.LastWake != "owner" || d.LastWakeAt == nil || d.Goodbyes != 1 {
 		t.Fatalf("status diagnostics after sleep and wake: %+v", d)
 	}
-	// A sleep that no wake follows ends by itself.
+
 	sleepPauseLimit = 300 * time.Millisecond
 	if _, err := io.WriteString(node.owner, "sleep\n"); err != nil {
 		t.Fatal(err)
@@ -366,9 +350,6 @@ func TestOwnerPipeSleepAndWake(t *testing.T) {
 	}
 }
 
-// A jump of the wall clock ahead of the monotonic clock, which is what a sleep
-// nobody announced looks like, ends the held heartbeat without a goodbye and
-// heartbeats again at once on a new connection.
 func TestWallClockJumpWakesTheHeldHeartbeat(t *testing.T) {
 	restore := readClock
 	t.Cleanup(func() { readClock = restore })
@@ -398,7 +379,7 @@ func TestWallClockJumpWakesTheHeldHeartbeat(t *testing.T) {
 		}
 	}, false, nil)
 	receive(t, events, 5*time.Second, "a heartbeat")
-	// Let the watch take its first look before the clock moves.
+
 	time.Sleep(1200 * time.Millisecond)
 	before := node.conns.Load()
 	jumped := time.Now()
@@ -417,8 +398,6 @@ func TestWallClockJumpWakesTheHeldHeartbeat(t *testing.T) {
 	}
 }
 
-// The clock watch reports a jump only when the wall clock moved more than five
-// seconds further than the monotonic clock between two looks.
 func TestClockWatchSpotsWallClockJumps(t *testing.T) {
 	restore := readClock
 	t.Cleanup(func() { readClock = restore })
@@ -430,13 +409,13 @@ func TestClockWatchSpotsWallClockJumps(t *testing.T) {
 		wall, mono time.Duration
 		jumped     bool
 	}{
-		{0, 0, false},                              // the first look sees nothing
-		{time.Second, time.Second, false},          // both clocks ran
-		{7 * time.Second, 2 * time.Second, false},  // five seconds ahead is not more than five
-		{18 * time.Second, 3 * time.Second, true},  // ten seconds ahead: slept
-		{-time.Minute, 4 * time.Second, false},     // set back
-		{-time.Minute, 30 * time.Second, false},    // a stopped process: monotonic ran on
-		{10 * time.Minute, 31 * time.Second, true}, // a long sleep
+		{0, 0, false},
+		{time.Second, time.Second, false},
+		{7 * time.Second, 2 * time.Second, false},
+		{18 * time.Second, 3 * time.Second, true},
+		{-time.Minute, 4 * time.Second, false},
+		{-time.Minute, 30 * time.Second, false},
+		{10 * time.Minute, 31 * time.Second, true},
 		{10*time.Minute + time.Second, 32 * time.Second, false},
 	} {
 		now = clockReading{wall: base.Add(step.wall), mono: step.mono}
@@ -446,8 +425,6 @@ func TestClockWatchSpotsWallClockJumps(t *testing.T) {
 	}
 }
 
-// The owner pipe carries sleep and wake; anything else, a line too long and
-// a last line without a newline are ignored, and EOF reports the close once.
 func TestReadOwnerCommands(t *testing.T) {
 	commands := make(chan ownerCommand, 8)
 	var closed atomic.Int32
@@ -461,7 +438,7 @@ func TestReadOwnerCommands(t *testing.T) {
 	if want := []ownerCommand{ownerSleep, ownerWake, ownerSleep, ownerWake}; !reflect.DeepEqual(got, want) || closed.Load() != 1 {
 		t.Fatalf("commands %v, closed %d", got, closed.Load())
 	}
-	// A reader that nobody listens to any more gives up.
+
 	blocked := make(chan ownerCommand)
 	done := make(chan struct{})
 	finished := make(chan struct{})
@@ -473,9 +450,6 @@ func TestReadOwnerCommands(t *testing.T) {
 	receive(t, finished, time.Second, "the owner reader to give up")
 }
 
-// Changes coming faster than coordinator.AvailabilityInterval are posted
-// together, at most one post per interval, the last state always posted, and
-// the held heartbeat is never cut short for them.
 func TestWatchCoalescesAvailabilityPosts(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
@@ -524,10 +498,6 @@ func TestWatchCoalescesAvailabilityPosts(t *testing.T) {
 	}
 }
 
-// Every way a watch ends the hold early: a stop, a drain, an unreadable drain
-// marker and a sleep say goodbye before the cancel (and after an availability
-// post already on the wire); a wake, a wall-clock jump and a failed post end
-// it without one.
 func TestWatchEndsTheHoldOnlyToLeave(t *testing.T) {
 	restore := readClock
 	t.Cleanup(func() { readClock = restore })
@@ -592,7 +562,7 @@ func TestWatchEndsTheHoldOnlyToLeave(t *testing.T) {
 			})
 			watch.stop, watch.owner, watch.changes = stopCtx, owner, changes
 			watch.drainReason = func() string { return coordinator.GoodbyeUpdate }
-			// The watch's first look at the clocks, so the first tick compares.
+
 			watch.clock.jumped()
 			watch.goodbye = func(reason string, deadline time.Time) {
 				goodbyes = append(goodbyes, reason)
@@ -604,8 +574,7 @@ func TestWatchEndsTheHoldOnlyToLeave(t *testing.T) {
 			done := make(chan watchResult, 1)
 			go func() { done <- watchHeartbeat(ctx, cancel, watch) }()
 			if tc.reason != "" && !tc.failPost {
-				// An availability post is on the wire when the watch decides to
-				// leave; it lands before the goodbye goes out.
+
 				current.Store(availability{services: "posting"})
 				changes <- struct{}{}
 				time.Sleep(50 * time.Millisecond)
@@ -634,9 +603,6 @@ func TestWatchEndsTheHoldOnlyToLeave(t *testing.T) {
 	}
 }
 
-// status.json carries the last answered heartbeat, the coordinator's
-// dispatch health for this node and local heartbeat counters, and the
-// status command accepts them.
 func TestStatusReportsHeartbeatHealth(t *testing.T) {
 	suspectUntil := time.Now().Add(5 * time.Minute).UTC().Truncate(time.Second)
 	var n atomic.Int32
@@ -696,8 +662,6 @@ func captureStderr(t *testing.T) func() string {
 	return finish
 }
 
-// A heartbeat that gets no answer keeps its transport class in the log line
-// and in status.json; one the coordinator refuses keeps its code.
 func TestHeartbeatFailureKeepsItsClass(t *testing.T) {
 	closed, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -725,10 +689,6 @@ func TestHeartbeatFailureKeepsItsClass(t *testing.T) {
 	}
 }
 
-// A coordinator that requires an update holds the heartbeat and answers 426
-// update_required with Scarlett-Node-Update-Required: status.json shows
-// update_required and the error class at once, during the failure backoff,
-// and the node keeps heartbeating.
 func TestUpdateRequiredReachesStatusAtOnce(t *testing.T) {
 	body, err := os.ReadFile("api/fixtures/error-update-required.json")
 	if err != nil {
@@ -764,9 +724,6 @@ func TestUpdateRequiredReachesStatusAtOnce(t *testing.T) {
 	node.stop()
 }
 
-// A status file from a build on another protocol, as right after an update,
-// reads as offline instead of failing the status command; the new heartbeat
-// fields are bounded.
 func TestLocalStatusFromAnotherProtocolAndNewFields(t *testing.T) {
 	dir := privateTestDir(t)
 	write := func(raw string) {
@@ -809,7 +766,7 @@ func TestLocalStatusFromAnotherProtocolAndNewFields(t *testing.T) {
 			t.Fatalf("%s: invalid heartbeat status accepted", name)
 		}
 	}
-	// The node bounds what the coordinator sends before saving it.
+
 	var s runtimeStatus
 	s.observeDispatch(coordinator.NodeHealth{MissedStreak: 1 << 20}, time.Now())
 	if s.DispatchHealth.MissedStreak != maxMissedStreak {
@@ -817,10 +774,6 @@ func TestLocalStatusFromAnotherProtocolAndNewFields(t *testing.T) {
 	}
 }
 
-// An offer for a proof mode the node will not serve is rejected before any
-// acceptance: invalid_offer for a mode it never advertised, other while keyed
-// relay is halted, and no_slot for a browser job while the browser tier is
-// not ready.
 func TestSubmitLeaseRejectsAProofModeItDoesNotServe(t *testing.T) {
 	worker.ResetRelayHaltForTests()
 	t.Cleanup(worker.ResetRelayHaltForTests)
@@ -838,11 +791,13 @@ func TestSubmitLeaseRejectsAProofModeItDoesNotServe(t *testing.T) {
 	defer server.Close()
 	client := coordinator.New(server.URL, "synthetic-credential")
 	client.HTTP = server.Client()
-	c := config.Config{Executor: config.ExecutorServices, Services: []string{"x_read", "web"}, Profile: "standard", XRelay: false}
-	relay := codexOffer(1)
-	relay.ServiceType, relay.CodexPayload = "x_read", nil
+	c := config.Config{Executor: config.ExecutorServices, Services: []string{"x_read", "web"}, Profile: "standard"}
+	relay := redditOffer(1)
+	relay.ServiceType, relay.RedditRequest, relay.RedditPayload = "x_read", nil, nil
 	relay.XRequest = &coordinator.XRequest{Operation: "profile", Username: "fixture"}
 	relay.XPayload = json.RawMessage(`{"type":"x.read","proof_mode":"relay","proof_policy":"x-relay-v1"}`)
+	unadvertised := relay
+	unadvertised.XPayload = json.RawMessage(`{"type":"x.read","proof_mode":"none"}`)
 	raw, err := os.ReadFile("api/fixtures/lease-web-browser-offer.json")
 	if err != nil {
 		t.Fatal(err)
@@ -859,7 +814,7 @@ func TestSubmitLeaseRejectsAProofModeItDoesNotServe(t *testing.T) {
 		halted bool
 		reason string
 	}{
-		{"relay never advertised", relay, false, coordinator.RejectInvalidOffer},
+		{"mode never advertised", unadvertised, false, coordinator.RejectInvalidOffer},
 		{"relay halted", relay, true, coordinator.RejectOther},
 		{"browser not ready", browser, false, coordinator.RejectNoSlot},
 	} {
@@ -867,7 +822,7 @@ func TestSubmitLeaseRejectsAProofModeItDoesNotServe(t *testing.T) {
 			worker.HaltRelay("synthetic")
 		}
 		j := testJournal(t, filepath.Join(privateTestDir(t), "attempts"))
-		if code, err := submitLease(context.Background(), client, c, tc.offer, nil, j); code != "invalid_lease" || err == nil {
+		if code, err := submitLease(context.Background(), client, c, tc.offer, j); code != "invalid_lease" || err == nil {
 			t.Fatalf("%s: %q %v", tc.name, code, err)
 		}
 		if got := receive(t, reasons, 5*time.Second, "a rejection"); got != tc.reason {

@@ -26,9 +26,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/config"
 )
 
-// TestFakeHelperProcess is the helper when the Manager starts this test
-// binary with "-- <mode> <dump dir>". It speaks the helper's HTTP API with
-// the same environment contract and never touches the network.
 func TestFakeHelperProcess(t *testing.T) {
 	i := slices.Index(os.Args, "--")
 	if i < 0 || len(os.Args) < i+3 {
@@ -98,8 +95,7 @@ func fakeHelper(mode, dump string) int {
 		}
 		fmt.Fprintf(w, `{"data":{"status":%q}}`, status)
 	}))
-	// The providers the helper built from WEB_SOLVER_CONFIG, as the real
-	// helper names them (sorted), or a wrong list in mode wrong-solvers.
+
 	solvers := []string{}
 	var solverConfig map[string]any
 	if json.Unmarshal([]byte(os.Getenv("WEB_SOLVER_CONFIG")), &solverConfig) == nil {
@@ -125,8 +121,7 @@ func fakeHelper(mode, dump string) int {
 		}
 		n := fetches.Add(1)
 		os.WriteFile(filepath.Join(dump, "solver-"+strconv.FormatInt(n, 10)), []byte(strconv.FormatBool(req.Solver)), 0o600)
-		// The DOM goes to a private file in TMPDIR, as the real helper writes
-		// it; the answer names the file, its size and its sha256.
+
 		dom := fakeDOM(mode, dump)
 		if mode == "too-large" {
 			fmt.Fprintf(w, `{"data":{"outcome":"failed","error":"too_large","final_url":%q,"status_code":200,"headers":[],"set_cookie_names":[],"content_type":"text/html",
@@ -156,7 +151,7 @@ func fakeHelper(mode, dump string) int {
 		return 4
 	}
 	go http.Serve(ln, mux)
-	// The helper binds its own port and names it on its first stdout line.
+
 	switch mode {
 	case "bad-port":
 		fmt.Println(helperPortPrefix + "http://127.0.0.1:1")
@@ -174,12 +169,8 @@ func fakeHelper(mode, dump string) int {
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
-// fakeDOMPage is what the fake helper renders.
 const fakeDOMPage = "<p>ok é</p>"
 
-// fakeDOM writes the page to a new dom-*.html file in TMPDIR and returns the
-// answer's html_path, html_bytes and html_sha256 members. The dom-* modes
-// break one rule each.
 func fakeDOM(mode, dump string) string {
 	f, err := os.CreateTemp(os.TempDir(), "dom-*.html")
 	if err != nil {
@@ -212,10 +203,8 @@ func fakeDOM(mode, dump string) string {
 	return string(raw[1 : len(raw)-1])
 }
 
-// testSolverKey is a synthetic provider key.
 const testSolverKey = "synthetic-capmonster-key-0123456789"
 
-// testSolvers configures a solver for the solver modes only.
 func testSolvers(mode string) *Solvers {
 	if mode != "solver-cost" && mode != "wrong-solvers" {
 		return nil
@@ -244,10 +233,10 @@ type testManagerSetup struct {
 	state   string
 	mode    *atomic.Value
 	sample  *atomic.Uint64
-	level   *atomic.Int64 // host memory pressure
+	level   *atomic.Int64
 	samples *atomic.Int64
 	verifyN *atomic.Int64
-	verify  *atomic.Value // error
+	verify  *atomic.Value
 }
 
 func newTestManager(t *testing.T, mode string) *testManagerSetup {
@@ -313,7 +302,6 @@ func (s *testManagerSetup) helperPID(t *testing.T) int {
 	return s.m.helper.p.pid()
 }
 
-// waitStopped waits until no helper is attached or stopping.
 func (s *testManagerSetup) waitStopped(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -461,7 +449,7 @@ func TestManagerIdleAndPrewarmStops(t *testing.T) {
 	if !processGone(pid) {
 		t.Fatal("idle helper still running")
 	}
-	// A pre-warm that serves nothing stops after 30 s.
+
 	s.m.Prewarm()
 	deadline := time.Now().Add(10 * time.Second)
 	for s.helperPID(t) == 0 && time.Now().Before(deadline) {
@@ -478,7 +466,7 @@ func TestManagerIdleAndPrewarmStops(t *testing.T) {
 	s.clock.Add(2 * time.Second)
 	s.m.tick()
 	s.waitStopped(t)
-	// A pre-warmed helper that then serves follows the normal idle timeout.
+
 	s.m.Prewarm()
 	for s.helperPID(t) == 0 && time.Now().Before(deadline.Add(10*time.Second)) {
 		time.Sleep(20 * time.Millisecond)
@@ -538,7 +526,7 @@ func TestManagerMemoryRecycleAndKill(t *testing.T) {
 	}
 	s.sample.Store(recycle + 1)
 	s.m.tick()
-	s.m.tick() // the drained, idle helper stops on the next tick
+	s.m.tick()
 	s.waitStopped(t)
 	if res, err = s.fetch(context.Background()); err != nil {
 		t.Fatal(err)
@@ -556,11 +544,6 @@ func TestManagerMemoryRecycleAndKill(t *testing.T) {
 	}
 }
 
-// The memory rule with a page in flight: above recycle the helper only
-// drains, at macOS pressure warn too (the page finishes; html.spec.whatwg.org
-// was killed at warn under the old rule); critical pressure or a tree above
-// the kill size kills it, and the fetch answers ErrorMemory with the tree
-// peak it reached. An idle helper is never killed for pressure.
 func TestManagerMemoryRuleWithAPageInFlight(t *testing.T) {
 	recycle, kill := Thresholds(2, 32<<30)
 	for _, c := range []struct {
@@ -596,7 +579,7 @@ func TestManagerMemoryRuleWithAPageInFlight(t *testing.T) {
 				time.Sleep(5 * time.Millisecond)
 			}
 			pid := s.helperPID(t)
-			// A smaller sample first: the peak is the largest one.
+
 			s.sample.Store(c.bytes / 2)
 			s.m.tick()
 			s.level.Store(c.level)
@@ -623,7 +606,7 @@ func TestManagerMemoryRuleWithAPageInFlight(t *testing.T) {
 			}
 		})
 	}
-	// Without a page in flight, critical pressure does not kill.
+
 	s := newTestManager(t, "ok")
 	s.prepare(t)
 	res, err := s.fetch(context.Background())
@@ -640,7 +623,6 @@ func TestManagerMemoryRuleWithAPageInFlight(t *testing.T) {
 	}
 }
 
-// Run samples at the busy rate while a page renders.
 func TestManagerSamplesFasterWhileBusy(t *testing.T) {
 	s := newTestManager(t, "hang")
 	s.prepare(t)
@@ -667,13 +649,12 @@ func TestThresholdsScaleWithCapacityAndMemory(t *testing.T) {
 		recycle, kill float64
 	}{
 		{1, 0, 2.0, 3.5}, {2, 0, 2.75, 4.25}, {4, 0, 4.25, 5.75}, {8, 0, 7.25, 8.75}, {16, 0, 13.25, 14.75},
-		// kill = max(recycle + 1.5 GiB, physical / 4)
+
 		{1, 8 << 30, 2.0, 3.5}, {2, 16 << 30, 2.75, 4.25}, {2, 24 << 30, 2.75, 6}, {2, 64 << 30, 2.75, 16}, {4, 32 << 30, 4.25, 8},
 		{4, 8 << 30, 4.25, 5.75}, {16, 32 << 30, 13.25, 14.75}, {16, 128 << 30, 13.25, 32},
-		// A 24 GiB pod: strictly inside its limit at 4, 8 and 16 pages.
+
 		{4, 24 << 30, 4.25, 6}, {8, 24 << 30, 7.25, 8.75}, {16, 24 << 30, 13.25, 14.75},
-		// Bounded by memory less its reserve (a quarter, at least 2 GiB),
-		// recycle 1.5 GiB below kill: a 16 GiB pod at 16 pages, 8 GiB at 8.
+
 		{16, 16 << 30, 10.5, 12}, {8, 8 << 30, 4.5, 6}, {16, 8 << 30, 4.5, 6},
 	} {
 		recycle, kill := Thresholds(c.capacity, c.physical)
@@ -686,9 +667,6 @@ func TestThresholdsScaleWithCapacityAndMemory(t *testing.T) {
 	}
 }
 
-// With memory known, 0 < recycle < kill < memory at every capacity, the
-// kill size leaves the reserve free, and neither size grows past the
-// unbounded formula's.
 func TestThresholdsStayInsideMemory(t *testing.T) {
 	for _, memory := range []uint64{64 << 20, 512 << 20, 1 << 30, 2 << 30, 3 << 30, 4 << 30, 6 << 30, 8 << 30, 12 << 30, 16 << 30, 24 << 30, 25769803776 - 4096, 32 << 30, 64 << 30, 128 << 30, 1 << 40} {
 		for capacity := 1; capacity <= 16; capacity++ {
@@ -702,7 +680,6 @@ func TestThresholdsStayInsideMemory(t *testing.T) {
 	}
 }
 
-// Health reports the kill size the heartbeat sends as browser.kill_bytes.
 func TestHealthReportsKillBytes(t *testing.T) {
 	s := newTestManager(t, "ok")
 	s.prepare(t)
@@ -711,9 +688,6 @@ func TestHealthReportsKillBytes(t *testing.T) {
 	}
 }
 
-// The DOM comes back as a file: moved out of the helper's TMPDIR into the
-// node's private DOM directory under a fresh name, checked for size and
-// sha256. The caller owns it.
 func TestManagerAdoptsTheDOMFile(t *testing.T) {
 	s := newTestManager(t, "ok")
 	s.prepare(t)
@@ -736,8 +710,7 @@ func TestManagerAdoptsTheDOMFile(t *testing.T) {
 	if info, _ := os.Stat(filepath.Dir(res.HTMLPath)); runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		t.Fatal("DOM directory not private", info.Mode())
 	}
-	// A stale DOM survives a helper restart (an upload may still read it);
-	// only the first prepare of a process clears the directory.
+
 	s.m.mu.Lock()
 	s.m.helper.draining = true
 	s.m.mu.Unlock()
@@ -782,7 +755,7 @@ func TestManagerRefusesBadDOMFiles(t *testing.T) {
 				t.Fatal("a refused DOM was kept")
 			}
 			if mode == "dom-outside" {
-				// A path outside the helper's directory is never touched.
+
 				if !exists(filepath.Join(s.dump, "dom-outside.html")) {
 					t.Fatal("removed a file outside TMPDIR")
 				}
@@ -791,7 +764,6 @@ func TestManagerRefusesBadDOMFiles(t *testing.T) {
 	}
 }
 
-// A DOM over the ceiling is reported, never cut, and has no file.
 func TestManagerReportsATooLargeDOM(t *testing.T) {
 	s := newTestManager(t, "too-large")
 	s.prepare(t)
@@ -850,8 +822,7 @@ func TestMarkerWriterReadsOnlyTheMarkerAndStaysBounded(t *testing.T) {
 	if w.Marker() != "sandbox_unavailable" {
 		t.Fatalf("split marker not read: %q", w.Marker())
 	}
-	// A 1 MiB flood on the real helper's stderr does not stop a start; a
-	// marker inside a longer line is not a marker.
+
 	s := newTestManager(t, "flood")
 	s.prepare(t)
 }
@@ -868,7 +839,7 @@ func TestManagerVerifiesOffTheFetchPath(t *testing.T) {
 	if s.verifyN.Load() != after {
 		t.Fatal("Verify ran on the fetch path")
 	}
-	// Not while a helper is warm; then a failing re-verify drains the tier.
+
 	s.clock.Add(verifyEvery)
 	s.m.tick()
 	if s.verifyN.Load() != after {
@@ -879,7 +850,7 @@ func TestManagerVerifiesOffTheFetchPath(t *testing.T) {
 	s.waitStopped(t)
 	s.verify.Store(verifyResult{fail(ReasonRuntimeInvalid, "tampered")})
 	s.m.tick()
-	s.m.tick() // a verify in progress is not started twice
+	s.m.tick()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		s.m.mu.Lock()
@@ -916,8 +887,7 @@ func TestManagerStopLeavesNoProcesses(t *testing.T) {
 	if processGone(child) {
 		t.Fatal("fixture child not running")
 	}
-	// The helper exits on stdin EOF and leaves a child in its own process
-	// group, as Playwright's detached Chrome would.
+
 	if err = s.m.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -964,7 +934,7 @@ func TestFetchRequestValidationAndBusy(t *testing.T) {
 			t.Fatalf("accepted %+v", req.Wait)
 		}
 	}
-	// Capacity 2: two hanging fetches hold both slots; a third is busy.
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var wg sync.WaitGroup
@@ -983,10 +953,6 @@ func TestFetchRequestValidationAndBusy(t *testing.T) {
 	wg.Wait()
 }
 
-// A browser with 16 page slots in a 24 GiB pod: the helper is told 16
-// pages, health reports 16 slots and a kill size inside the pod; 16 pages
-// render at once, a 17th is busy, and a finished page's slot takes the next.
-// A configured 17 is held to 16.
 func TestSixteenPagesAtOnce(t *testing.T) {
 	s := newTestManager(t, "hang")
 	s.m.cfg.Capacity = 17
@@ -1029,7 +995,7 @@ func TestSixteenPagesAtOnce(t *testing.T) {
 	if _, err := s.fetch(context.Background()); !errors.Is(err, ErrBusy) {
 		t.Fatalf("17th page with 16 in flight: %v", err)
 	}
-	// The helper was started for 16 pages.
+
 	entries, _ := os.ReadDir(s.dump)
 	pages := ""
 	for _, e := range entries {
@@ -1043,7 +1009,7 @@ func TestSixteenPagesAtOnce(t *testing.T) {
 	if pages != "16" {
 		t.Fatalf("WEB_MAX_PAGES=%q", pages)
 	}
-	// Release one, re-admit the next.
+
 	cancels[0]()
 	busy(15)
 	start()
@@ -1053,8 +1019,6 @@ func TestSixteenPagesAtOnce(t *testing.T) {
 	}
 }
 
-// The configured capacity is held to 1..16, and capacity 4 still prepares
-// a 4-slot browser.
 func TestCapacityBounds(t *testing.T) {
 	for configured, want := range map[int]int{1: 1, 4: 4, 8: 8, 16: 16, 17: 16, 64: 16} {
 		s := newTestManager(t, "ok")
@@ -1070,8 +1034,7 @@ func TestCapacityBounds(t *testing.T) {
 }
 
 func TestDescendantsWalkParentsAcrossProcessGroups(t *testing.T) {
-	// helper 100 (group 100) → driver 101 (group 100) → Chrome 200, detached
-	// into group 200 → renderers 201, 202 (group 200). Unrelated 300 in 100.
+
 	table := []procInfo{
 		{PID: 1, PPID: 0, PGID: 1, Bytes: 1},
 		{PID: 100, PPID: 1, PGID: 100, Bytes: 10},
@@ -1177,8 +1140,7 @@ func TestManagerSolversAndDailyCap(t *testing.T) {
 			t.Fatalf("fetch %d: %v %+v", i, err, res.Solver)
 		}
 	}
-	// $0.60 a fetch against a $1.00 day: the first two may use the solver,
-	// the third may not, and the heartbeat stops naming it.
+
 	for i, want := range []string{"true", "true", "false"} {
 		raw, _ := os.ReadFile(filepath.Join(s.dump, "solver-"+strconv.Itoa(i+1)))
 		if string(raw) != want {
@@ -1188,7 +1150,7 @@ func TestManagerSolversAndDailyCap(t *testing.T) {
 	if h := s.m.Health(); h.State != "ready" || h.Solvers != nil {
 		t.Fatalf("solvers after the cap: %+v", h)
 	}
-	// The key reaches the helper only in WEB_SOLVER_CONFIG, with the caps.
+
 	raw, err := os.ReadFile(filepath.Join(s.dump, "env-"+strconv.Itoa(s.helperPID(t))+".json"))
 	if err != nil {
 		t.Fatal(err)
@@ -1208,7 +1170,7 @@ func TestManagerSolversAndDailyCap(t *testing.T) {
 	if strings.Contains(fmt.Sprintf("%v %+v %#v", s.m.cfg, s.m.cfg, s.m.cfg.Solvers), testSolverKey) {
 		t.Fatal("a configuration formats the key")
 	}
-	// The day's spend survives a restart, privately, and resets the next UTC day.
+
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(filepath.Join(s.state, "web-browser", spendFile))
 		if err != nil || info.Mode().Perm() != 0o600 {

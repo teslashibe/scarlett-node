@@ -20,10 +20,9 @@ import (
 
 	"github.com/teslashibe/scarlett-node/internal/attempts"
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
+	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// A fake helper and synthetic TLS coordinator hold one accepted job across
-// removal and shutdown. Neither helper nor coordinator contacts a provider.
 func TestActualAccountShutdownSnapshotsDrainingAndFinishedWork(t *testing.T) {
 	binary := os.Getenv("SCARLETT_TEST_NODE_BINARY")
 	if binary == "" {
@@ -32,15 +31,17 @@ func TestActualAccountShutdownSnapshotsDrainingAndFinishedWork(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
 	os.Mkdir(state, 0700)
-	home := filepath.Join(dir, "codex")
-	os.Mkdir(home, 0700)
-	os.WriteFile(filepath.Join(home, "auth.json"), freshSyntheticCodexAuth(), 0600)
+	session := filepath.Join(dir, "reddit-sole.json")
+	os.WriteFile(session, []byte(redditCredential("sole")), 0600)
+	if err := saveRedditIdentity(state, session, worker.VerifiedRedditIdentity{ID: "t2_sole", Username: "User-sole", Stamp: worker.RedditSessionStamp(session)}); err != nil {
+		t.Fatal(err)
+	}
 	registry := filepath.Join(state, "accounts.json")
-	raw, _ := json.Marshal(accountFile{Version: 1, Accounts: []providerAccount{{"sole", "codex", home, 1}}})
+	raw, _ := json.Marshal(accountFile{Version: 1, Accounts: []providerAccount{{"sole", "reddit_read", session, 1}}})
 	os.WriteFile(registry, raw, 0600)
 	marker, release := filepath.Join(dir, "started"), filepath.Join(dir, "release")
 	helper := filepath.Join(dir, "synthetic-prover")
-	script := "#!/bin/sh\nprintf 'started' > '" + marker + "'\nwhile [ ! -f '" + release + "' ]; do sleep 0.05; done\nprintf '{\"status\":\"proof_sent\"}\\n'\n"
+	script := "#!/bin/sh\nprintf 'started' > '" + marker + "'\nwhile [ ! -f '" + release + "' ]; do sleep 0.05; done\nprintf '{\"status\":\"proof_sent\",\"response\":\"" + syntheticRedditHTTPResponseBase64() + "\"}\\n'\n"
 	if e := os.WriteFile(helper, []byte(script), 0700); e != nil {
 		t.Fatal(e)
 	}
@@ -70,7 +71,7 @@ func TestActualAccountShutdownSnapshotsDrainingAndFinishedWork(t *testing.T) {
 				}
 				body, e := os.ReadFile(filepath.Join(state, "attempts", record.Name()))
 				var a attempts.Record
-				if e == nil && json.Unmarshal(body, &a) == nil && a.ProviderAccountID == "sole" && a.ProviderService == "codex" {
+				if e == nil && json.Unmarshal(body, &a) == nil && a.ProviderAccountID == "sole" && a.ProviderService == "reddit_read" {
 					pinned = true
 				}
 			}
@@ -93,11 +94,11 @@ func TestActualAccountShutdownSnapshotsDrainingAndFinishedWork(t *testing.T) {
 	os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600)
 	cmd := exec.Command(binary, "run")
 	for _, env := range os.Environ() {
-		if !strings.HasPrefix(env, "SCARLETT_") && !strings.HasPrefix(env, "CODEX_HOME=") {
+		if !strings.HasPrefix(env, "SCARLETT_") {
 			cmd.Env = append(cmd.Env, env)
 		}
 	}
-	cmd.Env = append(cmd.Env, "SCARLETT_EXECUTOR=services", "SCARLETT_SERVICES=codex", "SCARLETT_VERIFIER=127.0.0.1:17047", "SCARLETT_COORDINATOR="+server.URL, "SCARLETT_COORDINATOR_CA_FILE="+ca, "SCARLETT_STATE_DIR="+state, "SCARLETT_CREDENTIAL="+strings.Repeat("ab", 32), "SCARLETT_NODE_ID=synthetic-node", "SCARLETT_PROFILE=standard", "SCARLETT_PROVER="+helper)
+	cmd.Env = append(cmd.Env, "SCARLETT_EXECUTOR=services", "SCARLETT_SERVICES=reddit_read", "SCARLETT_VERIFIER=127.0.0.1:17047", "SCARLETT_COORDINATOR="+server.URL, "SCARLETT_COORDINATOR_CA_FILE="+ca, "SCARLETT_STATE_DIR="+state, "SCARLETT_CREDENTIAL="+strings.Repeat("ab", 32), "SCARLETT_NODE_ID=synthetic-node", "SCARLETT_PROFILE=standard", "SCARLETT_PROVER="+helper)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.Stdout = io.Discard
@@ -130,7 +131,7 @@ func TestActualAccountShutdownSnapshotsDrainingAndFinishedWork(t *testing.T) {
 		t.Fatalf("timed out waiting for %s: %s", name, stderr.String())
 	}
 	waitUntil("accepted synthetic provider", func() bool { _, e := os.Stat(marker); return e == nil })
-	// Removal happens after selection and before shutdown's next local snapshot.
+
 	if e := writeLocalFile(state, "accounts.json", []byte(`{"version":1,"accounts":[]}`)); e != nil {
 		t.Fatal(e)
 	}
@@ -143,7 +144,7 @@ func TestActualAccountShutdownSnapshotsDrainingAndFinishedWork(t *testing.T) {
 		if e != nil || json.Unmarshal(body, &status) != nil || status.State != "draining" {
 			return false
 		}
-		return len(status.Accounts) == 1 && status.Accounts[0].ID == "sole" && status.Accounts[0].State == "draining" && status.Accounts[0].InFlight == 1 && len(status.Services) == 3 && status.Services[0].InFlight == 1 && status.Services[0].Capacity == 1 && status.Services[2].Kind == "web" && status.Services[2].State == "not_added"
+		return len(status.Accounts) == 1 && status.Accounts[0].ID == "sole" && status.Accounts[0].State == "draining" && status.Accounts[0].InFlight == 1 && len(status.Services) == 3 && status.Services[2].Kind == "reddit_read" && status.Services[2].InFlight == 1 && status.Services[2].Capacity == 1 && status.Services[1].Kind == "web" && status.Services[1].State == "not_added"
 	})
 	if e := os.WriteFile(release, []byte("finish"), 0600); e != nil {
 		t.Fatal(e)
@@ -162,7 +163,7 @@ func TestActualAccountShutdownSnapshotsDrainingAndFinishedWork(t *testing.T) {
 	}
 	body, e := readLocalFile(filepath.Join(state, "status.json"), 16384)
 	status = runtimeStatus{}
-	if e != nil || json.Unmarshal(body, &status) != nil || status.State != "stopped" || status.InFlight != 0 || len(status.Accounts) != 0 || status.Services[0].InFlight != 0 || status.Services[0].Capacity != 0 {
+	if e != nil || json.Unmarshal(body, &status) != nil || status.State != "stopped" || status.InFlight != 0 || len(status.Accounts) != 0 || status.Services[2].InFlight != 0 || status.Services[2].Capacity != 0 {
 		t.Fatal("stopped status retained stale accepted account work", e)
 	}
 	journal, e := attempts.Open(filepath.Join(state, "attempts"))
@@ -182,7 +183,7 @@ func TestActualAccountShutdownSnapshotsDrainingAndFinishedWork(t *testing.T) {
 		}
 		body, _ := os.ReadFile(filepath.Join(state, "attempts", record.Name()))
 		var a attempts.Record
-		if json.Unmarshal(body, &a) == nil && a.State == "terminal" && a.ProviderAccountID == "sole" && a.ProviderService == "codex" {
+		if json.Unmarshal(body, &a) == nil && a.State == "terminal" && a.ProviderAccountID == "sole" && a.ProviderService == "reddit_read" {
 			pinned = true
 		}
 	}

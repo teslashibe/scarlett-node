@@ -21,9 +21,7 @@ fn main() {
             "reconnect_x",
             "reimport_x_profile",
             "resume_relay",
-            "connect_codex",
             "remove_account",
-            "cancel_login",
             "control_local_api",
             "control_claude",
             "local_api_key",
@@ -45,8 +43,6 @@ fn main() {
     .expect("desktop build configuration");
 }
 
-/// Compile release-notes/<this version>.json into the app, so the "Updated to"
-/// banner needs no network. A version without notes compiles `null`.
 fn compile_release_notes() {
     let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let config = manifest.join("tauri.conf.json");

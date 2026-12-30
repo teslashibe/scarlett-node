@@ -1,8 +1,6 @@
 #!/bin/sh
 set -eu
 if [ "${1:-}" != service ]; then
-    # The read-only Compose secret can be host0600 or Docker0444. Only trusted
-    # root startup reads it; the browser service itself runs as UID1000.
     SOCIAL_LOGIN_BEARER_TOKEN=$(cat /run/secrets/x_login_bearer)
     export SOCIAL_LOGIN_BEARER_TOKEN
     if [ ${#SOCIAL_LOGIN_BEARER_TOKEN} -lt 32 ]; then echo 'Private X login bearer missing or too short' >&2; exit 1; fi

@@ -23,10 +23,6 @@ import (
 
 const updateUsage = "usage: scarlett-node update check [--json]|apply [--yes] [--bin DIR]|rollback [--bin DIR]|--auto [--bin DIR]|version"
 
-// updateCommand is the headless updater. It changes nothing outside an
-// install.sh layout, verifies every bundle against the pinned minisign keys
-// and the manifest's SHA-256, never interrupts accepted work, and rolls back
-// a version that fails to start.
 func updateCommand(args []string, in io.Reader, out io.Writer) error {
 	if len(args) == 1 && args[0] == "version" {
 		return json.NewEncoder(out).Encode(map[string]string{"release": coordinator.NodeRelease, "platform": update.Platform()})
@@ -89,8 +85,7 @@ func updateCommand(args []string, in io.Reader, out io.Writer) error {
 	case "rollback":
 		return h.Rollback(ctx)
 	}
-	// --auto: the systemd timer entry point. Only SCARLETT_AUTO_UPDATE=install
-	// installs; the default notify mode logs what is available.
+
 	switch mode := strings.TrimSpace(os.Getenv("SCARLETT_AUTO_UPDATE")); mode {
 	case "install":
 		return h.Apply(ctx, update.ApplyOptions{Auto: true})
@@ -147,8 +142,6 @@ func updateStateDir() (string, error) {
 	return dir, nil
 }
 
-// updateClient reads releases from the configured coordinator origin, which
-// must be HTTPS; the default is network.scarlett.ai.
 func updateClient() (*update.Client, error) {
 	origin := os.Getenv("SCARLETT_COORDINATOR")
 	if origin == "" {
@@ -216,11 +209,6 @@ func newHeadlessUpdater(bin string, out io.Writer) (*update.Headless, error) {
 	}, nil
 }
 
-// installedBinDir is the directory of the command link this process was
-// started through, when that is the link install.sh made for this layout
-// ("<bin>/scarlett-node" -> "<root>/current/scarlett-node"). An installation
-// with a custom bin directory then needs no --bin, and the default never
-// points install.sh at another installation's links.
 func installedBinDir(arg0, root string) string {
 	path := arg0
 	if !strings.ContainsRune(path, filepath.Separator) {

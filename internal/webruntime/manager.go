@@ -39,42 +39,33 @@ const (
 	backoffStart    = 60 * time.Second
 	backoffMax      = time.Hour
 	minPhysical     = 8 << 30
-	// htmlCap is the page ceiling for the DOM, in UTF-8 bytes. The helper
-	// writes the DOM to a file; its JSON answer carries only metadata.
+
 	htmlCap        = 67108864
 	maxResultBytes = 1 << 20
 	gib            = 1 << 30
 )
 
-// Config wires the browser tier. main injects the core egress guard and the
-// operator's settings; everything else has a default.
 type Config struct {
-	// ResourceDir holds web-runtime.json, the archive and x-login-runtime/.
 	ResourceDir string
 	StateDir    string
-	// XLoginNode is the Node the Playwright driver runs on; default
-	// <ResourceDir>/x-login-runtime/node[.exe].
+
 	XLoginNode string
 	Guard      EgressGuard
-	// Resolver resolves page-chosen names; default net.DefaultResolver.
+
 	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
-	// UpstreamProxy is SCARLETT_WEB_EGRESS_PROXY; the egress proxy then
-	// uses CONNECT with a checked IP or a name at a supported gateway.
+
 	UpstreamProxy *url.URL
-	// UpstreamAuthorization is its Proxy-Authorization value, as config.WebProxy
-	// holds it; userinfo in UpstreamProxy is used when this is empty.
+
 	UpstreamAuthorization string
 	SecondProxy           *url.URL
 	SecondAuthorization   string
-	// Capacity is browser pages at once, 1 to
-	// config.MaxWebBrowserConcurrency (16); 0 picks 1 below 16 GiB of memory
-	// and 2 otherwise.
+
 	Capacity int
-	// IdleTimeout stops an idle helper; 0 means 120 s.
+
 	IdleTimeout time.Duration
-	// Solvers is the operator's captcha-solver accounts, or nil.
+
 	Solvers *Solvers
-	// Logf receives state transitions and closed reasons only.
+
 	Logf func(format string, args ...any)
 }
 
@@ -94,22 +85,6 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// Thresholds are the helper tree's recycle and kill sizes for a capacity on
-// a machine with memory bytes (0 when unknown; on Linux the smaller of
-// physical memory and the node's cgroup limit): recycle above 1.25 GiB +
-// 0.75 GiB × capacity, kill above max(recycle + 1.5 GiB, memory / 4). Above
-// recycle the helper drains (the pages in flight finish, then it restarts);
-// above kill it is killed at once.
-//
-// Known memory also bounds both, so 0 < recycle < kill < memory: kill stays
-// at most memory less a reserve for the node process, /dev/shm and the page
-// cache (a quarter of memory, at least memoryReserveMin, at most half), and
-// recycle at least killMargin (1.5 GiB, or half of kill when kill is
-// smaller) below kill. In a container the browser therefore drains and is
-// killed inside the container's limit rather than the host's: on a 24 GiB
-// pod, capacity 16 recycles at 13.25 GiB and kills at 14.75 GiB. On 8 GiB
-// or more the reserve only lowers sizes above three quarters of memory, so
-// capacities 1 to 4 keep their sizes.
 func Thresholds(capacity int, memory uint64) (recycle, kill uint64) {
 	recycle = 5*gib/4 + uint64(capacity)*3*gib/4
 	kill = max(recycle+killMargin, memory/4)
@@ -122,18 +97,13 @@ func Thresholds(capacity int, memory uint64) (recycle, kill uint64) {
 	return recycle, kill
 }
 
-// killMargin is the gap between the recycle and kill sizes, and
-// memoryReserveMin the least memory Thresholds leaves outside the browser.
 const (
 	killMargin       = 3 * gib / 2
 	memoryReserveMin = 2 * gib
 )
 
-// jobMemoryLimit is the Windows Job Object commit limit for a kill size: a
-// backstop 2 GiB above it, since recycle and kill read the working set.
 func jobMemoryLimit(kill uint64) uint64 { return kill + 2*gib }
 
-// FetchRequest is one page render, as the helper takes it.
 type FetchRequest struct {
 	URL            string `json:"url"`
 	Wait           string `json:"wait"`
@@ -163,15 +133,11 @@ func (r FetchRequest) validate() error {
 	return nil
 }
 
-// helperFetch is POST /v1/fetch: the request plus whether this fetch may use
-// the operator's solver, which the Manager decides from today's spend.
 type helperFetch struct {
 	FetchRequest
 	Solver bool `json:"solver"`
 }
 
-// FetchResult is the helper's answer. It holds page content and cookie
-// values for the worker only; it is never logged.
 type FetchResult struct {
 	Outcome        string      `json:"outcome"`
 	Error          string      `json:"error"`
@@ -180,11 +146,7 @@ type FetchResult struct {
 	Headers        [][2]string `json:"headers"`
 	SetCookieNames []string    `json:"set_cookie_names"`
 	ContentType    string      `json:"content_type"`
-	// HTMLPath is the DOM file the helper wrote (outcome ok only; empty for a
-	// document that is not HTML). Fetch moves it into the node's private DOM
-	// directory and checks its size and sha256; the caller deletes it.
-	// HTMLBytes is its UTF-8 size, or with error too_large the size of a DOM
-	// over the page ceiling, which the helper never writes.
+
 	HTMLPath    string     `json:"html_path"`
 	HTMLBytes   int64      `json:"html_bytes"`
 	HTMLSHA256  string     `json:"html_sha256"`
@@ -193,13 +155,11 @@ type FetchResult struct {
 	Redirects   []Redirect `json:"redirects"`
 	StartedAtMS int64      `json:"started_at_ms"`
 	Timings     Timings    `json:"timings"`
-	// Solver is "used" when the operator's captcha solver cleared the page,
-	// "needed" when the page stopped at a captcha that takes one, else "".
+
 	Solver string `json:"solver"`
-	// SolverCostMicroUSD is the providers' estimated charge for this fetch.
+
 	SolverCostMicroUSD int64 `json:"solver_cost_micro_usd"`
-	// TreePeakBytes is the largest helper tree size sampled while this page
-	// was in flight. Set by Fetch, never by the helper.
+
 	TreePeakBytes uint64 `json:"-"`
 }
 
@@ -244,8 +204,7 @@ func (r *FetchResult) validate() error {
 	default:
 		return invalid
 	}
-	// A DOM file exactly with outcome ok; a DOM size alone exactly with
-	// too_large, and it is over the ceiling.
+
 	switch {
 	case r.Outcome == "ok":
 		if r.Error != "" || r.HTMLPath == "" || r.HTMLBytes < 0 || r.HTMLBytes > htmlCap || !hex64(r.HTMLSHA256) {
@@ -280,33 +239,26 @@ func (r *FetchResult) validate() error {
 	return nil
 }
 
-// Health is the heartbeat's browser entry (contract C.8).
 type Health struct {
-	State    string // "ready" or "unavailable"
-	Reason   Reason // set iff unavailable
+	State    string
+	Reason   Reason
 	Capacity int
 	InFlight int
-	Version  string // iff ready
-	// KillBytes is the tree size above which the helper is killed, iff ready.
+	Version  string
+
 	KillBytes uint64
-	// Solvers are the operator's captcha-solver providers this browser may
-	// use now: configured, and today's spend under its cap. Names only.
+
 	Solvers []string
 }
 
 var (
-	// ErrHelper means the render itself failed: navigation, TLS, crash,
-	// timeout, memory kill or a broken helper exchange (web_browser_failed).
 	ErrHelper = errors.New("web browser helper failed")
-	// ErrBusy means every page slot is in use.
+
 	ErrBusy = fmt.Errorf("%w: every browser page slot is in use", ErrUnavailable)
 )
 
-// ErrorMemory is a FetchResult's Error when the node killed the helper for
-// memory while the page was in flight; TreePeakBytes says how large it got.
 const ErrorMemory = "memory"
 
-// deps are the Manager's seams for tests.
 type deps struct {
 	now           func() time.Time
 	physical      func() (uint64, error)
@@ -349,8 +301,6 @@ func sampleProc(p *proc) (uint64, []procInfo, error) {
 	return bytes, p.snapshot(), err
 }
 
-// Manager owns the browser tier's lifecycle:
-// preparing → idle → starting → warm → draining → idle, or unavailable.
 type Manager struct {
 	cfg   Config
 	d     deps
@@ -397,8 +347,7 @@ type helper struct {
 	draining bool
 	prewarm  bool
 	tree     []procInfo
-	// watches are the fetches in flight on this helper, for their tree peak
-	// and whether a memory kill ended them.
+
 	watches map[*fetchWatch]struct{}
 }
 
@@ -416,16 +365,13 @@ func (h *helper) exited() bool {
 	}
 }
 
-// New returns a Manager. Run prepares it in the background and supervises it.
 func New(cfg Config) *Manager {
 	return &Manager{cfg: cfg.withDefaults(), d: defaultDeps(), changed: make(chan struct{}), kick: make(chan struct{}, 1),
 		reason: ReasonBrowserDownloading}
 }
 
-// UserAgent is the browser's (and the proven re-fetch's) User-Agent.
 func (m *Manager) UserAgent() string { return UserAgent(runtime.GOOS, PinnedMajor) }
 
-// Stats are the proxy counters.
 func (m *Manager) Stats() *ProxyStats { return &m.stats }
 
 func (m *Manager) notify() {
@@ -441,7 +387,6 @@ func (m *Manager) wake() {
 	}
 }
 
-// logState logs a transition once: a state name and closed reason only.
 func (m *Manager) logState() {
 	name := "idle"
 	h := m.healthLocked()
@@ -466,7 +411,6 @@ func (m *Manager) logState() {
 	}
 }
 
-// Health reports the heartbeat's browser entry.
 func (m *Manager) Health() Health {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -490,10 +434,6 @@ func (m *Manager) healthLocked() Health {
 	return h
 }
 
-// Fetch renders one page. Errors wrapping ErrUnavailable mean the tier could
-// not take the job (web_browser_unavailable); ErrHelper means the render or
-// the helper failed (web_browser_failed). A result whose Outcome is not "ok"
-// is returned without an error.
 func (m *Manager) Fetch(ctx context.Context, req FetchRequest) (FetchResult, error) {
 	if err := req.validate(); err != nil {
 		return FetchResult{}, err
@@ -509,7 +449,7 @@ func (m *Manager) Fetch(ctx context.Context, req FetchRequest) (FetchResult, err
 	}
 	m.inFlight++
 	m.mu.Unlock()
-	m.wake() // sample at the busy rate while the page renders
+	m.wake()
 	defer func() {
 		m.mu.Lock()
 		m.inFlight--
@@ -540,16 +480,14 @@ func (m *Manager) Fetch(ctx context.Context, req FetchRequest) (FetchResult, err
 	delete(h.watches, watch)
 	peak, killed := watch.peak, watch.killed
 	if err != nil && killed {
-		// The node killed the browser for memory while this page loaded: a
-		// failed render the worker reports with its tree peak.
+
 		res, err = FetchResult{Outcome: "failed", Error: ErrorMemory, Challenge: "none"}, nil
 	}
 	res.TreePeakBytes = peak
 	h.inFlight--
 	h.served++
 	if err != nil || h.served >= recycleAfter {
-		// A Go-side deadline or broken exchange may leave a wedged renderer
-		// holding a page slot; restart once the others finish.
+
 		h.draining = true
 	}
 	m.notify()
@@ -558,8 +496,6 @@ func (m *Manager) Fetch(ctx context.Context, req FetchRequest) (FetchResult, err
 	return res, err
 }
 
-// Prewarm starts the helper ahead of a likely browser job. A start that only
-// pre-warmed stops after 30 s idle.
 func (m *Manager) Prewarm() {
 	m.mu.Lock()
 	ready := m.healthLocked().State == "ready" && m.helper == nil && !m.starting && m.stopping == nil
@@ -574,8 +510,6 @@ func (m *Manager) Prewarm() {
 	}()
 }
 
-// acquire returns a live, non-draining helper, starting one when needed. A
-// fetch counts itself in the helper; a pre-warm does not.
 func (m *Manager) acquire(ctx context.Context, prewarm bool) (*helper, error) {
 	for {
 		m.mu.Lock()
@@ -634,8 +568,6 @@ func (m *Manager) acquire(ctx context.Context, prewarm bool) (*helper, error) {
 	}
 }
 
-// detachLocked hands h to a stopper goroutine; acquire waits for it to finish
-// so two helpers never share the runtime lock.
 func (m *Manager) detachLocked(h *helper) {
 	m.helper = nil
 	done := make(chan struct{})
@@ -655,7 +587,7 @@ func (m *Manager) recordFailureLocked(err error) {
 	now := m.d.now()
 	switch reason := ReasonOf(err); reason {
 	case ReasonDepsMissing, ReasonSandboxUnavailable, ReasonRuntimeInvalid, ReasonBrowserInvalid, ReasonDiskLow, ReasonRuntimeMissing:
-		// The environment changed under a prepared tier: prepare again.
+
 		m.prepared = false
 		m.reason = reason
 	default:
@@ -708,10 +640,6 @@ func (m *Manager) call(ctx context.Context, h *helper, req helperFetch) (FetchRe
 	return *envelope.Data, nil
 }
 
-// Run prepares the tier (with backoff 60 s → 1 h on failure) and supervises
-// it until ctx ends: memory samples every 2 s, every 500 ms while a page
-// renders, idle stops, recycling, a helper_failed hold, and a full re-verify
-// every 6 h while no helper is warm.
 func (m *Manager) Run(ctx context.Context) {
 	defer m.Close(context.Background())
 	backoff := backoffStart
@@ -755,10 +683,6 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 }
 
-// prepare runs the RAM check, wipes crash dumps and partial downloads,
-// ensures and fully verifies the runtime and the browser, then starts and
-// stops the helper once (surfacing deps_missing and sandbox_unavailable) and
-// collects old runtime and browser versions.
 func (m *Manager) prepare(ctx context.Context) (err error) {
 	defer func() {
 		m.mu.Lock()
@@ -794,8 +718,7 @@ func (m *Manager) prepare(ctx context.Context) (err error) {
 	if err = privateDir(state); err != nil {
 		return fail(ReasonRuntimeInvalid, "private browser state inaccessible")
 	}
-	// DOM files left by a node that stopped mid-upload, once per process: a
-	// later prepare may run while a DOM is being uploaded.
+
 	m.mu.Lock()
 	wipe := !m.domWiped
 	m.mu.Unlock()
@@ -814,7 +737,7 @@ func (m *Manager) prepare(ctx context.Context) (err error) {
 		return err
 	}
 	if err = m.d.verify(root); err != nil {
-		// Rebuild a damaged extraction once from the verified archive.
+
 		_ = removeTree(root.Dir)
 		if root, err = m.d.ensure(m.cfg); err == nil {
 			err = m.d.verify(root)
@@ -856,7 +779,6 @@ func (m *Manager) prepare(ctx context.Context) (err error) {
 	return nil
 }
 
-// tick is one supervision step.
 func (m *Manager) tick() {
 	m.mu.Lock()
 	now := m.d.now()
@@ -865,7 +787,7 @@ func (m *Manager) tick() {
 		verify := m.prepared && h == nil && m.stopping == nil && !m.starting && m.inFlight == 0 && !m.verifying && !now.Before(m.nextVerify)
 		root, browser := m.root, m.browser
 		if verify {
-			// The hash takes a while; sampling goes on meanwhile.
+
 			m.verifying = true
 			go m.backgroundVerify(root, browser)
 		}
@@ -904,19 +826,15 @@ func (m *Manager) tick() {
 	case bytes > kill:
 		action = "kill_size"
 	case h.inFlight > 0 && level >= pressureCritical:
-		// Under critical host memory pressure the operator's machine comes
-		// first, whatever RSS says (compressed and swapped renderer pages do
-		// not count in it).
+
 		action = "kill_critical"
 	case bytes > recycle && !h.draining:
-		// Also at pressure warn: a large page finishes, then the helper
-		// restarts. Warn is common on healthy Macs (a 64 GiB Mac with 41% of
-		// its memory free was measured at warn), so it never kills.
+
 		action = "recycle_after_page"
 	}
 	switch action {
 	case "kill_size", "kill_critical":
-		// In-flight fetches fail with ErrorMemory.
+
 		for w := range h.watches {
 			w.killed = true
 		}
@@ -932,16 +850,8 @@ func (m *Manager) tick() {
 	}
 }
 
-// domDir is the node's private directory for DOM files between the helper
-// and the upload. It is wiped at prepare, not at helper start, so a helper
-// restart never removes a DOM still being uploaded.
 func (m *Manager) domDir() string { return filepath.Join(m.cfg.StateDir, "web-browser", "dom") }
 
-// adoptDOM takes the DOM file of an ok result: it must be a regular file
-// named dom-*.html directly in the helper's TMPDIR with the reported size. It
-// is moved under a fresh name into the node's DOM directory, where the helper
-// no longer writes, and its sha256 checked there. Any failure deletes it and
-// is ErrHelper. A result that is not ok has no file.
 func (m *Manager) adoptDOM(res FetchResult) (string, error) {
 	if res.Outcome != "ok" {
 		return "", nil
@@ -980,7 +890,6 @@ func (m *Manager) adoptDOM(res FetchResult) (string, error) {
 	return dest, nil
 }
 
-// domName is the helper's DOM file name: dom-<mkstemp letters>.html.
 func domName(base string) bool {
 	core, ok := strings.CutPrefix(base, "dom-")
 	if !ok {
@@ -1005,8 +914,6 @@ func samePath(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
 }
 
-// backgroundVerify re-hashes the runtime and the browser while no helper is
-// warm. A failure drains the tier and prepares it again.
 func (m *Manager) backgroundVerify(root Root, browser Browser) {
 	err := m.d.verify(root)
 	if err == nil {
@@ -1023,7 +930,6 @@ func (m *Manager) backgroundVerify(root Root, browser Browser) {
 	}
 }
 
-// Close stops the helper and refuses further work.
 func (m *Manager) Close(ctx context.Context) error {
 	m.mu.Lock()
 	m.closed = true
@@ -1045,9 +951,6 @@ func (m *Manager) Close(ctx context.Context) error {
 	return nil
 }
 
-// markerWriter keeps only the helper's closed launch marker. Everything else
-// on stderr (driver and browser noise, which may name URLs) is dropped; at
-// most one partial line of 256 bytes is held.
 type markerWriter struct {
 	mu     sync.Mutex
 	line   []byte
@@ -1085,7 +988,6 @@ func (w *markerWriter) Marker() string {
 	return w.marker
 }
 
-// helperEnv is the helper's whole environment: an allowlist, nothing inherited.
 func (m *Manager) helperEnv(state, bearer string, browser Browser, proxy, deny string, capacity int) []string {
 	home := filepath.Join(state, "home")
 	tmp := filepath.Join(state, "tmp")
@@ -1115,12 +1017,6 @@ func (m *Manager) helperEnv(state, bearer string, browser Browser, proxy, deny s
 	return append(env, m.solverEnv()...)
 }
 
-// startHelper starts one helper and waits for it to be ready: private state,
-// a bearer, the runtime lock, a size-and-mode check of the runtime and the
-// browser, the two listeners, then the port the helper bound (its first
-// stdout line), then GET /v1/ready and /v1/capabilities every 50 ms, all
-// within 20 s. The helper binds its own port, so no other local process can
-// take a port the node chose and receive the bearer.
 func (m *Manager) startHelper(ctx context.Context) (*helper, error) {
 	m.mu.Lock()
 	root, browser, capacity := m.root, m.browser, m.capacity
@@ -1202,8 +1098,7 @@ func (m *Manager) startHelper(ctx context.Context) (*helper, error) {
 	select {
 	case port := <-ports:
 		if port <= 0 {
-			// A helper that could not start closes stdout as it exits; its
-			// launch marker is read once it has.
+
 			select {
 			case <-h.done:
 			case <-ctx.Done():
@@ -1238,12 +1133,8 @@ func (m *Manager) startHelper(ctx context.Context) (*helper, error) {
 	}
 }
 
-// helperPortPrefix starts the helper's first stdout line.
 const helperPortPrefix = "SCARLETT_WEB_HELPER_PORT="
 
-// readHelperPort reads the helper's first stdout line, at most 64 bytes, and
-// sends the loopback port it names, or 0 when the line is anything else.
-// The rest of stdout is discarded until the helper ends.
 func readHelperPort(r *os.File, ports chan<- int) {
 	defer r.Close()
 	line := make([]byte, 0, 64)
@@ -1302,16 +1193,12 @@ func (h *helper) ready(ctx context.Context, capacity int, solversMatch func([]st
 			Solvers        []string `json:"solvers"`
 		} `json:"data"`
 	}
-	// The helper names the solver providers it built; they must be the
-	// configured ones (none without a configuration).
+
 	return get("/v1/ready", &ready) && ready.Data.Status == "ready" && get("/v1/capabilities", &caps) &&
 		caps.Data.WebBrowser == 1 && caps.Data.Engine == Engine && caps.Data.BrowserVersion == PinnedVersion && caps.Data.MaxPages == capacity &&
 		caps.Data.Solvers != nil && solversMatch(caps.Data.Solvers)
 }
 
-// stopHelper ends a helper: EOF on stdin asks for a graceful stop; after 7 s
-// the whole tree is killed. Leftover descendants of a graceful stop are
-// killed too, and on macOS CfT is unregistered from LaunchServices.
 func (m *Manager) stopHelper(h *helper) {
 	if h.p != nil && !h.exited() {
 		h.tree = append(h.p.snapshot(), h.tree...)
@@ -1342,7 +1229,7 @@ func (m *Manager) cleanup(h *helper) {
 			case <-time.After(2 * time.Second):
 			}
 		}
-		// Survivors of the snapshot (Chrome leads its own process group).
+
 		h.p.kill(h.tree)
 		for deadline := time.Now().Add(3 * time.Second); alive(h.tree) && time.Now().Before(deadline); {
 			time.Sleep(100 * time.Millisecond)

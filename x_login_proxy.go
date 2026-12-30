@@ -14,10 +14,6 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// xLoginForwardProxy is a loopback-only HTTP proxy for Chromium, which does
-// not accept SOCKS5 proxy credentials. It forwards CONNECT tunnels through
-// the account's authenticated sticky SOCKS5 endpoint. The node owns its whole
-// lifetime and never writes its address or the upstream credentials to disk.
 type xLoginForwardProxy struct {
 	url    string
 	server *http.Server

@@ -9,10 +9,9 @@ import (
 
 type proc struct {
 	cmd  *exec.Cmd
-	done <-chan struct{} // closed once the helper has been reaped
+	done <-chan struct{}
 }
 
-// startProcess starts the helper in a new process group.
 func startProcess(cmd *exec.Cmd, _ uint64) (*proc, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -35,8 +34,6 @@ func (p *proc) reaped() bool {
 	}
 }
 
-// snapshot is the helper's descendant tree now (empty once it was reaped,
-// since its PID may then belong to another process).
 func (p *proc) snapshot() []procInfo {
 	if p.reaped() {
 		return nil
@@ -48,10 +45,6 @@ func (p *proc) snapshot() []procInfo {
 	return descendants(table, p.pid())
 }
 
-// kill SIGKILLs every process group and PID of the helper's tree: its live
-// descendants, plus every process of an earlier snapshot that still exists
-// with the same process group (its children are reparented once it exits;
-// the group check keeps a reused PID safe).
 func (p *proc) kill(earlier []procInfo) {
 	table, err := processTable()
 	var targets []procInfo
@@ -93,8 +86,6 @@ func (p *proc) treeBytes() (uint64, error) {
 
 func (p *proc) release() {}
 
-// alive reports whether any process of the snapshot still runs (same PID and
-// process group, not a zombie).
 func alive(tree []procInfo) bool {
 	table, err := processTable()
 	if err != nil {

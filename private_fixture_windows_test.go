@@ -54,11 +54,6 @@ func setFixtureACL(path, descriptor string) error {
 	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
 }
 
-// A Codex credential written outside the node keeps the DACL its directory
-// gives it. A non-elevated desktop's codex-cli owns the file as the user. An
-// elevated administrator on Windows Server, as on hosted runners, may create
-// it owned by BUILTIN\Administrators instead, so only the owner is reassigned.
-// The fixture stays the unprotected shape strict OpenPrivate rejects.
 func externalCredentialFixture(t *testing.T, path string) {
 	t.Helper()
 	u, err := windows.GetCurrentProcessToken().GetTokenUser()

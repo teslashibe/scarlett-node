@@ -17,10 +17,9 @@ import (
 	"time"
 
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
+	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// The actual native executable crashes after starting synthetic provider work.
-// Restart must preserve drain and reconcile uncertainty without provider replay.
 func TestWindowsActualCLICrashRecoveryDrainAndTLS(t *testing.T) {
 	binary := os.Getenv("SCARLETT_TEST_NODE_BINARY")
 	if binary == "" {
@@ -109,13 +108,21 @@ func TestWindowsActualCLICrashRecoveryDrainAndTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := filepath.Join(dir, "native state λ with spaces")
+	if err := privateFixtureMkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	redditSession := writeSyntheticRedditSession(t, dir)
+	if err := saveRedditIdentity(state, redditSession, worker.VerifiedRedditIdentity{ID: "t2_win", Username: "User-win", Stamp: worker.RedditSessionStamp(redditSession)}); err != nil {
+		t.Fatal(err)
+	}
+	prover := buildBlockingRedditProver(t, dir, provider.URL)
 	var env []string
 	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "SCARLETT_") && !strings.HasPrefix(e, "CODEX_HOME=") {
+		if !strings.HasPrefix(e, "SCARLETT_") {
 			env = append(env, e)
 		}
 	}
-	env = append(env, "SCARLETT_EXECUTOR=gateway", "SCARLETT_GATEWAY="+provider.URL, "SCARLETT_COORDINATOR="+server.URL, "SCARLETT_COORDINATOR_CA_FILE="+ca, "SCARLETT_STATE_DIR="+state, "SCARLETT_PROFILE=standard", "SCARLETT_CREDENTIAL="+credential, "SCARLETT_NODE_ID=synthetic-node")
+	env = append(env, "SCARLETT_EXECUTOR=services", "SCARLETT_SERVICES=reddit_read", "SCARLETT_VERIFIER=127.0.0.1:17047", "SCARLETT_REDDIT_SESSION="+redditSession, "SCARLETT_PROVER="+prover, "SCARLETT_LOCAL_FIXTURE=1", "SCARLETT_COORDINATOR="+server.URL, "SCARLETT_COORDINATOR_CA_FILE="+ca, "SCARLETT_STATE_DIR="+state, "SCARLETT_PROFILE=standard", "SCARLETT_CREDENTIAL="+credential, "SCARLETT_NODE_ID=synthetic-node")
 	start := func() *exec.Cmd {
 		cmd := exec.Command(binary, "run")
 		cmd.Env = env

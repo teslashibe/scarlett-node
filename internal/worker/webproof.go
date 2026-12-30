@@ -23,15 +23,11 @@ import (
 
 var netResolver = net.DefaultResolver
 
-// webHopInput is the stdin of `scarlett-prover relay-web` for one hop. The
-// helper always receives the checked target IP. In hostname mode only the
-// checked gateway IP is dialed and the canonical hop URL supplies CONNECT.
 type webHopInput struct {
 	Verifier         string `json:"verifier"`
 	VerifierCA       string `json:"verifier_ca_file,omitempty"`
 	PlaintextFixture bool   `json:"plaintext_fixture,omitempty"`
-	// Token is empty only before the accept, with Predial (one-shot) or on
-	// the daemon: the helper then waits for it.
+
 	Token         string          `json:"token,omitempty"`
 	Predial       bool            `json:"predial,omitempty"`
 	Hop           int             `json:"hop"`
@@ -42,19 +38,15 @@ type webHopInput struct {
 	ProxyHostname bool            `json:"proxy_hostname,omitempty"`
 	Payload       json.RawMessage `json:"payload"`
 	TimeoutMS     int64           `json:"timeout_ms"`
-	// NodeHeaders is present exactly for web-browser-v1 jobs.
+
 	NodeHeaders *webNodeHeaders `json:"node_headers,omitempty"`
 }
 
-// webNodeHeaders are the request header values a browser job's re-fetch hop
-// supplies: the browser's pinned User-Agent and, when any clearance cookie
-// matches the hop, a Cookie value. They go to the helper's stdin only.
 type webNodeHeaders struct {
 	UserAgent string `json:"user_agent"`
 	Cookie    string `json:"cookie,omitempty"`
 }
 
-// String and GoString keep the cookie out of any formatted output.
 func (webNodeHeaders) String() string   { return "web node headers [redacted]" }
 func (webNodeHeaders) GoString() string { return "worker.webNodeHeaders{}" }
 
@@ -64,8 +56,6 @@ type webProxyInput struct {
 	Authorization string `json:"authorization,omitempty"`
 }
 
-// setWebProxy is shared by pre-dial, regular hops, redirects and browser
-// re-fetches. Do not fall back to a direct connection on gateway failure.
 func (w Web) setWebProxy(ctx context.Context, in *webHopInput) bool {
 	p := w.Config.WebEgressProxy
 	if p == nil {
@@ -98,30 +88,17 @@ func (w Web) setWebProxy(ctx context.Context, in *webHopInput) bool {
 	return true
 }
 
-// The helper's one stderr classification line on failure. Anything else is a
-// failed fetch.
 const webErrorPrefix = "SCARLETT_WEB_ERROR="
 
-// webHelperGrace is how long past a hop's timeout_ms the node waits for its
-// helper: the daemon answers within a second of it whatever happens to the
-// hop, so a daemon that has not answered by then is broken.
 const webHelperGrace = 3 * time.Second
 
-// errWebHelperOverran is the cause of a hop context that ran out on its own
-// (not because the job's context ended).
 var errWebHelperOverran = errors.New("web helper overran its hop time")
 
-// Bounds on what a helper may print. A summary carries counters and the next
-// URL only, never page content.
 const (
 	maxWebStdout = 64 << 10
 	maxWebStderr = 16 << 10
 )
 
-// prove runs one relay session to addr and reads its summary: on the
-// helper hop 0 started before the accept (E1), else on the web daemon, else
-// as a one-shot relay-web helper. One proof observation covers the hop
-// whichever way it runs, begun before its token can go out.
 func (w Web) prove(ctx context.Context, plan webPlan, token string, hop int, url string, addr netip.Addr, headers *webNodeHeaders) webHopOutcome {
 	c := w.Config
 	deadline, ok := ctx.Deadline()
@@ -141,9 +118,7 @@ func (w Web) prove(ctx context.Context, plan webPlan, token string, hop int, url
 	if err != nil {
 		return webHopOutcome{code: "prover_error"}
 	}
-	// The helper bounds itself by timeout_ms; the grace lets it say why
-	// before it is killed, or the daemon answer. The job deadline still caps
-	// both. Only this context's own expiry says the helper overran.
+
 	hopCtx, cancel := context.WithTimeoutCause(ctx, budget+webHelperGrace, errWebHelperOverran)
 	defer cancel()
 	observe, err := beginProofObservation(ctx)
@@ -158,11 +133,6 @@ func (w Web) prove(ctx context.Context, plan webPlan, token string, hop int, url
 	return result.outcome(ctx, hopCtx, exchange, hop, url, plan.MaxRedirects)
 }
 
-// runHelper runs the hop's helper the fastest way available. A pre-dialed
-// helper that cannot take this hop, or a daemon that died before it
-// announced the token, sent nothing; the hop then runs the next way.
-// Every hop counts busy for the warm pool's size once: a pre-dialed hop 0
-// keeps the mark its pre-dial took, any other hop takes its own.
 func (w Web) runHelper(ctx, hopCtx context.Context, in webHopInput, input []byte) webHelperResult {
 	if p := takeWebPredial(ctx, in); p != nil {
 		if result, ok := p.finish(hopCtx, in.Token); ok {
@@ -180,15 +150,13 @@ func (w Web) runHelper(ctx, hopCtx context.Context, in webHopInput, input []byte
 	return runRelayWeb(hopCtx, w.Config.Prover, input)
 }
 
-// webHelperResult is how a hop's helper ended: a one-shot process's output,
-// or the daemon's reply.
 type webHelperResult struct {
 	stdout  []byte
 	dropped bool
 	stderr  string
-	// err is set when the helper failed or never ran.
+
 	err error
-	// fromDaemon: class, cause and diagnostics come from its error reply.
+
 	fromDaemon  bool
 	class       string
 	cause       string
@@ -202,9 +170,6 @@ func (r webHelperResult) summary() []byte {
 	return r.stdout
 }
 
-// outcome classifies the result: caught verifier misuse halts relay
-// node-wide first, and an unopened session counts toward a relay rest, as
-// for X.
 func (r webHelperResult) outcome(ctx, hopCtx context.Context, exchange, hop int, url string, maxRedirects int) webHopOutcome {
 	if r.fromDaemon {
 		if r.err != nil {
@@ -229,7 +194,6 @@ func (r webHelperResult) outcome(ctx, hopCtx context.Context, exchange, hop int,
 	return outcome
 }
 
-// runRelayWeb runs a one-shot `relay-web` with its whole input.
 func runRelayWeb(hopCtx context.Context, prover string, input []byte) webHelperResult {
 	cmd := exec.CommandContext(hopCtx, prover, "relay-web")
 	cmd.Stdin = bytes.NewReader(input)
@@ -240,9 +204,6 @@ func runRelayWeb(hopCtx context.Context, prover string, input []byte) webHelperR
 	return webHelperResult{stdout: stdout.Bytes(), dropped: stdout.dropped, stderr: stderr.String(), err: err}
 }
 
-// webHelperFailure classifies a failed helper run. Caught verifier misuse
-// halts relay node-wide first, as for X: the request is already out, and the
-// node must not be used that way again.
 func webHelperFailure(ctx, hopCtx context.Context, err error, stderr string) string {
 	if code, ok := webRelayVerdict(stderr); ok {
 		return code
@@ -252,18 +213,12 @@ func webHelperFailure(ctx, hopCtx context.Context, err error, stderr string) str
 	}
 	var exit *exec.ExitError
 	if hopCtx.Err() == nil && !errors.As(err, &exit) {
-		// The helper never ran.
+
 		return "prover_error"
 	}
 	return webFailureCode(ctx, "", webErrorClass(stderr))
 }
 
-// webRelayVerdict reads what the helper said about the verifier's handling
-// of the request record. Misuse halts relay node-wide. A session that ended
-// before the verifier opened the record counts toward a relay rest and is
-// execution_uncertain: the coordinator builds the page from the verifier's
-// receipt when that holds it, and otherwise fails the job as the node's,
-// for the buyer to retry.
 func webRelayVerdict(cause string) (string, bool) {
 	switch misuse, unopened := relayVerdict(cause); {
 	case misuse:
@@ -276,8 +231,6 @@ func webRelayVerdict(cause string) (string, bool) {
 	return "", false
 }
 
-// webFailureCode maps a helper's failure class to the hop's code; a cause
-// carrying the relay misuse or unopened text is read first.
 func webFailureCode(ctx context.Context, cause, class string) string {
 	if code, ok := webRelayVerdict(cause); ok {
 		return code
@@ -291,7 +244,7 @@ func webFailureCode(ctx context.Context, cause, class string) string {
 	case "proxy_failed":
 		return "web_proxy_failed"
 	case "verifier_busy":
-		// Repeated by hop within its budget; never a job code.
+
 		return "verifier_busy"
 	case "page_too_large":
 		return "page_too_large"
@@ -299,12 +252,6 @@ func webFailureCode(ctx context.Context, cause, class string) string {
 	return "web_fetch_failed"
 }
 
-// WebPredial is hop 0 of a relay web offer whose helper starts before the
-// node accepts it (design E1): it dials the verifier, or takes a warm
-// connection on the daemon, while the accept is in flight, and gets the
-// token only at hop 0, after the accepted lease passed the web worker's
-// own checks. Until then nothing is sent but the connection's TCP, TLS and
-// PING, and nothing reaches the target. Every method is nil-safe.
 type WebPredial struct {
 	job, attempt, fence string
 	started             chan struct{}
@@ -317,22 +264,14 @@ type WebPredial struct {
 	used bool
 }
 
-// predialRun is the helper of a pre-dialed hop: on the daemon, or a
-// one-shot relay-web.
 type predialRun interface {
-	// finish sends the token and returns the hop's result; ok is false when
-	// the helper had gone before the token was sent.
 	finish(hopCtx context.Context, token string) (webHelperResult, bool)
-	// cancel ends it unsent.
+
 	cancel()
 }
 
 type webPredialKey struct{}
 
-// StartPredial starts hop 0 of a relay web offer before the node accepts
-// it: nil unless this node serves the offer as a relay page. It resolves
-// and checks the target as hop 0 will, then starts the helper without a
-// token.
 func (w Web) StartPredial(ctx context.Context, l coordinator.Lease) *WebPredial {
 	c := w.Config
 	if c.Executor != config.ExecutorServices || !c.Enabled("web") || l.ServiceType != "web" || !l.AcceptanceRequired || l.VerifierToken != "" || l.WebRequest == nil || l.WebRequest.Mode != "" || RelayPaused() {
@@ -394,7 +333,7 @@ func (p *WebPredial) start(ctx context.Context, w Web, plan webPlan, deadline ti
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.used {
-		// Cancelled while it started.
+
 		if run != nil {
 			run.cancel()
 		}
@@ -403,8 +342,6 @@ func (p *WebPredial) start(ctx context.Context, w Web, plan webPlan, deadline ti
 	p.in, p.run = in, run
 }
 
-// Accepted hands the accepted lease's hop 0 to the predial; the web worker
-// finds it in the returned context. A lease that is not the offer's ends it.
 func (p *WebPredial) Accepted(ctx context.Context, l coordinator.Lease) context.Context {
 	if p == nil {
 		return ctx
@@ -416,8 +353,6 @@ func (p *WebPredial) Accepted(ctx context.Context, l coordinator.Lease) context.
 	return context.WithValue(ctx, webPredialKey{}, p)
 }
 
-// Cancel ends a predial no hop took, such as one whose accept failed: its
-// helper sends no token and reaches no target. Idempotent.
 func (p *WebPredial) Cancel() {
 	if p == nil {
 		return
@@ -437,9 +372,6 @@ func (p *WebPredial) Cancel() {
 	time.AfterFunc(5*time.Second, p.stop)
 }
 
-// takeWebPredial returns the predial for this hop, once: hop 0 of the
-// accepted lease, to the address it checked, with no node headers. One
-// started for anything else is ended unsent.
 func takeWebPredial(ctx context.Context, in webHopInput) *WebPredial {
 	p, _ := ctx.Value(webPredialKey{}).(*WebPredial)
 	if p == nil {
@@ -467,7 +399,6 @@ func takeWebPredial(ctx context.Context, in webHopInput) *WebPredial {
 	return p
 }
 
-// sameHop: the started hop is this one in all but its token and budget.
 func sameHop(started, hop webHopInput) bool {
 	started.Token, started.TimeoutMS, hop.TimeoutMS = hop.Token, 0, 0
 	a, errA := json.Marshal(started)
@@ -475,10 +406,9 @@ func sameHop(started, hop webHopInput) bool {
 	return errA == nil && errB == nil && bytes.Equal(a, b)
 }
 
-// finish sends the token and returns the hop's result.
 func (p *WebPredial) finish(hopCtx context.Context, token string) (webHelperResult, bool) {
 	defer p.idle()
-	// The helper has ended by now; this ends what is left of its context.
+
 	defer p.stop()
 	return p.run.finish(hopCtx, token)
 }
@@ -490,7 +420,7 @@ type daemonPredial struct {
 
 func (r *daemonPredial) finish(hopCtx context.Context, token string) (webHelperResult, bool) {
 	if r.d.token(r.h, token) != nil {
-		// Never sent: the hop runs another way.
+
 		r.d.forget(r.h.id)
 		return webHelperResult{}, false
 	}
@@ -501,8 +431,6 @@ func (r *daemonPredial) cancel() {
 	r.d.cancel(r.h)
 }
 
-// oneShotPredial is a `relay-web` started with `"predial": true`: it dials
-// the verifier and reads the token from its next stdin line.
 type oneShotPredial struct {
 	stdin  io.WriteCloser
 	exited chan struct{}
@@ -543,7 +471,7 @@ func startOneShotPredial(ctx context.Context, prover string, in webHopInput) *on
 func (o *oneShotPredial) finish(hopCtx context.Context, token string) (webHelperResult, bool) {
 	select {
 	case <-o.exited:
-		// It ended before its token: nothing was sent.
+
 		return webHelperResult{}, false
 	default:
 	}
@@ -564,7 +492,6 @@ func (o *oneShotPredial) finish(hopCtx context.Context, token string) (webHelper
 	return webHelperResult{stdout: o.stdout.Bytes(), dropped: o.stdout.dropped, stderr: o.stderr.String(), err: o.err}, true
 }
 
-// cancel closes stdin: the helper ends unsent, and is killed if it lingers.
 func (o *oneShotPredial) cancel() {
 	o.stdin.Close()
 	go func() {
@@ -581,7 +508,7 @@ func webErrorClass(stderr string) string {
 	for _, line := range strings.Split(stderr, "\n") {
 		if value, ok := strings.CutPrefix(strings.TrimSpace(line), webErrorPrefix); ok {
 			if class != "" {
-				return "" // More than one classification is no classification.
+				return ""
 			}
 			class = value
 		}
@@ -589,9 +516,6 @@ func webErrorClass(stderr string) string {
 	return class
 }
 
-// parseWebSummary reads the helper's one success line: the hop it proved, the
-// verified status, and whether the verifier authorized a next hop. Unique keys
-// and integer numbers only, as for every proof summary.
 func parseWebSummary(raw []byte, truncated bool, hop int, url string, maxRedirects int) (webHopOutcome, error) {
 	if truncated {
 		return webHopOutcome{}, errWebSummary
@@ -605,7 +529,7 @@ func parseWebSummary(raw []byte, truncated bool, hop int, url string, maxRedirec
 	}
 	status, err := strconv.Atoi(string(jsonNumber(v["status_code"])))
 	final, isBool := v["final"].(bool)
-	// The verifier records any final (non-1xx) three-digit status, such as 999.
+
 	if err != nil || status < 200 || status > 999 || !isBool {
 		return webHopOutcome{}, errWebSummary
 	}

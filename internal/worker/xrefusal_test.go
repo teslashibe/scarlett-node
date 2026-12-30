@@ -11,9 +11,6 @@ import (
 	x "github.com/teslashibe/x-go"
 )
 
-// X's answers as the production verifier recorded them on Dec 3-4, 2026: the
-// search gate a suspended account gets now and then instead of its usual 404,
-// and a locked account's answer to a search.
 const (
 	xSuspendedSearchBody  = `{"data":{"search_by_raw_query":{"search_timeline":{}}},"errors":[{"extensions":{"kind":"Validation","name":"InvalidArgument","source":"Client"},"kind":"Validation","locations":[{"column":7,"line":4}],"message":"InvalidArgument: ProductDisabled: Closed gate stopped execution of the pipeline (LatestTabSrpDenySuspendedUsers)","name":"InvalidArgument","path":["search_by_raw_query","search_timeline","timeline"],"source":"Client"}]}`
 	xAccountSuspendedBody = `{"errors":[{"code":64,"message":"Your account is suspended and is not permitted to access this feature."}]}`
@@ -49,8 +46,6 @@ func TestXVerdictFromAnswers(t *testing.T) {
 	}
 }
 
-// Tapping an answer never changes what x-go reads, and a large answer is
-// never taken for a refusal.
 func TestXAnswerTapLeavesTheAnswerWhole(t *testing.T) {
 	for _, body := range []string{"", xLockedBody, strings.Repeat("x", xRefusalPeek), `{"errors":[{"code":326}],"pad":"` + strings.Repeat("x", 2*xRefusalPeek) + `"}`} {
 		resp := xResponse(nil, 200, body)
@@ -107,7 +102,7 @@ func TestXSearchNotFoundBacksOffAndDataEndsIt(t *testing.T) {
 				t.Fatal("a search rest held", op)
 			}
 		}
-		// The next rest starts once this one is over.
+
 		now = until
 	}
 	clients.noteXSearchServed("12")
@@ -131,7 +126,7 @@ func TestXSuspendedAndLockedRests(t *testing.T) {
 	if got := clients.NextEligibility("12", "post", now); got.After(now) {
 		t.Fatal("suspended gate held post reads")
 	}
-	// Once X has said suspended, the next 404s rest search for the longest time.
+
 	later := now.Add(xSearchRestMax)
 	for i := 0; i < xSearchMisses; i++ {
 		clients.noteXVerdict("12", xVerdictSearchNotFound, later)
@@ -154,9 +149,6 @@ func TestXSuspendedAndLockedRests(t *testing.T) {
 	}
 }
 
-// End to end on a job: a search X answers with 404 fails as before, and the
-// third in a row rests the identity's search, keeps its other reads and logs
-// one line that names the local account and no secret.
 func TestXSearchJobsRestSearchAfterRepeated404s(t *testing.T) {
 	c, l, _ := xFixture(t, coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: 1})
 	c.LocalAccountID = "agent1"
@@ -188,8 +180,7 @@ func TestXSearchJobsRestSearchAfterRepeated404s(t *testing.T) {
 			t.Fatalf("secret in log: %q", out)
 		}
 	}
-	// A search X answers with data ends the backoff: three more 404s rest
-	// search for the first rest's length again.
+
 	clients.mu.Lock()
 	clients.identities["12"].refusal.search = time.Time{}
 	clients.mu.Unlock()
@@ -205,7 +196,6 @@ func TestXSearchJobsRestSearchAfterRepeated404s(t *testing.T) {
 	}
 }
 
-// A locked account's answer rests every read on that identity.
 func TestXLockedAnswerRestsEveryRead(t *testing.T) {
 	c, l, clients, fake := xWarmFixture(t, "fixture")
 	var log strings.Builder
@@ -224,8 +214,6 @@ func TestXLockedAnswerRestsEveryRead(t *testing.T) {
 	}
 }
 
-// End to end on a 1-page search: X's LatestTabSrpDenySuspendedUsers gate body
-// fails rather than succeeding as an empty page, and rests search for 6h.
 func TestXOnePageSuspendedGateFailsAndRestsSearch(t *testing.T) {
 	c, l, _ := xFixture(t, coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: 1})
 	c.LocalAccountID = "agent1"
@@ -252,9 +240,6 @@ func TestXOnePageSuspendedGateFailsAndRestsSearch(t *testing.T) {
 	}
 }
 
-// End to end on a job: X's HTTP 403 code 64 account-suspended response rests
-// every read on that identity for 6h and does not fabricate a response_decode
-// span in diagnostics.
 func TestXCode64SuspendedRestsEveryReadWithoutResponseDecodeSpan(t *testing.T) {
 	c, l, _ := xFixture(t, coordinator.XRequest{Operation: "search", Query: "bitcoin", Count: 20, Pages: 1})
 	c.LocalAccountID = "agent1"

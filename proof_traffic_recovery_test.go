@@ -20,13 +20,16 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/attempts"
 	"github.com/teslashibe/scarlett-node/internal/config"
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
+	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
 func TestProofTrafficRecoveryOnlyRepostsOriginalReport(t *testing.T) {
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
 	l := communityOffer(t)
-	dir := t.TempDir()
+	dir := privateTestDir(t)
 	marker, prover := filepath.Join(dir, "calls"), filepath.Join(dir, "synthetic-prover")
-	script := "#!/bin/sh\nprintf 'called\\n' >> '" + marker + "'\nprintf '{\"status\":\"proof_sent\",\"verifier_sent_bytes\":19,\"verifier_received_bytes\":31,\"verifier_transport_layer\":\"tcp_payload\"}\\n'\n"
+	script := "#!/bin/sh\nprintf 'called\\n' >> '" + marker + "'\nprintf '{\"status\":\"proof_sent\",\"response\":\"" + syntheticRedditHTTPResponseBase64() + "\",\"verifier_sent_bytes\":19,\"verifier_received_bytes\":31,\"verifier_transport_layer\":\"tcp_payload\"}\\n'\n"
 	if err := os.WriteFile(prover, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -58,15 +61,9 @@ func TestProofTrafficRecoveryOnlyRepostsOriginalReport(t *testing.T) {
 	defer s.Close()
 	client := coordinator.New(s.URL, "synthetic-credential")
 	client.HTTP = s.Client()
-	home := filepath.Join(dir, "codex")
-	if err := privateFixtureMkdir(home, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := writePrivateFixture(filepath.Join(home, "auth.json"), freshSyntheticCodexAuth(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	cfg := config.Config{CodexHome: home, LocalAccountID: "synthetic-account", Executor: config.ExecutorServices, Services: []string{"codex"}, Profile: l.Profile, Verifier: "synthetic.invalid:7047", Prover: prover, MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second}
-	if _, err := submitLease(context.Background(), client, cfg, l, nil, j); err == nil {
+	session := writeSyntheticRedditSession(t, dir)
+	cfg := config.Config{RedditSession: session, LocalAccountID: "synthetic-account", Executor: config.ExecutorServices, Services: []string{"reddit_read"}, Profile: l.Profile, Verifier: "synthetic.invalid:7047", Prover: prover, MaxInputBytes: 1024, InferenceTimeout: 3 * time.Second}
+	if _, err := submitLease(context.Background(), client, cfg, l, j); err == nil {
 		t.Fatal("lost report was acknowledged")
 	}
 	pending, err := j.Pending()

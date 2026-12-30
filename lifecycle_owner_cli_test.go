@@ -18,7 +18,33 @@ import (
 	"time"
 
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
+	"github.com/teslashibe/scarlett-node/internal/worker"
 )
+
+func buildBlockingRedditProver(t *testing.T, dir, providerURL string) string {
+	t.Helper()
+	src := filepath.Join(dir, "blocking_prover.go")
+	resp := syntheticRedditHTTPResponseBase64()
+	program := `package main
+import ("fmt"; "io"; "net/http"; "os")
+func main() {
+	io.ReadAll(os.Stdin)
+	r, err := http.Get("` + providerURL + `")
+	if err != nil { os.Exit(1) }
+	io.Copy(io.Discard, r.Body)
+	r.Body.Close()
+	fmt.Printf("{\"status\":\"proof_sent\",\"response\":%q}\n", "` + resp + `")
+}
+`
+	if err := os.WriteFile(src, []byte(program), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outPath := fixtureHelperPath(dir)
+	if out, err := exec.Command("go", "build", "-o", outPath, src).CombinedOutput(); err != nil {
+		t.Fatalf("build blocking prover: %v %s", err, out)
+	}
+	return outPath
+}
 
 func TestActualDesktopOwnerDrainFinishesAcceptedWorkAndSurvivesRestart(t *testing.T) {
 	testActualCLIDrain(t, true)
@@ -86,10 +112,10 @@ func testActualCLIDrain(t *testing.T, owned bool) {
 			} else {
 				io.WriteString(w, `{"leases":[]}`)
 			}
-		case "/api/node/v1/jobs/synthetic/result":
-			var result coordinator.Result
-			if json.NewDecoder(r.Body).Decode(&result) != nil || result.Output != "synthetic answer" {
-				t.Error("accepted work lost result")
+		case "/api/node/v1/jobs/synthetic/proven":
+			var proven coordinator.Proven
+			if json.NewDecoder(r.Body).Decode(&proven) != nil || proven.Attempt != lease.Attempt || proven.Fence != lease.Fence {
+				t.Error("accepted work lost proven report")
 				w.WriteHeader(400)
 				return
 			}
@@ -104,19 +130,27 @@ func testActualCLIDrain(t *testing.T, owned bool) {
 		}
 	}))
 	defer server.Close()
-	dir := t.TempDir()
+	dir := privateTestDir(t)
 	ca := filepath.Join(dir, "ca.pem")
 	if e := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); e != nil {
 		t.Fatal(e)
 	}
 	state := filepath.Join(dir, "state")
+	if e := privateFixtureMkdir(state, 0700); e != nil {
+		t.Fatal(e)
+	}
+	redditSession := writeSyntheticRedditSession(t, dir)
+	if e := saveRedditIdentity(state, redditSession, worker.VerifiedRedditIdentity{ID: "t2_cli", Username: "User-cli", Stamp: worker.RedditSessionStamp(redditSession)}); e != nil {
+		t.Fatal(e)
+	}
+	prover := buildBlockingRedditProver(t, dir, provider.URL)
 	var env []string
 	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "SCARLETT_") && !strings.HasPrefix(e, "CODEX_HOME=") {
+		if !strings.HasPrefix(e, "SCARLETT_") {
 			env = append(env, e)
 		}
 	}
-	env = append(env, "SCARLETT_EXECUTOR=gateway", "SCARLETT_GATEWAY="+provider.URL, "SCARLETT_COORDINATOR="+server.URL, "SCARLETT_COORDINATOR_CA_FILE="+ca, "SCARLETT_STATE_DIR="+state, "SCARLETT_PROFILE=standard", "SCARLETT_CREDENTIAL="+credential, "SCARLETT_NODE_ID=synthetic-node")
+	env = append(env, "SCARLETT_EXECUTOR=services", "SCARLETT_SERVICES=reddit_read", "SCARLETT_VERIFIER=127.0.0.1:17047", "SCARLETT_REDDIT_SESSION="+redditSession, "SCARLETT_PROVER="+prover, "SCARLETT_LOCAL_FIXTURE=1", "SCARLETT_COORDINATOR="+server.URL, "SCARLETT_COORDINATOR_CA_FILE="+ca, "SCARLETT_STATE_DIR="+state, "SCARLETT_PROFILE=standard", "SCARLETT_CREDENTIAL="+credential, "SCARLETT_NODE_ID=synthetic-node")
 	owners := map[*exec.Cmd]io.WriteCloser{}
 	run := func() *exec.Cmd {
 		cmd := exec.Command(binary, "run")
@@ -215,7 +249,7 @@ func testActualCLIDrain(t *testing.T, owned bool) {
 	if out := command("status"); !bytes.Contains(out, []byte(`"state":"stopped"`)) || !bytes.Contains(out, []byte(`"unresolved_attempts":0`)) {
 		t.Fatal("stopped snapshot lost acknowledgement")
 	}
-	// A new process must keep the persisted drain; resume requires a local command.
+
 	select {
 	case <-drained:
 	default:

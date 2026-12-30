@@ -17,8 +17,6 @@ import (
 //go:embed reddit.cjs
 var redditScript string
 
-// RedditBrowser has a private pipe to the verified Node runtime. Only this
-// process sees the reply. A webview never receives browser session data.
 type RedditBrowser struct {
 	in      io.WriteCloser
 	out     *bufio.Scanner
@@ -33,7 +31,7 @@ func StartReddit(ctx context.Context, c Config, endpoint string) (*RedditBrowser
 	if err != nil || u.Scheme != "http" || u.Host == "" || u.Port() == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return nil, ErrUnavailable
 	}
-	// SOCKS5 is converted by the node into a temporary loopback HTTP bridge.
+
 	if u.Hostname() != "p.webshare.io" && u.Hostname() != "127.0.0.1" && !(u.Hostname() == "gate.decodo.com" && u.Port() == "7000") {
 		return nil, ErrUnavailable
 	}
@@ -53,7 +51,7 @@ func StartReddit(ctx context.Context, c Config, endpoint string) (*RedditBrowser
 	if info, e := os.Stat(browser); e != nil || !info.Mode().IsRegular() || !filepath.IsAbs(browser) {
 		return nil, ErrUnavailable
 	}
-	// Only embedded, non-secret code in argv. Browser and proxy settings are on stdin.
+
 	cmd := exec.Command(filepath.Join(root, nodeName()), "-e", redditScript)
 	cmd.Dir = filepath.Join(root, "social-login")
 	cmd.Env = []string{"NODE_ENV=production"}
@@ -102,7 +100,6 @@ func StartReddit(ctx context.Context, c Config, endpoint string) (*RedditBrowser
 	return nil, ErrUnavailable
 }
 
-// Finish is called only after the user explicitly confirms sign-in.
 func (b *RedditBrowser) Finish() (map[string]string, error) {
 	if _, err := io.WriteString(b.in, "{\"action\":\"finish\"}\n"); err != nil || !b.out.Scan() {
 		return nil, ErrUnavailable

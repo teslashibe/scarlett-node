@@ -7,8 +7,6 @@ import (
 	"testing"
 )
 
-// The vector was produced by the pinned @tauri-apps/cli 2.12.1:
-// `tauri signer generate` then `tauri signer sign --app-version 0.1.13`.
 func TestTauriSignerVectorVerifies(t *testing.T) {
 	data, _ := os.ReadFile("testdata/tauri-vector.bin")
 	sig, _ := os.ReadFile("testdata/tauri-vector.bin.sig")
@@ -29,7 +27,7 @@ func TestTauriSignerVectorVerifies(t *testing.T) {
 	if err = s.Verify([]PublicKey{key}, h.Sum(nil), "Scarlett-Node-0.1.13-darwin-arm64.dmg", "0.1.13"); err != nil {
 		t.Fatal(err)
 	}
-	// The same signature cannot vouch for another file name or version.
+
 	for _, c := range [][2]string{{"Scarlett-Node-0.1.13-darwin-amd64.dmg", "0.1.13"}, {"Scarlett-Node-0.1.13-darwin-arm64.dmg", "0.1.14"}} {
 		if s.Verify([]PublicKey{key}, h.Sum(nil), c[0], c[1]) == nil {
 			t.Fatalf("signature accepted for %v", c)
@@ -47,7 +45,7 @@ func TestTauriSignerVectorVerifies(t *testing.T) {
 	if s.Verify(nil, h.Sum(nil), "Scarlett-Node-0.1.13-darwin-arm64.dmg", "0.1.13") == nil {
 		t.Fatal("no trusted keys accepted a signature")
 	}
-	// The bare key line parses to the same key.
+
 	raw, _ := base64.StdEncoding.DecodeString(string(pub))
 	line := strings.Split(string(raw), "\n")[1]
 	if k2, err := ParsePublicKey(line); err != nil || k2.ID != key.ID || !k2.Key.Equal(key.Key) {
@@ -65,7 +63,7 @@ func TestSignatureRejectsForgedCommentsAndLegacyFormat(t *testing.T) {
 	if err != nil || s.Verify([]PublicKey{k.pub}, h.Sum(nil), "a.tar.gz", "1.0.0") != nil {
 		t.Fatal("valid signature refused", err)
 	}
-	// Replace the trusted comment without re-signing it.
+
 	raw, _ := base64.StdEncoding.DecodeString(good)
 	forged := strings.Replace(string(raw), "version:1.0.0", "version:9.0.0", 1)
 	s, err = ParseSignature(base64.StdEncoding.EncodeToString([]byte(forged)))
@@ -74,7 +72,7 @@ func TestSignatureRejectsForgedCommentsAndLegacyFormat(t *testing.T) {
 	}
 	lines := strings.Split(string(raw), "\n")
 	box, _ := base64.StdEncoding.DecodeString(lines[1])
-	box[1] = 'd' // "Ed": a legacy signature over the whole file, not its BLAKE2b hash
+	box[1] = 'd'
 	lines[1] = base64.StdEncoding.EncodeToString(box)
 	if _, err = ParseSignature(base64.StdEncoding.EncodeToString([]byte(strings.Join(lines, "\n")))); err == nil {
 		t.Fatal("non-prehashed signature accepted")

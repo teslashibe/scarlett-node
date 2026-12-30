@@ -23,8 +23,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/process"
 )
 
-// Desktop helpers have no coordinator calls except explicit run. The renderer
-// cannot supply their binary paths; its native bridge selects bundled sidecars.
 func desktopCommand(args []string, owner io.Reader, out io.Writer) error {
 	if len(args) == 1 && args[0] == "connections" {
 		return desktopConnections(owner, out)
@@ -58,10 +56,7 @@ func desktopCommand(args []string, owner io.Reader, out io.Writer) error {
 		}
 		return json.NewEncoder(out).Encode(map[string]bool{"ok": true})
 	}
-	// Exclusive reservation for a new app-owned profile. A Windows directory
-	// created without a security descriptor only inherits ACEs and can never pass
-	// CheckDir, so the protected ACL must be applied by the create itself. An
-	// existing entry is a taken name for the caller to skip, never an error.
+
 	if len(args) == 2 && args[0] == "private-dir-new" {
 		if !filepath.IsAbs(args[1]) || filepath.Clean(args[1]) != args[1] {
 			return errors.New("invalid private directory")
@@ -79,8 +74,7 @@ func desktopCommand(args []string, owner io.Reader, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		// This protected local stdout is consumed only by the native bridge.
-		// Never print it in logs, telemetry, arguments or error messages.
+
 		return json.NewEncoder(out).Encode(map[string]string{"key": key})
 	}
 	if len(args) == 1 && args[0] == "run" {

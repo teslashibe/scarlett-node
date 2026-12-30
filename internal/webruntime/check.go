@@ -12,12 +12,10 @@ import (
 	"time"
 )
 
-// CheckOptions are `scarlett-node web-runtime check` inputs.
 type CheckOptions struct {
 	ResourceDir string
 	StateDir    string
-	// WithBrowser also downloads (or reuses) the pinned browser and runs one
-	// launch-and-close probe. Bundle checks leave it off.
+
 	WithBrowser bool
 }
 
@@ -25,10 +23,6 @@ type denyAll struct{}
 
 func (denyAll) Allowed(context.Context, netip.Addr) bool { return false }
 
-// Check proves a packaged runtime works on this host: extraction and full
-// verification, the helper's --self-check (imports and the exact option set)
-// and the Playwright driver on the x-login runtime's Node; with WithBrowser,
-// the pinned browser and a launch-and-close probe.
 func Check(ctx context.Context, opts CheckOptions) error {
 	cfg := Config{ResourceDir: opts.ResourceDir, StateDir: opts.StateDir, Guard: denyAll{}, Capacity: 1}.withDefaults()
 	root, err := Ensure(cfg)

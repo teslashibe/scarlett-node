@@ -7,8 +7,6 @@ import (
 	"syscall"
 )
 
-// detach starts a fixture child in its own process group, as Playwright
-// starts Chrome.
 func detach(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
 
 func processGone(pid int) bool {

@@ -2,7 +2,6 @@ package webruntime
 
 import "golang.org/x/sys/windows"
 
-// freeBytes is the space available to this user on the volume holding dir.
 func freeBytes(dir string) (uint64, error) {
 	name, err := windows.UTF16PtrFromString(dir)
 	if err != nil {

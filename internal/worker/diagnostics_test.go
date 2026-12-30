@@ -18,7 +18,7 @@ import (
 
 func workerDiagnosticAttempt(operation string, pages int) (*diagnostics.Store, *diagnostics.Attempt, context.Context) {
 	store := diagnostics.New("")
-	attempt := store.Begin(diagnostics.Metadata{ID: "synthetic-diagnostic-attempt", Operation: operation, Pages: pages, ProofMode: "mpc"})
+	attempt := store.Begin(diagnostics.Metadata{ID: "synthetic-diagnostic-attempt", Operation: operation, Pages: pages, ProofMode: "relay"})
 	return store, attempt, attempt.Context(context.Background())
 }
 

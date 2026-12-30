@@ -11,9 +11,6 @@ import (
 	"path/filepath"
 )
 
-// A rehearsal build (go build -tags rehearsal: PR CI and local end-to-end
-// tests only, never a release) replaces every pin with a throwaway trust file
-// named by SCARLETT_UPDATER_REHEARSAL_TRUST while SCARLETT_SIGNING_REHEARSAL=1.
 func rehearsalTrust() (Trust, bool, error) {
 	if os.Getenv("SCARLETT_SIGNING_REHEARSAL") != "1" {
 		return Trust{}, false, nil

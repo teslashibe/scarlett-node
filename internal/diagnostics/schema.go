@@ -1,5 +1,3 @@
-// Package diagnostics records optional, private operational timings. None of
-// these observations are proof, billing, or recovery evidence.
 package diagnostics
 
 import (
@@ -8,16 +6,11 @@ import (
 	"time"
 )
 
-// MaxSpans and MaxAttemptBytes hold a whole ten-page X search. A relay search
-// records about 20 spans before its first page and 23 for each page (node and
-// helper), so ten pages write about 250 spans and ten quota snapshots: some 42
-// KiB by the store's conservative estimate, 30 KiB as written. Three pages
-// already filled the earlier 64 spans and 8 KiB.
 const (
 	Version         = 1
 	MaxAttempts     = 200
 	MaxSpans        = 320
-	MaxExchanges    = 10 // ten X pages, or six web hops (five redirects)
+	MaxExchanges    = 10
 	MaxHistoryBytes = 1 << 20
 	MaxAttemptBytes = 48 << 10
 	MaxHelperBytes  = 8 << 10
@@ -98,9 +91,9 @@ type history struct {
 	Attempts  []Record  `json:"attempts"`
 }
 
-var operations = words("search", "profile", "post", "thread", "reddit_search", "reddit_subreddit_search", "reddit_listing", "reddit_post", "reddit_comments", "codex", "scrape", "other")
-var proofModes = words("relay", "mpc", "browser", "none")
-var outcomes = words("success", "running", "interrupted", "cancelled", "error", "auth_required", "capacity_unavailable", "expired", "gateway_error", "invalid_gateway_response", "invalid_lease", "prover_error", "usage_out_of_bounds", "x_error", "x_incomplete", "x_rate_limited", "x_reset_wait", "report_error", "journal_error", "accept_error", "report_pending", "rejected", "cache_hit", "cache_miss", "service_unavailable", "x_request_failed", "reddit_rate_limited", "reddit_incomplete", "reddit_request_failed", "execution_uncertain", "relay_misuse", "web_egress_denied", "web_dns_failed", "web_connect_failed", "web_proxy_failed", "web_fetch_failed", "web_browser_unavailable", "web_browser_failed", "page_too_large", "verifier_busy")
+var operations = words("search", "profile", "post", "thread", "reddit_search", "reddit_subreddit_search", "reddit_listing", "reddit_post", "reddit_comments", "scrape", "other")
+var proofModes = words("relay", "browser", "none")
+var outcomes = words("success", "running", "interrupted", "cancelled", "error", "auth_required", "capacity_unavailable", "expired", "invalid_lease", "prover_error", "x_error", "x_incomplete", "x_rate_limited", "x_reset_wait", "report_error", "journal_error", "accept_error", "report_pending", "rejected", "cache_hit", "cache_miss", "service_unavailable", "x_request_failed", "reddit_rate_limited", "reddit_incomplete", "reddit_request_failed", "execution_uncertain", "relay_misuse", "web_egress_denied", "web_dns_failed", "web_connect_failed", "web_proxy_failed", "web_fetch_failed", "web_browser_unavailable", "web_browser_failed", "page_too_large", "verifier_busy")
 var nodePhases = words("worker_acquire", "account_acquire", "accept_http", "worker", "client_acquire", "client_rebuild", "binding_check", "page_wall", "pacing_wait", "quota_wait", "request_encode", "proof_journal_begin", "helper_wall", "helper_stdout_decode", "response_decode", "proof_journal_complete", "journal_lock", "journal_scan", "journal_write", "journal_finish", "journal_ready", "journal_terminal", "report_prepare", "report_http", "browser_fetch", "browser_upload", "verifier_busy_wait")
 
 func init() {

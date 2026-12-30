@@ -36,7 +36,7 @@ test("Remove uses an in-app modal, defaults focus to Keep and confirms only the 
   assert.equal(f.dialog.open, true);
   assert.equal(f.cancel.focused, true);
   assert.equal(f.heading.textContent, "Remove X account burner?");
-  // An updated poll/second row click cannot replace the pending selection.
+
   assert.equal(await f.ask({ ...f.account, id: "canary" }), false);
   f.confirm.dispatchEvent(new Event("click"));
   assert.equal(await pending, true);
@@ -64,9 +64,9 @@ test("A cancelled modal can open again for another account", async () => {
   const cancelled = f.ask(f.account);
   f.cancel.dispatchEvent(new Event("click"));
   assert.equal(await cancelled, false);
-  const pending = f.ask({ service: "codex", id: "work", concurrency: 1 });
-  assert.equal(f.heading.textContent, "Remove Codex account work?");
-  // A browser-queued close event from the first dialog arrives after reopening.
+  const pending = f.ask({ service: "reddit_read", id: "work", concurrency: 1 });
+  assert.equal(f.heading.textContent, "Remove Reddit account work?");
+
   f.dialog.dispatchEvent(new Event("close"));
   assert.equal(f.dialog.open, true);
   f.confirm.dispatchEvent(new Event("click"));

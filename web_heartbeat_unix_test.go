@@ -40,9 +40,6 @@ func webOfferFixture(t *testing.T) coordinator.Lease {
 	return offer
 }
 
-// relayWebInput reads what a relay-web helper got on stdin: one JSON line,
-// or for a hop started before its accept (E1) the pre-dial line and then the
-// token line, merged here into one input.
 func relayWebInput(raw []byte) (map[string]any, error) {
 	lines := bytes.Split(bytes.TrimSpace(raw), []byte("\n"))
 	var in map[string]any
@@ -66,9 +63,6 @@ func relayWebInput(raw []byte) (map[string]any, error) {
 	return nil, errors.New("unexpected helper input")
 }
 
-// A web-only node with no accounts heartbeats its web service, accepts a web
-// offer, runs the relay-web helper against the checked address and reports
-// proven, or reports the hop-0 failure code.
 func TestRunLoopServesWebLease(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -85,8 +79,7 @@ func TestRunLoopServesWebLease(t *testing.T) {
 			dir := privateTestDir(t)
 			stdin := filepath.Join(dir, "relay-web-stdin")
 			prover := filepath.Join(dir, "synthetic-prover")
-			// A trusted local test helper: records its input and reports one
-			// verified, final hop without contacting anything.
+
 			script := "#!/bin/sh\n[ \"$1\" = relay-web ] || exit 3\ncat > '" + stdin + "'\nprintf '{\"status\":\"proof_sent\",\"verifier_sent_bytes\":812,\"verifier_received_bytes\":2048,\"verifier_transport_layer\":\"tcp_payload\",\"hop\":0,\"status_code\":200,\"final\":true}\\n'\n"
 			if err := os.WriteFile(prover, []byte(script), 0700); err != nil {
 				t.Fatal(err)
@@ -145,7 +138,7 @@ func TestRunLoopServesWebLease(t *testing.T) {
 				}
 			}))
 			t.Cleanup(server.Close)
-			c := config.Config{Executor: config.ExecutorServices, Services: []string{"web"}, Profile: "standard", StateDir: filepath.Join(dir, "state"), AccountsFile: filepath.Join(dir, "state", "accounts.json"), AccountsRequired: true, Credential: "synthetic-credential", NodeID: "synthetic-node", CodexConcurrency: 1, XConcurrency: 1, WebConcurrency: 2, Bid: 100, Verifier: "verifier:7047", Prover: prover, JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 32768, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second, DiagnosticsDisabled: true}
+			c := config.Config{Executor: config.ExecutorServices, Services: []string{"web"}, Profile: "standard", StateDir: filepath.Join(dir, "state"), AccountsFile: filepath.Join(dir, "state", "accounts.json"), AccountsRequired: true, Credential: "synthetic-credential", NodeID: "synthetic-node", XConcurrency: 1, WebConcurrency: 2, Bid: 100, Verifier: "verifier:7047", Prover: prover, JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 32768, InferenceTimeout: 3 * time.Second, DiagnosticsDisabled: true}
 			c.Coordinator = server.URL
 			c.CoordinatorCA = filepath.Join(privateTestDir(t), "synthetic-coordinator-ca.pem")
 			if err := writePrivateFixture(c.CoordinatorCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
@@ -167,7 +160,7 @@ func TestRunLoopServesWebLease(t *testing.T) {
 				reader.Close()
 			}()
 			first := <-heartbeats
-			if len(first.Services) != 3 || first.Services[2].Kind != "web" || first.Services[2].State != "configured" || first.Services[2].Capacity != 2 || first.Services[2].Egress != "direct" || first.Capacity != 2 || first.State != "available" {
+			if len(first.Services) != 2 || first.Services[1].Kind != "web" || first.Services[1].State != "configured" || first.Services[1].Capacity != 2 || first.Services[1].Egress != "direct" || first.Capacity != 2 || first.State != "available" {
 				t.Fatalf("web heartbeat %+v", first)
 			}
 			var body []byte
@@ -195,8 +188,7 @@ func TestRunLoopServesWebLease(t *testing.T) {
 					t.Fatal("helper ran for a refused hop")
 				}
 			}
-			// The finished job frees its slot, and web reports ready only after
-			// a proven job; a target failure leaves it configured.
+
 			deadline := time.After(10 * time.Second)
 			for {
 				var h coordinator.Heartbeat
@@ -205,7 +197,7 @@ func TestRunLoopServesWebLease(t *testing.T) {
 				case <-deadline:
 					t.Fatal("web slot not released")
 				}
-				web := h.Services[2]
+				web := h.Services[1]
 				if web.InFlight == 0 && len(web.ActiveLeases) == 0 {
 					want := "ready"
 					if tc.code != "" {

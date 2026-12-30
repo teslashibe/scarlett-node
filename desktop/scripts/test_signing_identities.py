@@ -14,8 +14,6 @@ spec = importlib.util.spec_from_file_location('signing_identities', Path(__file_
 identities = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(identities)
 
-# Reviewed copies of the four public pins. k8s-control and network-site carry
-# the same values; changing one is a deliberate change in all three repositories.
 REVIEWED = {
     'macos': ('32c7bb094412d12a95de7dfb5e6ed87c10348944', 'c7cbee31549b04dcac129277b1e77ff5f0c14f630c142caa5e2042d1ac581dcc'),
     'windows': ('2a7528535206c0fcf64d43ecb7313948c3a335f4', '040353aabcc26f03d2f584af857d78afaf7d278ab1927f80f05b4c85eee831fa'),
@@ -28,7 +26,6 @@ def committed():
 
 def openssl_certificate(folder, subject='/O=Scarlett Rehearsal/CN=Scarlett Node Rehearsal macOS'):
     folder = Path(folder)
-    # The release extensions make a v3 certificate with LibreSSL (/usr/bin/openssl) as well as OpenSSL 3.
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(folder / 'key.pem'),
                     '-out', str(folder / 'cert.pem'), '-subj', subject, '-days', '1',
                     '-addext', 'basicConstraints=critical,CA:FALSE', '-addext', 'keyUsage=critical,digitalSignature',
@@ -70,10 +67,8 @@ class SigningIdentityTests(unittest.TestCase):
             path = identities.REPOSITORY / committed()[name]['certificate']
             output = subprocess.run(['openssl', 'x509', '-in', str(path), '-noout', '-subject', '-issuer', '-enddate',
                                      '-nameopt', 'RFC2253'], check=True, capture_output=True, text=True).stdout
-            # LibreSSL prints "subject= CN=..."; OpenSSL 3 prints "subject=CN=...".
             output = output.replace('subject= ', 'subject=').replace('issuer= ', 'issuer=')
             details = identities.describe(identities.certificate_der(path))
-            # RFC 2253 prints the most specific attribute first.
             reversed_subject = ','.join(reversed(details['subject'].split(', ')))
             self.assertIn('subject=' + reversed_subject, output)
             self.assertIn('issuer=' + reversed_subject, output)
@@ -134,7 +129,6 @@ class SigningIdentityTests(unittest.TestCase):
         for flag in ('0', 'true', 'yes'):
             with self.assertRaises(ValueError):
                 identities.load({'SCARLETT_SIGNING_REHEARSAL': flag})
-        # The flag alone keeps the committed pins but still marks the run.
         self.assertIs(identities.load({'SCARLETT_SIGNING_REHEARSAL': '1'})['rehearsal'], True)
 
     @unittest.skipUnless(shutil.which('openssl'), 'openssl creates the ephemeral rehearsal certificate')
@@ -149,7 +143,6 @@ class SigningIdentityTests(unittest.TestCase):
         loaded = identities.load({'SCARLETT_SIGNING_IDENTITIES': str(path), 'SCARLETT_SIGNING_REHEARSAL': '1'})
         self.assertIs(loaded['rehearsal'], True)
         self.assertEqual(loaded['macos']['sha1'], rehearsal['macos']['sha1'])
-        # A rehearsal file is never valid release input.
         with self.assertRaises(ValueError):
             identities.validate(copy.deepcopy(rehearsal))
         self.assertEqual(identities.load({'SCARLETT_SIGNING_IDENTITIES': str(path)})['macos']['sha1'], REVIEWED['macos'][0])
@@ -209,14 +202,13 @@ class UpdaterKeyTests(unittest.TestCase):
         loaded = identities.load({})
         self.assertEqual(identities.GO_PINS.read_text(), identities.go_pins(loaded))
         generated = identities.go_pins(dict(copy.deepcopy(committed()), updater=self.section(0, 1)))
-        self.assertIn('\t"%s", // primary %s\n' % (self.lines[0], self.keys[0]['keyId']), generated)
-        self.assertIn('\t"%s", // backup %s\n' % (self.lines[1], self.keys[1]['keyId']), generated)
+        self.assertIn('\t"%s",\n' % self.lines[0], generated)
+        self.assertIn('\t"%s",\n' % self.lines[1], generated)
         self.assertIn('releaseMacCertificateSHA1       = "%s"' % REVIEWED['macos'][0], generated)
 
     def test_set_updater_keys_accepts_only_public_key_files(self):
         updater = identities.updater_signatures
         primary = self.folder / 'updater-minisign.key.pub'
-        # The base64-wrapped file `tauri signer generate` writes.
         box = 'untrusted comment: minisign public key: %s\n%s\n' % (self.keys[0]['keyId'], self.lines[0])
         primary.write_text(__import__('base64').b64encode(box.encode()).decode())
         self.assertEqual(updater.parse_public_key(primary.read_text())['keyId'], self.keys[0]['keyId'])

@@ -11,7 +11,7 @@ import (
 
 func configureProcess(cmd *exec.Cmd) {}
 func killProcess(cmd *exec.Cmd) {
-	// Fixed system utility, never PATH. EOF requests graceful service shutdown first.
+
 	root := os.Getenv("SystemRoot")
 	if root != "" {
 		_ = exec.Command(filepath.Join(root, "System32", "taskkill.exe"), "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F").Run()
@@ -19,8 +19,6 @@ func killProcess(cmd *exec.Cmd) {
 	_ = cmd.Process.Kill()
 }
 
-// A private job owns all helper descendants. Closing it after the Node process
-// exits also cleans up browsers if the parent crashes before graceful shutdown.
 func containProcess(cmd *exec.Cmd) (func(), error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {

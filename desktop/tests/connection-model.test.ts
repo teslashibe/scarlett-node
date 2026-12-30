@@ -31,8 +31,6 @@ function snapshot(health: Partial<AccountHealth>, state = "running"): Snapshot {
     runtime_available: true,
     accounts_available: true,
     helper_available: true,
-    codex_login_available: false,
-    login_pending: false,
     paired: true,
     accounts: [x],
     observation: { state, accounts: [{ ...x, ...health }] },

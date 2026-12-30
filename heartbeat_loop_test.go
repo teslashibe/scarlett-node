@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -22,29 +21,35 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/config"
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 	"github.com/teslashibe/scarlett-node/internal/update"
+	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// The run loop treats the heartbeat as a long poll: every heartbeat asks for
-// the full hold, the node heartbeats again the moment a lease or an idle hold
-// is answered, and it pauses only after a failed heartbeat.
-func TestRunLoopLongPollsWithoutIdleSleep(t *testing.T) {
+func loopNodeConfig(t *testing.T, available bool) config.Config {
+	t.Helper()
 	dir := privateTestDir(t)
-	home := filepath.Join(dir, "codex")
-	if err := privateFixtureMkdir(home, 0700); err != nil {
+	stateDir := filepath.Join(dir, "state")
+	if err := privateFixtureMkdir(stateDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	// An expired local credential: the node rejects the offer locally, so no
-	// acceptance or report HTTP happens in this test, only the rejection.
-	if err := writePrivateFixture(filepath.Join(home, "auth.json"), syntheticCodexAuth(time.Now().Add(-time.Hour)), 0600); err != nil {
+	helper := fixtureHelperPath(dir)
+	if err := installFixtureHelper(helper); err != nil {
 		t.Fatal(err)
 	}
-	// LocalFixture shortens the error backoff to one second so the test can
-	// observe it; nothing else about the loop depends on it.
-	c := config.Config{Executor: config.ExecutorCodexTLSN, Profile: "standard", StateDir: filepath.Join(dir, "state"), CodexHome: home, Credential: "synthetic-credential", NodeID: "synthetic-node", Concurrency: 3, Bid: 100, Verifier: "locally-configured.invalid:7047", Prover: filepath.Join(dir, "synthetic-prover-never-run"), JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second, LocalFixture: true}
-	offer := testLease()
-	offer.ServiceType, offer.AcceptanceRequired = "codex", true
-	offer.SettlementDeadline = offer.LeaseDeadline
-	offer.SignedJobID, offer.RequestSHA256 = strings.Repeat("a", 64), strings.Repeat("b", 64)
+	redditSession := filepath.Join(dir, "reddit-session.json")
+	if available {
+		if err := writePrivateFixture(redditSession, []byte(redditCredential("loop")), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveRedditIdentity(stateDir, redditSession, worker.VerifiedRedditIdentity{ID: "t2_loop", Username: "User-loop", Stamp: worker.RedditSessionStamp(redditSession)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return config.Config{Executor: config.ExecutorServices, Services: []string{"reddit_read"}, Profile: "standard", StateDir: stateDir, AccountsFile: filepath.Join(stateDir, "accounts.json"), RedditSession: redditSession, Credential: "synthetic-credential", NodeID: "synthetic-node", RedditConcurrency: 1, XConcurrency: 1, WebConcurrency: 1, Bid: 100, Verifier: "locally-configured.invalid:7047", Prover: helper, JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 1024, InferenceTimeout: 3 * time.Second, LocalFixture: true}
+}
+
+func TestRunLoopLongPollsWithoutIdleSleep(t *testing.T) {
+	c := loopNodeConfig(t, false)
+	offer := redditOffer(1)
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	defer writer.Close()
@@ -61,8 +66,7 @@ func TestRunLoopLongPollsWithoutIdleSleep(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/api/node/v1/jobs/"+offer.JobID+"/reject" {
-			// The expired credential cannot take the offer; the node says so
-			// instead of leaving it to expire, and never accepts it.
+
 			var body coordinator.Rejection
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
@@ -85,15 +89,14 @@ func TestRunLoopLongPollsWithoutIdleSleep(t *testing.T) {
 		this := call{arrived: time.Now(), wait: h.WaitSeconds}
 		switch len(calls) {
 		case 0:
-			// Offered work: the node must heartbeat again at once.
+
 			json.NewEncoder(w).Encode(map[string]any{"leases": []coordinator.Lease{offer}})
 		case 1:
-			// An idle hold: the coordinator keeps the request open, then
-			// answers nothing. The node's next heartbeat follows immediately.
+
 			time.Sleep(300 * time.Millisecond)
 			io.WriteString(w, `{"leases":[]}`)
 		case 2:
-			// A failed heartbeat earns the backoff, and nothing else does.
+
 			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
 			writer.Close()
@@ -140,21 +143,11 @@ func TestRunLoopLongPollsWithoutIdleSleep(t *testing.T) {
 	}
 }
 
-// Stopping the node, by closing its owner pipe (the desktop app's Stop or
-// Quit) or by a signal, says goodbye first and then aborts the heartbeat the
-// coordinator is still holding, promptly.
 func TestRunLoopStopSaysGoodbyeBeforeEndingHeldHeartbeat(t *testing.T) {
 	for _, viaSignal := range []bool{false, true} {
 		t.Run(map[bool]string{false: "owner-closed", true: "signal"}[viaSignal], func(t *testing.T) {
-			dir := privateTestDir(t)
-			home := filepath.Join(dir, "codex")
-			if err := privateFixtureMkdir(home, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := writePrivateFixture(filepath.Join(home, "auth.json"), syntheticCodexAuth(time.Now().Add(-time.Hour)), 0600); err != nil {
-				t.Fatal(err)
-			}
-			c := config.Config{Executor: config.ExecutorCodexTLSN, Profile: "standard", StateDir: filepath.Join(dir, "state"), CodexHome: home, Credential: "synthetic-credential", NodeID: "synthetic-node", Concurrency: 1, Bid: 100, Verifier: "locally-configured.invalid:7047", Prover: filepath.Join(dir, "synthetic-prover-never-run"), JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second}
+			c := loopNodeConfig(t, false)
+			c.LocalFixture = false
 			fires := make(chan context.CancelFunc, 1)
 			if viaSignal {
 				restore := notifyStop
@@ -189,8 +182,7 @@ func TestRunLoopStopSaysGoodbyeBeforeEndingHeldHeartbeat(t *testing.T) {
 				case held <- struct{}{}:
 				default:
 				}
-				// Hold until the node hangs up; never answer. The body must be read
-				// for the server to notice the hang-up and cancel the context.
+
 				_, _ = io.Copy(io.Discard, r.Body)
 				<-r.Context().Done()
 				record("hangup")
@@ -244,9 +236,6 @@ func TestRunLoopStopSaysGoodbyeBeforeEndingHeldHeartbeat(t *testing.T) {
 	}
 }
 
-// controlRoute answers the node's availability posts and goodbyes with 204
-// and reports whether r was one, so that fake coordinators that hold
-// heartbeats need not treat the node's own control traffic as unexpected.
 func controlRoute(w http.ResponseWriter, r *http.Request) bool {
 	switch r.URL.Path {
 	case "/api/node/v1/availability", "/api/node/v1/goodbye":
@@ -257,36 +246,19 @@ func controlRoute(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// testWatch is a pollWatch for one held heartbeat in a unit test: nothing
-// stops, no owner pipe, no wall-clock jump and goodbyes go nowhere.
 func testWatch(sent availability, current func() availability, post func(context.Context) (availability, error)) pollWatch {
 	return pollWatch{stop: context.Background(), sent: sent, current: current, clock: &clockWatch{}, post: post,
 		goodbye: func(string, time.Time) {}, stopReason: func() string { return coordinator.GoodbyeSignal }, drainReason: func() string { return coordinator.GoodbyeStop }}
 }
 
-// startLongPollNode runs a synthetic node that advertises available against a
-// coordinator served by handler, and returns its config and a stop function
-// that waits for it to exit.
 func startLongPollNode(t *testing.T, handler http.HandlerFunc) (config.Config, func()) {
 	t.Helper()
 	return startLongPollNodeWith(t, handler, nil)
 }
 
-// startLongPollNodeWith is startLongPollNode with prepare, if set, adjusting
-// the config and state directory before the node starts.
 func startLongPollNodeWith(t *testing.T, handler http.HandlerFunc, prepare func(*config.Config)) (config.Config, func()) {
 	t.Helper()
-	dir := privateTestDir(t)
-	home := filepath.Join(dir, "codex")
-	if err := privateFixtureMkdir(home, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := writePrivateFixture(filepath.Join(home, "auth.json"), syntheticCodexAuth(time.Now().Add(-time.Hour)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	// LocalFixture skips the local Codex admission guard, so the node
-	// advertises available until something local changes.
-	c := config.Config{Executor: config.ExecutorCodexTLSN, Profile: "standard", StateDir: filepath.Join(dir, "state"), CodexHome: home, Credential: "synthetic-credential", NodeID: "synthetic-node", Concurrency: 1, Bid: 100, Verifier: "locally-configured.invalid:7047", Prover: filepath.Join(dir, "synthetic-prover-never-run"), JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second, LocalFixture: true}
+	c := loopNodeConfig(t, true)
 	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
 	c.Coordinator = server.URL
@@ -319,11 +291,6 @@ func startLongPollNodeWith(t *testing.T, handler http.HandlerFunc, prepare func(
 	return c, stop
 }
 
-// A drain during a held heartbeat says goodbye within about a second and then
-// ends the hold, and the node heartbeats again at once, reporting the drain,
-// instead of leaving the coordinator free to hand over a lease for up to the
-// full hold. The goodbye says update while the desktop updater is draining
-// the node for an install, else stop.
 func TestRunLoopDrainSaysGoodbyeAndEndsHeldHeartbeat(t *testing.T) {
 	for _, updating := range []bool{false, true} {
 		t.Run(map[bool]string{false: "operator", true: "updater"}[updating], func(t *testing.T) {
@@ -358,8 +325,7 @@ func TestRunLoopDrainSaysGoodbyeAndEndsHeldHeartbeat(t *testing.T) {
 					return
 				}
 				arrivals <- arrival{h.State, time.Now()}
-				// Hold every heartbeat for the full hold the node asked for, as an
-				// idle coordinator does, unless the node hangs up first.
+
 				_, _ = io.Copy(io.Discard, r.Body)
 				this := release{}
 				select {
@@ -422,7 +388,7 @@ func TestRunLoopDrainSaysGoodbyeAndEndsHeldHeartbeat(t *testing.T) {
 			if after.state != "exhausted" {
 				t.Fatalf("heartbeat after the drain advertised %q", after.state)
 			}
-			// No failure backoff (one second for a local fixture) before it.
+
 			if gap := after.at.Sub(ended.at); gap > 500*time.Millisecond {
 				t.Fatalf("heartbeat after the drain waited %v", gap)
 			}
@@ -431,10 +397,8 @@ func TestRunLoopDrainSaysGoodbyeAndEndsHeldHeartbeat(t *testing.T) {
 	}
 }
 
-// With nothing local changing, the node leaves a held heartbeat to the
-// coordinator: the watch neither cuts it short nor posts availability.
 func TestRunLoopKeepsUnchangedHeldHeartbeat(t *testing.T) {
-	const hold = 2500 * time.Millisecond // several watch intervals
+	const hold = 2500 * time.Millisecond
 	type call struct {
 		state     string
 		cancelled bool
@@ -486,11 +450,9 @@ func TestRunLoopKeepsUnchangedHeldHeartbeat(t *testing.T) {
 	stop()
 }
 
-// A held heartbeat ends when admission or occupancy changes. Even an unchanged
-// service state can carry stale in-flight counts or coordinator lease references.
 func TestServiceStatesTrackOccupancyAndReferences(t *testing.T) {
 	health := func(state string, capacity, inFlight int) []coordinator.ServiceHealth {
-		return []coordinator.ServiceHealth{{Kind: "x_read", State: state, Capacity: capacity, InFlight: inFlight, ProofModes: []string{"mpc", "relay"}}}
+		return []coordinator.ServiceHealth{{Kind: "x_read", State: state, Capacity: capacity, InFlight: inFlight, ProofModes: []string{"relay"}}}
 	}
 	for _, state := range []string{"configured", "ready", "exhausted", "unreachable", "auth_required", "not_added"} {
 		if serviceStates(health(state, 2, 0)) == serviceStates(health(state, 1, 0)) {
@@ -519,8 +481,6 @@ func TestServiceStatesTrackOccupancyAndReferences(t *testing.T) {
 	}
 }
 
-// A completion already reflected in the held heartbeat posts nothing; a real
-// change posts the new availability once and keeps the heartbeat held.
 func TestHeartbeatCompletionSignalChecksSnapshotBeforePosting(t *testing.T) {
 	ref := coordinator.ActiveLease{JobID: "00000000-0000-4000-8000-000000000001", Attempt: "00000000-0000-4000-8000-000000000002", Fence: "00000000-0000-4000-8000-000000000003"}
 	health := func(inFlight int, refs []coordinator.ActiveLease) availability {
@@ -529,8 +489,7 @@ func TestHeartbeatCompletionSignalChecksSnapshotBeforePosting(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 	changes := make(chan struct{}, 1)
-	// A completion just before the snapshot is already reflected by the sent
-	// heartbeat. Its queued notification must not post anything.
+
 	changes <- struct{}{}
 	sent := health(1, []coordinator.ActiveLease{ref})
 	var mu sync.Mutex
@@ -596,28 +555,9 @@ func TestHeartbeatCompletionSignalChecksSnapshotBeforePosting(t *testing.T) {
 	}
 }
 
-// A worker completing while the coordinator holds an exhausted heartbeat must
-// advertise its freed slot immediately, as an availability post, while the
-// heartbeat stays held: the node no longer cancels its own hold. The synthetic
-// lease fails validation locally, so this exercises acceptance, reporting and
-// release without calling a provider or launching the helper.
 func TestRunLoopCompletionPostsAvailabilityWhileHeartbeatStaysHeld(t *testing.T) {
-	dir := privateTestDir(t)
-	home := filepath.Join(dir, "codex")
-	if err := privateFixtureMkdir(home, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := writePrivateFixture(filepath.Join(home, "auth.json"), freshSyntheticCodexAuth(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	c := config.Config{Executor: config.ExecutorServices, Services: []string{"codex"}, Profile: "standard", StateDir: filepath.Join(dir, "state"), AccountsFile: filepath.Join(dir, "state", "accounts.json"), CodexHome: home, Credential: "synthetic-credential", NodeID: "synthetic-node", CodexConcurrency: 1, XConcurrency: 1, Bid: 100, Verifier: "locally-configured.invalid:7047", Prover: os.Args[0], JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second, LocalFixture: true}
-	offer := testLease()
-	offer.ServiceType, offer.AcceptanceRequired = "codex", true
-	offer.SettlementDeadline = offer.LeaseDeadline
-	offer.SignedJobID, offer.RequestSHA256 = strings.Repeat("a", 64), strings.Repeat("b", 64)
-	offer.JobID = "00000000-0000-4000-8000-000000000001"
-	offer.Attempt = "00000000-0000-4000-8000-000000000002"
-	offer.Fence = "00000000-0000-4000-8000-000000000003"
+	c := loopNodeConfig(t, true)
+	offer := redditOffer(1)
 	type arrival struct {
 		heartbeat coordinator.Heartbeat
 		at        time.Time
@@ -718,10 +658,10 @@ func TestRunLoopCompletionPostsAvailabilityWhileHeartbeatStaysHeld(t *testing.T)
 		t.Fatalf("initial heartbeat advertised %q", first.heartbeat.State)
 	}
 	full := next(arrivals, "a heartbeat")
-	if full.heartbeat.State != "exhausted" || len(full.heartbeat.Services) == 0 || full.heartbeat.Services[0].InFlight != 1 {
+	if full.heartbeat.State != "exhausted" || len(full.heartbeat.Services) < 3 || full.heartbeat.Services[2].InFlight != 1 {
 		t.Fatalf("full heartbeat did not advertise its occupied slot: %+v", full.heartbeat)
 	}
-	refs := full.heartbeat.Services[0].ActiveLeases
+	refs := full.heartbeat.Services[2].ActiveLeases
 	if len(refs) != 1 || refs[0] != (coordinator.ActiveLease{JobID: offer.JobID, Attempt: offer.Attempt, Fence: offer.Fence}) {
 		t.Fatalf("full heartbeat did not bind the occupied lease: %+v", refs)
 	}
@@ -733,8 +673,6 @@ func TestRunLoopCompletionPostsAvailabilityWhileHeartbeatStaysHeld(t *testing.T)
 	case <-time.After(5 * time.Second):
 		t.Fatal("synthetic worker did not reach its report")
 	}
-	// Keep the report unacknowledged: the account must remain occupied, so
-	// there is nothing to post and the heartbeat stays held.
 	select {
 	case <-heldEnded:
 		t.Fatal("full heartbeat ended before reporting finished")
@@ -745,11 +683,10 @@ func TestRunLoopCompletionPostsAvailabilityWhileHeartbeatStaysHeld(t *testing.T)
 	releasedAt := time.Now()
 	releaseReport()
 	posted := next(posts, "an availability post")
-	if posted.heartbeat.State != "available" || len(posted.heartbeat.Services) == 0 || posted.heartbeat.Services[0].InFlight != 0 || len(posted.heartbeat.Services[0].ActiveLeases) != 0 || posted.heartbeat.Version != coordinator.Version {
+	if posted.heartbeat.State != "available" || len(posted.heartbeat.Services) < 3 || posted.heartbeat.Services[2].InFlight != 0 || len(posted.heartbeat.Services[2].ActiveLeases) != 0 || posted.heartbeat.Version != coordinator.Version {
 		t.Fatalf("completion did not post the free slot: %+v", posted.heartbeat)
 	}
-	// This is below both the one-second watcher interval and the fixture's
-	// one-second failure backoff, so it requires the completion wakeup.
+
 	if delay := posted.at.Sub(releasedAt); delay > 500*time.Millisecond {
 		t.Fatalf("completion waited %v before posting available", delay)
 	}
@@ -762,10 +699,6 @@ func TestRunLoopCompletionPostsAvailabilityWhileHeartbeatStaysHeld(t *testing.T)
 	}
 }
 
-// Failed heartbeats back off from one second, doubling to a 15-second cap with
-// equal jitter whose fixed half is never under a second, so even the first
-// pause is spread; an answered heartbeat resets the schedule. A Retry-After on
-// a 429 or 503 is a lower bound on the pause.
 func TestHeartbeatBackoffScheduleJitterAndRetryAfter(t *testing.T) {
 	failure := errors.New("coordinator unavailable")
 	sequence := func(b *heartbeatBackoff, n int) []time.Duration {
@@ -787,8 +720,7 @@ func TestHeartbeatBackoffScheduleJitterAndRetryAfter(t *testing.T) {
 	if got := high.next(failure); got != 1500*time.Millisecond {
 		t.Fatalf("after a success the backoff restarted at %v", got)
 	}
-	// Drawn jitter stays within each step and spreads a fleet out, from the
-	// first failure on.
+
 	steps := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second}
 	for i, step := range steps {
 		seen := map[time.Duration]bool{}
@@ -804,12 +736,12 @@ func TestHeartbeatBackoffScheduleJitterAndRetryAfter(t *testing.T) {
 			t.Fatalf("step %v: only %d distinct waits", step, len(seen))
 		}
 	}
-	// The local fixture keeps one fixed second.
+
 	fixture := &heartbeatBackoff{fixed: time.Second}
 	if got := sequence(fixture, 6); !reflect.DeepEqual(got, []time.Duration{time.Second, time.Second, time.Second, time.Second, time.Second, time.Second}) {
 		t.Fatalf("fixture backoff %v", got)
 	}
-	// Retry-After raises the pause on 429 and 503 only, and never lowers it.
+
 	for _, tc := range []struct {
 		err      error
 		min, max time.Duration
@@ -833,19 +765,8 @@ func TestHeartbeatBackoffScheduleJitterAndRetryAfter(t *testing.T) {
 	}
 }
 
-// A rejected heartbeat (413) is backed off and resent unchanged, never in a
-// reduced shape. A 200 with no leases and a Retry-After, as from a coordinator
-// shutting down, and a 503 with Retry-After pause the node at least that long.
 func TestRunLoopHonoursRetryAfterAndBacksOffRejectedHeartbeat(t *testing.T) {
-	dir := privateTestDir(t)
-	home := filepath.Join(dir, "codex")
-	if err := privateFixtureMkdir(home, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := writePrivateFixture(filepath.Join(home, "auth.json"), freshSyntheticCodexAuth(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	c := config.Config{Executor: config.ExecutorServices, Services: []string{"codex"}, Profile: "standard", StateDir: filepath.Join(dir, "state"), AccountsFile: filepath.Join(dir, "state", "accounts.json"), CodexHome: home, Credential: "synthetic-credential", NodeID: "synthetic-node", CodexConcurrency: 1, XConcurrency: 1, Bid: 100, Verifier: "locally-configured.invalid:7047", Prover: os.Args[0], JournalLimits: attempts.DefaultLimits(), MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second, LocalFixture: true}
+	c := loopNodeConfig(t, true)
 	type arrival struct {
 		services string
 		at       time.Time
@@ -877,10 +798,7 @@ func TestRunLoopHonoursRetryAfterAndBacksOffRejectedHeartbeat(t *testing.T) {
 			w.Header().Set("Retry-After", "1")
 			io.WriteString(w, `{"leases":[]}`)
 		case 2:
-			// Answer a little after the arrival so a status save made in the
-			// pause is later than it even on a coarse wall clock: Windows can
-			// stamp both in one tick, and the saved time has no monotonic
-			// reading to tell them apart.
+
 			time.Sleep(50 * time.Millisecond)
 			w.Header().Set("Retry-After", "2")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -919,8 +837,7 @@ func TestRunLoopHonoursRetryAfterAndBacksOffRejectedHeartbeat(t *testing.T) {
 			t.Fatalf("node sent %d heartbeats", len(got))
 		}
 		if i == 2 {
-			// Inside the 503's Retry-After pause, status.json has been saved
-			// again since that heartbeat, not only before it.
+
 			time.Sleep(500 * time.Millisecond)
 			raw, err := readLocalFile(filepath.Join(c.StateDir, "status.json"), 16384)
 			var saved runtimeStatus
@@ -932,15 +849,12 @@ func TestRunLoopHonoursRetryAfterAndBacksOffRejectedHeartbeat(t *testing.T) {
 	if got[0].services == "null" || got[1].services != got[0].services {
 		t.Fatalf("heartbeat after a rejection changed shape:\n%s\n%s", got[0].services, got[1].services)
 	}
-	// A gap is never shorter than its pause, so the lower bounds are exact.
-	// A slow runner adds its own time on top: the status saves and the next
-	// heartbeat's build and send fall outside the pause, so the upper bounds
-	// carry slop for that.
+
 	const slop = 250 * time.Millisecond
 	for i, want := range []struct{ min, max time.Duration }{
-		{time.Second, 1500 * time.Millisecond},     // 413: the fixture's fixed second
-		{time.Second, 2 * time.Second},             // 200 with Retry-After 1: one to one and a half seconds
-		{2 * time.Second, 3500 * time.Millisecond}, // 503 with Retry-After 2: two to three seconds, after the 50 ms answer
+		{time.Second, 1500 * time.Millisecond},
+		{time.Second, 2 * time.Second},
+		{2 * time.Second, 3500 * time.Millisecond},
 	} {
 		if gap := got[i+1].at.Sub(got[i].at); gap < want.min || gap > want.max+slop {
 			t.Fatalf("heartbeat %d followed after %v, want [%v, %v]", i+1, gap, want.min, want.max+slop)
@@ -948,9 +862,6 @@ func TestRunLoopHonoursRetryAfterAndBacksOffRejectedHeartbeat(t *testing.T) {
 	}
 }
 
-// A pause between heartbeats saves status when it starts and at each interval
-// while it lasts, a stop ends it at once, and an owner command or a jump of
-// the wall clock ends it with what woke the node.
 func TestWaitForSavesStatusAndEndsEarly(t *testing.T) {
 	restore := readClock
 	t.Cleanup(func() { readClock = restore })
@@ -980,7 +891,7 @@ func TestWaitForSavesStatusAndEndsEarly(t *testing.T) {
 	if outcome, _ := waitFor(context.Background(), time.Minute, commands, &clockWatch{}, func() {}); outcome != waitSleep {
 		t.Fatal("sleep command", outcome)
 	}
-	// The wall clock runs a minute ahead of the monotonic one between ticks.
+
 	var mu sync.Mutex
 	reading := clockReading{wall: time.Now(), mono: time.Second}
 	readClock = func() clockReading {
@@ -999,16 +910,13 @@ func TestWaitForSavesStatusAndEndsEarly(t *testing.T) {
 	}
 }
 
-// The run loop resets its failure schedule after any answered heartbeat: a
-// failure after an answer pauses for the first step again, not the next one.
 func TestRunLoopResetsBackoffAfterAnsweredHeartbeat(t *testing.T) {
 	var mu sync.Mutex
 	var spreads []time.Duration
 	restore := newHeartbeatBackoff
 	t.Cleanup(func() { newHeartbeatBackoff = restore })
 	newHeartbeatBackoff = func(bool) heartbeatBackoff {
-		// The full schedule at its least jitter. Each draw is offered the
-		// random half of its step, which records the step reached.
+
 		return heartbeatBackoff{jitter: func(n time.Duration) time.Duration {
 			mu.Lock()
 			spreads = append(spreads, n)
@@ -1027,8 +935,7 @@ func TestRunLoopResetsBackoffAfterAnsweredHeartbeat(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		// Read the body to its end, so that the server sees the node hang up
-		// on a held heartbeat.
+
 		_, _ = io.Copy(io.Discard, r.Body)
 		arrivals <- struct{}{}
 		switch n.Add(1) - 1 {
@@ -1048,27 +955,19 @@ func TestRunLoopResetsBackoffAfterAnsweredHeartbeat(t *testing.T) {
 			t.Fatalf("node sent %d heartbeats", i)
 		}
 	}
-	// Read before stopping: the stop aborts the held fifth heartbeat, which
-	// draws once more.
+
 	mu.Lock()
 	got := append([]time.Duration(nil), spreads...)
 	mu.Unlock()
 	stop()
-	// Two failures step from one second to two; the answer in between resets
-	// the schedule, so the third failure is a one-second step again, not four.
+
 	if want := []time.Duration{500 * time.Millisecond, time.Second, 500 * time.Millisecond}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("backoff steps drew %v, want %v", got, want)
 	}
 }
 
-// An offer that reaches a draining node is rejected as draining, without any
-// acceptance, and the next heartbeat follows after the usual drain-rejection
-// pause.
 func TestRunLoopRejectsOffersWhileDrainingWithoutAccepting(t *testing.T) {
-	offer := testLease()
-	offer.ServiceType, offer.AcceptanceRequired = "codex", true
-	offer.SettlementDeadline = offer.LeaseDeadline
-	offer.SignedJobID, offer.RequestSHA256 = strings.Repeat("a", 64), strings.Repeat("b", 64)
+	offer := redditOffer(1)
 	type arrival struct {
 		state string
 		at    time.Time
@@ -1143,7 +1042,7 @@ func TestRunLoopRejectsOffersWhileDrainingWithoutAccepting(t *testing.T) {
 		t.Fatal("the draining node did not reject the offer")
 	}
 	after := next()
-	// The fixture's one-second drain-rejection pause.
+
 	if gap := after.at.Sub(leasedAt); gap < time.Second || gap > 2500*time.Millisecond {
 		t.Fatalf("heartbeat after the drain rejection followed after %v", gap)
 	}

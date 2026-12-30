@@ -18,7 +18,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
 )
 
-// fakeLog appends one JSON line to the file named by env, if set.
 func fakeLog(env string, v any) {
 	path := os.Getenv(env)
 	if path == "" {
@@ -31,10 +30,6 @@ func fakeLog(env string, v any) {
 	}
 }
 
-// fakeRelayWebInput reads relay-web's stdin into in and returns the input as
-// one line. A pre-dialed hop (E1) logs its first line to
-// SCARLETT_FAKE_PREDIAL_LOG, then waits for the token line; end of input
-// there ends it as the real helper does, unsent.
 func fakeRelayWebInput(in *webHopInput) []byte {
 	stdin := bufio.NewReader(os.Stdin)
 	first, _ := stdin.ReadBytes('\n')
@@ -71,10 +66,6 @@ func fakeRelayWebInput(in *webHopInput) []byte {
 	return merged
 }
 
-// fakeWebDaemon stands in for `scarlett-prover serve` when the mode starts
-// with "web-daemon": it logs every request to SCARLETT_FAKE_DAEMON_LOG and
-// answers a hop as fakeWebProver answers relay-web. Other modes have no
-// daemon: it exits, and the node runs hops one-shot.
 func fakeWebDaemon(mode string) {
 	if !strings.HasPrefix(mode, "web-daemon") {
 		os.Exit(2)
@@ -94,7 +85,7 @@ func fakeWebDaemon(mode string) {
 		case "web-daemon-crash-before":
 			os.Exit(3)
 		case "web-daemon-silent":
-			// Stuck: the hop is never answered.
+
 			return
 		}
 		write(map[string]any{"type": "presenting", "id": id})
@@ -109,7 +100,7 @@ func fakeWebDaemon(mode string) {
 			write(map[string]any{"type": "error", "id": id, "class": "fetch_failed", "error": relayUnopenedMarker + ": it ended the hop first (session_timeout)", "presented": true, "diagnostics": json.RawMessage(`{"version":1,"duration_ms":4,"outcome":"error","spans":[]}`)})
 			return
 		case "web-daemon-late-unopened":
-			// The session runs to its own deadline, after the job's.
+
 			time.Sleep(2500 * time.Millisecond)
 			write(map[string]any{"type": "error", "id": id, "class": "fetch_failed", "error": relayUnopenedMarker + ": the session ended first: relay session timed out", "presented": true, "diagnostics": json.RawMessage(`{"version":1,"duration_ms":2500,"outcome":"error","spans":[]}`)})
 			return
@@ -175,7 +166,6 @@ func fakeWebDaemon(mode string) {
 	}
 }
 
-// fakeLines reads a fake helper's JSON-lines log.
 func fakeLines(t *testing.T, path string) []map[string]any {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -196,7 +186,6 @@ func fakeLines(t *testing.T, path string) []map[string]any {
 	return lines
 }
 
-// eventually waits for a fake log to hold n lines.
 func eventually(t *testing.T, path string, n int) []map[string]any {
 	t.Helper()
 	for start := time.Now(); time.Since(start) < 10*time.Second; time.Sleep(10 * time.Millisecond) {
@@ -208,12 +197,9 @@ func eventually(t *testing.T, path string, n int) []map[string]any {
 	return nil
 }
 
-// useWebDaemon runs this test's hops on the daemon when the mode has one.
 func useWebDaemon(t *testing.T, mode string) (daemonLog, webLog, predialLog string) {
 	t.Helper()
-	// Not t.TempDir: a daemon a test abandoned is killed about two seconds
-	// after it is replaced and may still write its log while the test ends,
-	// so removal retries until that process is gone.
+
 	dir, err := os.MkdirTemp("", "webdaemon-")
 	if err != nil {
 		t.Fatal(err)
@@ -241,7 +227,6 @@ func useWebDaemon(t *testing.T, mode string) (daemonLog, webLog, predialLog stri
 	return
 }
 
-// resetWebDaemons ends every daemon and forgets its crashes.
 func resetWebDaemons() {
 	StopWebDaemons()
 	webDaemons.Lock()
@@ -249,7 +234,6 @@ func resetWebDaemons() {
 	webDaemons.Unlock()
 }
 
-// webOffer is the fixture lease as offered: no token yet.
 func webOffer(t *testing.T) coordinator.Lease {
 	l := webFixtureLease(t)
 	l.VerifierToken = ""
@@ -283,7 +267,7 @@ func TestWebHopsRunOnTheDaemon(t *testing.T) {
 			pool = true
 		}
 	}
-	// Every hop carries its token: none was started before an accept here.
+
 	if !pool || len(hops) != 3 || hops[0]["url"] != "https://example.com/" || hops[2]["url"] != "https://cdn.example.net/b" {
 		t.Fatal("daemon requests", fakeLines(t, daemonLog))
 	}
@@ -302,7 +286,7 @@ func TestWebDaemonDeathBeforeTheTokenRunsTheHopOneShot(t *testing.T) {
 	if report.Code != "" {
 		t.Fatal(report.Code)
 	}
-	// The daemon never announced the token, so it was never sent: the hop ran again one-shot.
+
 	if lines := fakeLines(t, webLog); len(lines) != 1 || lines[0]["token"] != strings.Repeat("ab", 32) {
 		t.Fatal("one-shot runs", lines)
 	}
@@ -313,7 +297,7 @@ func TestWebDaemonDeathAfterTheTokenFailsTheHop(t *testing.T) {
 	t.Cleanup(ResetRelayHaltForTests)
 	_, webLog, _ := useWebDaemon(t, "web-daemon-crash-after")
 	report := webWorkerFor(publicAnswers).Report(context.Background(), webFixtureLease(t))
-	// The token may have been spent: never repeated.
+
 	if report.Code != "web_fetch_failed" {
 		t.Fatal(report.Code)
 	}
@@ -332,8 +316,6 @@ func TestWebDaemonMisuseHaltsRelay(t *testing.T) {
 	}
 }
 
-// A daemon hop the verifier ended before opening the request is the
-// node's uncertain attempt, not misuse: relay is not halted.
 func TestWebDaemonUnopenedSessionIsUncertainNotMisuse(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -344,8 +326,6 @@ func TestWebDaemonUnopenedSessionIsUncertainNotMisuse(t *testing.T) {
 	}
 }
 
-// The node stops waiting for a daemon hop when its job ends; what the
-// daemon says about the verifier afterwards still counts toward a rest.
 func TestWebDaemonReplyAfterTheJobEndedStillCountsAnUnopenedRecord(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -384,7 +364,7 @@ func TestWebDaemonThatDoesNotStartLeavesHopsOneShot(t *testing.T) {
 	if lines := fakeLines(t, webLog); len(lines) != daemonCrashLimit+1 {
 		t.Fatal("one-shot runs", len(lines))
 	}
-	// After the crash limit it is not tried again for a while.
+
 	webDaemons.Lock()
 	crashes := len(webDaemons.crashes[daemonKeyOf(webConfig())])
 	webDaemons.Unlock()
@@ -393,8 +373,6 @@ func TestWebDaemonThatDoesNotStartLeavesHopsOneShot(t *testing.T) {
 	}
 }
 
-// The E1 pre-dial, one-shot: the helper starts without a token before the
-// accept, and gets it only at hop 0 after the accept.
 func TestWebPredialGetsItsTokenOnlyAfterTheAccept(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -402,7 +380,7 @@ func TestWebPredialGetsItsTokenOnlyAfterTheAccept(t *testing.T) {
 	webDaemonEnabled.Store(false)
 	w := webWorkerFor(publicAnswers)
 	offer := webOffer(t)
-	// The accept failed: the helper ends without a token or a target.
+
 	p := w.StartPredial(context.Background(), offer)
 	if p == nil {
 		t.Fatal("no pre-dial for a relay web offer")
@@ -421,7 +399,6 @@ func TestWebPredialGetsItsTokenOnlyAfterTheAccept(t *testing.T) {
 		t.Fatal("a cancelled pre-dial ran a hop", lines)
 	}
 
-	// The accept succeeded: the token goes out at hop 0, on the pre-dialed helper.
 	os.Remove(predialLog)
 	p = w.StartPredial(context.Background(), offer)
 	eventually(t, predialLog, 1)
@@ -440,8 +417,6 @@ func TestWebPredialGetsItsTokenOnlyAfterTheAccept(t *testing.T) {
 	}
 }
 
-// The E1 pre-dial on the daemon: the hop is sent without its token, and
-// the token, or a cancel, follows the accept.
 func TestWebPredialOnTheDaemon(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -489,7 +464,7 @@ func TestWebPredialEndsUnsentWhenItCannotServeTheHop(t *testing.T) {
 	offer := webOffer(t)
 	p := w.StartPredial(context.Background(), offer)
 	eventually(t, predialLog, 1)
-	// By hop 0 the name resolves elsewhere: the pre-dial ends unsent, and the hop runs afresh.
+
 	answers["example.com"] = addrs("93.184.215.15")
 	accepted := webFixtureLease(t)
 	accepted.LeaseDeadline, accepted.SettlementDeadline = offer.LeaseDeadline, offer.SettlementDeadline
@@ -502,7 +477,7 @@ func TestWebPredialEndsUnsentWhenItCannotServeTheHop(t *testing.T) {
 	if lines := fakeLines(t, webLog); len(lines) != 1 || lines[0]["ip"] != "93.184.215.15" {
 		t.Fatal("hop", lines)
 	}
-	// Another lease than the offer's ends it too.
+
 	os.Remove(predialLog)
 	p = w.StartPredial(context.Background(), offer)
 	eventually(t, predialLog, 1)
@@ -514,9 +489,6 @@ func TestWebPredialEndsUnsentWhenItCannotServeTheHop(t *testing.T) {
 	}
 }
 
-// Hang mode A (cross-binary e2e, 2026-10-12): a hop the daemon never
-// answers must end with its hop time, freeing its slot, and the daemon that
-// broke its promise to answer by then is replaced.
 func TestWebHopTheDaemonNeverAnswersEndsAndTheDaemonIsReplaced(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -532,7 +504,7 @@ func TestWebHopTheDaemonNeverAnswersEndsAndTheDaemonIsReplaced(t *testing.T) {
 	if elapsed := time.Since(started); report.Code != "web_fetch_failed" || elapsed < w.hopTime+webHelperGrace || elapsed > w.hopTime+webHelperGrace+3*time.Second {
 		t.Fatalf("report %+v after %s", report, elapsed)
 	}
-	// Never repeated one-shot: the hop's time is spent.
+
 	if lines := fakeLines(t, webLog); len(lines) != 0 {
 		t.Fatal("one-shot runs", lines)
 	}
@@ -550,8 +522,6 @@ func TestWebHopTheDaemonNeverAnswersEndsAndTheDaemonIsReplaced(t *testing.T) {
 	}
 }
 
-// The same for a pre-dialed hop 0: its token goes to the daemon after the
-// accept and is never answered.
 func TestWebPredialWhoseTokenIsNeverAnsweredEnds(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -580,8 +550,6 @@ func TestWebPredialWhoseTokenIsNeverAnsweredEnds(t *testing.T) {
 	}
 }
 
-// Hang mode B: the daemon's answer that the verifier refused the page as too
-// large reaches the report at once.
 func TestWebDaemonPageTooLargeReachesTheReport(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -599,8 +567,6 @@ func TestWebDaemonPageTooLargeReachesTheReport(t *testing.T) {
 	}
 }
 
-// A pre-dialed hop 0 counts once toward the warm pool's size, from its
-// pre-dial to its end: the pool is not shrunk and grown again around it.
 func TestWebPredialedHopCountsOnceForTheWarmPool(t *testing.T) {
 	ResetRelayHaltForTests()
 	t.Cleanup(ResetRelayHaltForTests)
@@ -622,7 +588,7 @@ func TestWebPredialedHopCountsOnceForTheWarmPool(t *testing.T) {
 			sizes = append(sizes, line["size"])
 		}
 	}
-	// 3 slots, one job: min(2, 3-1) = 2 throughout.
+
 	if len(sizes) != 1 || sizes[0] != float64(2) {
 		t.Fatal("pool sizes", sizes)
 	}
@@ -638,7 +604,7 @@ func TestDaemonLogPassesLinesOnCleanAndBounded(t *testing.T) {
 	if got := []string{<-l.lines, <-l.lines, <-l.lines}; got[0] != "first" || got[1] != "partial line [31m" || got[2] != "third" {
 		t.Fatal(got)
 	}
-	// A full queue drops lines rather than blocking the daemon, and says so.
+
 	for i := 0; i < 6; i++ {
 		l.Write([]byte(fmt.Sprintf("line %d\n", i)))
 	}
@@ -693,7 +659,7 @@ func TestOnlyRelayWebOffersArePredialed(t *testing.T) {
 	if w.StartPredial(context.Background(), webOffer(t)) != nil {
 		t.Fatal("halted relay pre-dialed")
 	}
-	// Every method is nil-safe.
+
 	var none *WebPredial
 	none.Cancel()
 	if ctx := none.Accepted(context.Background(), accepted); ctx.Value(webPredialKey{}) != nil {
@@ -701,11 +667,6 @@ func TestOnlyRelayWebOffersArePredialed(t *testing.T) {
 	}
 }
 
-// TestRealWebDaemonSpeaksTheProtocol runs the real `scarlett-prover serve`
-// named by SCARLETT_REAL_PROVER (skipped otherwise) against a verifier
-// address nothing listens on: the client and the daemon agree on framing,
-// the ready handshake, a hop without its token, cancel, and an unsent
-// failure's reply.
 func TestRealWebDaemonSpeaksTheProtocol(t *testing.T) {
 	prover := os.Getenv("SCARLETT_REAL_PROVER")
 	if prover == "" {
@@ -725,7 +686,7 @@ func TestRealWebDaemonSpeaksTheProtocol(t *testing.T) {
 	}
 	l := webFixtureLease(t)
 	in := webHopInput{Verifier: c.Verifier, PlaintextFixture: true, Hop: 0, URL: "https://example.com/", IP: "93.184.215.14", Port: 443, Payload: l.WebPayload, TimeoutMS: 5000, Proxy: &webProxyInput{Host: "127.0.0.1", Port: 9}}
-	// Started without its token, then cancelled: nothing was sent.
+
 	h, err := d.startHop(in)
 	if err != nil {
 		t.Fatal(err)
@@ -742,7 +703,7 @@ func TestRealWebDaemonSpeaksTheProtocol(t *testing.T) {
 	if reply := d.wait(ctx, h); reply.Type != "cancelled" || reply.Presented || len(reply.Diagnostics) == 0 {
 		t.Fatalf("cancel reply %+v", reply)
 	}
-	// With its token: the proxy is unreachable, so it fails before the token goes out.
+
 	in.Token = strings.Repeat("ab", 32)
 	result, ok := d.run(ctx, in)
 	if !ok || !result.fromDaemon || result.class != "proxy_failed" || result.err == nil {

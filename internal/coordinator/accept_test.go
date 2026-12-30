@@ -20,7 +20,7 @@ import (
 )
 
 func TestFundedAcceptanceExactTermsAndAuthority(t *testing.T) {
-	offer := Lease{Version: Version, ServiceType: "codex", JobID: "synthetic-funded", SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64), Attempt: "attempt", Fence: "fence", Profile: "p", Prompt: "synthetic", AcceptanceRequired: true, LeaseDeadline: time.Now().Add(time.Minute), SettlementDeadline: time.Now().Add(time.Minute), CodexPayload: json.RawMessage(`{"type":"response.create"}`)}
+	offer := Lease{Version: Version, ServiceType: "x_read", JobID: "synthetic-funded", SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64), Attempt: "attempt", Fence: "fence", Profile: "p", AcceptanceRequired: true, LeaseDeadline: time.Now().Add(time.Minute), SettlementDeadline: time.Now().Add(time.Minute), XPayload: json.RawMessage(`{"type":"x.read","proof_mode":"relay","proof_policy":"x-relay-v1"}`)}
 	offer.SettlementDeadline = offer.LeaseDeadline
 	for _, name := range []string{"valid", "prototype", "state", "fence", "request", "terms", "payload", "deadline", "token", "missing-required", "refused"} {
 		t.Run(name, func(t *testing.T) {
@@ -39,7 +39,7 @@ func TestFundedAcceptanceExactTermsAndAuthority(t *testing.T) {
 			case "terms":
 				reply.Lease.SignedJobID = strings.Repeat("d", 64)
 			case "payload":
-				reply.Lease.CodexPayload = json.RawMessage(`{"type":"other"}`)
+				reply.Lease.XPayload = json.RawMessage(`{"type":"other"}`)
 			case "deadline":
 				reply.Lease.LeaseDeadline = time.Now().Add(-time.Second)
 			case "token":
@@ -82,7 +82,7 @@ func TestFundedAcceptanceExactTermsAndAuthority(t *testing.T) {
 	}
 }
 
-func TestAcceptanceFitsMaximalBoundedCodexPayloadAndRejectsOversize(t *testing.T) {
+func TestAcceptanceFitsMaximalBoundedXPayloadAndRejectsOversize(t *testing.T) {
 	var offer Lease
 	raw, err := os.ReadFile("../../api/fixtures/lease-offer.json")
 	if err != nil || json.Unmarshal(raw, &offer) != nil {
@@ -91,24 +91,17 @@ func TestAcceptanceFitsMaximalBoundedCodexPayloadAndRejectsOversize(t *testing.T
 	var payload map[string]any
 	offer.LeaseDeadline = time.Now().Add(time.Minute)
 	offer.SettlementDeadline = offer.LeaseDeadline
-	if json.Unmarshal(offer.CodexPayload, &payload) != nil {
+	if json.Unmarshal(offer.XPayload, &payload) != nil {
 		t.Fatal("invalid fixture")
 	}
-	for n := 10_000; n < 11_000; n++ {
-		prompt := strings.Repeat("\x01", n)
-		payload["input"] = []any{map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": prompt}}}}
-		encoded, _ := json.Marshal(payload)
-		if len(encoded) > 65536 {
-			break
-		}
-		offer.Prompt = prompt
-		offer.CodexPayload = encoded
-	}
+	payload["padding"] = strings.Repeat("x", 60_000)
+	encoded, _ := json.Marshal(payload)
+	offer.XPayload = encoded
 	accepted := offer
 	accepted.VerifierToken = strings.Repeat("c", 64)
 	reply, _ := json.Marshal(LeaseAcceptance{Version: Version, State: "leased", FundingAuthority: "production_receipt", Lease: accepted})
-	if len(reply) <= 131072 || len(reply) > maxReplyBytes {
-		t.Fatal("fixture does not exercise duplicated prompt envelope", len(reply))
+	if len(reply) > maxReplyBytes {
+		t.Fatal("fixture exceeds reply bound", len(reply))
 	}
 	for _, oversized := range []bool{false, true} {
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -129,7 +122,7 @@ func TestAcceptanceFitsMaximalBoundedCodexPayloadAndRejectsOversize(t *testing.T
 }
 
 func TestUnboundedOrPrefilledCommunityOfferDoesNotCallCoordinator(t *testing.T) {
-	offer := Lease{Version: Version, ServiceType: "codex", JobID: "synthetic", Attempt: "attempt", Fence: "fence", AcceptanceRequired: true, SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64), LeaseDeadline: time.Now().Add(time.Minute)}
+	offer := Lease{Version: Version, ServiceType: "x_read", JobID: "synthetic", Attempt: "attempt", Fence: "fence", AcceptanceRequired: true, SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64), LeaseDeadline: time.Now().Add(time.Minute)}
 	offer.SettlementDeadline = offer.LeaseDeadline
 	var calls int
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(503) }))
@@ -137,9 +130,9 @@ func TestUnboundedOrPrefilledCommunityOfferDoesNotCallCoordinator(t *testing.T) 
 	client := New(server.URL, "synthetic")
 	client.HTTP = server.Client()
 	for _, edit := range []func(*Lease){func(l *Lease) { l.AcceptanceRequired = false }, func(l *Lease) { l.VerifierToken = strings.Repeat("c", 64) }, func(l *Lease) { l.RequestSHA256 = "invalid" }, func(l *Lease) {
-		l.LeaseDeadline = time.Now().Add(MaxCodexOfferLifetime + OfferClockSkew + time.Second)
+		l.LeaseDeadline = time.Now().Add(MaxXOfferLifetime + OfferClockSkew + time.Second)
 		l.SettlementDeadline = l.LeaseDeadline
-	}, func(l *Lease) { l.SettlementDeadline = l.LeaseDeadline.Add(time.Second) }} {
+	}, func(l *Lease) { l.SettlementDeadline = l.LeaseDeadline.Add(time.Second) }, func(l *Lease) { l.ServiceType = "unknown" }} {
 		changed := offer
 		edit(&changed)
 		if _, err := client.Accept(context.Background(), changed); err == nil {
@@ -151,18 +144,15 @@ func TestUnboundedOrPrefilledCommunityOfferDoesNotCallCoordinator(t *testing.T) 
 	}
 }
 
-// The node receives the coordinator's stored terms digest, not its private
-// buyer quote. This test checks commitment preservation across denominations;
-// monetary validity and funding evidence belong to the coordinator tests.
 func TestFundedAcceptanceBindsMicroUSDQuoteCommitment(t *testing.T) {
 	termsDigest := func(asset string, atoms int64) string {
-		identity := fmt.Sprintf(`{"terms":{"nodeId":"synthetic-node","service":"codex","policyReference":"synthetic-v1","model":"gpt-5.6-luna","operation":"","maxInput":100,"maxOutput":20,"exchanges":1,"quote":{"asset":%q,"amountAtoms":%d,"pricingReference":"synthetic-price-v1"}},"requestHash":%q}`, asset, atoms, strings.Repeat("b", 64))
+		identity := fmt.Sprintf(`{"terms":{"nodeId":"synthetic-node","service":"x_read","policyReference":"x-relay-v1","operation":"search","exchanges":1,"quote":{"asset":%q,"amountAtoms":%d,"pricingReference":"synthetic-price-v1"}},"requestHash":%q}`, asset, atoms, strings.Repeat("b", 64))
 		sum := sha256.Sum256([]byte(identity))
 		return hex.EncodeToString(sum[:])
 	}
 	for _, denomination := range []string{"usd", "usdc", "usd_micros"} {
 		t.Run(denomination, func(t *testing.T) {
-			offer := Lease{Version: Version, ServiceType: "codex", JobID: "synthetic-quote", SignedJobID: termsDigest(denomination, 100), RequestSHA256: strings.Repeat("b", 64), Attempt: "attempt", Fence: "fence", Profile: "p", AcceptanceRequired: true, LeaseDeadline: time.Now().Add(time.Minute)}
+			offer := Lease{Version: Version, ServiceType: "x_read", JobID: "synthetic-quote", SignedJobID: termsDigest(denomination, 100), RequestSHA256: strings.Repeat("b", 64), Attempt: "attempt", Fence: "fence", Profile: "p", AcceptanceRequired: true, LeaseDeadline: time.Now().Add(time.Minute)}
 			offer.SettlementDeadline = offer.LeaseDeadline
 			otherDenomination := "usd_micros"
 			if denomination == otherDenomination {
@@ -195,8 +185,6 @@ func TestFundedAcceptanceBindsMicroUSDQuoteCommitment(t *testing.T) {
 	}
 }
 
-// acceptRetryServer answers acceptance requests from replies in order, then
-// accepts the exact offer. Each reply is a status, a Retry-After and a code.
 type acceptReply struct {
 	status     int
 	retryAfter string
@@ -243,14 +231,11 @@ func acceptRetryServer(t *testing.T, offer Lease, replies []acceptReply) (*Clien
 }
 
 func retryOffer(deadline time.Duration) Lease {
-	offer := Lease{Version: Version, ServiceType: "codex", JobID: "synthetic-retry", SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64), Attempt: "attempt", Fence: "fence", Profile: "p", AcceptanceRequired: true, LeaseDeadline: time.Now().Add(deadline)}
+	offer := Lease{Version: Version, ServiceType: "x_read", JobID: "synthetic-retry", SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64), Attempt: "attempt", Fence: "fence", Profile: "p", AcceptanceRequired: true, LeaseDeadline: time.Now().Add(deadline)}
 	offer.SettlementDeadline = offer.LeaseDeadline
 	return offer
 }
 
-// A busy or temporarily unavailable coordinator is asked again inside the same
-// acceptance, after each Retry-After (one second when absent, clamped to a
-// minute), with the identical request.
 func TestAcceptRetriesBusyAndUnavailableHonouringRetryAfter(t *testing.T) {
 	offer := retryOffer(time.Minute)
 	client, calls, _ := acceptRetryServer(t, offer, []acceptReply{{503, "2", "dispatch_busy"}, {503, "", "network_unavailable"}, {503, "600", "dispatch_busy"}})
@@ -268,7 +253,6 @@ func TestAcceptRetriesBusyAndUnavailableHonouringRetryAfter(t *testing.T) {
 	}
 }
 
-// At most three retries; the last busy answer is returned as the error.
 func TestAcceptRetryLimit(t *testing.T) {
 	offer := retryOffer(time.Minute)
 	busy := acceptReply{503, "1", "dispatch_busy"}
@@ -285,8 +269,6 @@ func TestAcceptRetryLimit(t *testing.T) {
 	}
 }
 
-// A caller that accepts only to report a rejection at once sends the
-// acceptance once, busy or not, as before acceptance retried.
 func TestAcceptWithoutRetrySendsOnce(t *testing.T) {
 	offer := retryOffer(time.Minute)
 	busy := acceptReply{503, "1", "dispatch_busy"}
@@ -297,15 +279,13 @@ func TestAcceptWithoutRetrySendsOnce(t *testing.T) {
 	if !errors.As(err, &status) || status.Code != "dispatch_busy" || calls.Load() != 1 {
 		t.Fatalf("calls %d, error %v", calls.Load(), err)
 	}
-	// An answered acceptance is unaffected.
+
 	client, calls, _ = acceptRetryServer(t, offer, nil)
 	if got, err := client.Accept(WithoutAcceptRetry(context.Background()), offer); err != nil || got.VerifierToken != strings.Repeat("c", 64) || calls.Load() != 1 {
 		t.Fatalf("calls %d, error %v", calls.Load(), err)
 	}
 }
 
-// A 429 rate_limited with a Retry-After of at most two seconds is asked again
-// after it: the coordinator's limiter refused before it read the request.
 func TestAcceptRetriesAShortRateLimit(t *testing.T) {
 	offer := retryOffer(time.Minute)
 	client, calls, _ := acceptRetryServer(t, offer, []acceptReply{{429, "1", "rate_limited"}, {429, "2", "rate_limited"}})
@@ -323,8 +303,6 @@ func TestAcceptRetriesAShortRateLimit(t *testing.T) {
 	}
 }
 
-// Refusals, longer or unstated rate limits and other unavailability are
-// final: one request each.
 func TestAcceptNeverRetriesRefusals(t *testing.T) {
 	for _, reply := range []acceptReply{{401, "1", "node_unauthorized"}, {404, "1", "attempt_unavailable"}, {409, "1", "attempt_conflict"}, {429, "3", "rate_limited"}, {429, "", "rate_limited"}, {429, "1", ""}, {400, "", "invalid_request"}, {503, "1", "dispatch_unavailable"}, {503, "1", ""}, {500, "1", "network_unavailable"}} {
 		offer := retryOffer(time.Minute)
@@ -339,10 +317,6 @@ func TestAcceptNeverRetriesRefusals(t *testing.T) {
 	}
 }
 
-// AcceptRefused holds only for answers that prove no lease exists for this
-// node: 400, 401, 404, 409 and 429, unless an earlier try was answered 503
-// network_unavailable, which may follow a committed acceptance. A 5xx, a
-// transport failure and an accepted but unreadable reply stay in doubt.
 func TestAcceptRefusedOnlyWhenNoLeaseCanExist(t *testing.T) {
 	for _, tc := range []struct {
 		replies []acceptReply
@@ -372,7 +346,7 @@ func TestAcceptRefusedOnlyWhenNoLeaseCanExist(t *testing.T) {
 			t.Fatalf("%+v: refused %v, error %v", tc.replies, AcceptRefused(err), err)
 		}
 	}
-	// No answer at all.
+
 	offer := retryOffer(time.Minute)
 	client, _, _ := acceptRetryServer(t, offer, nil)
 	client.Origin = "https://127.0.0.1:1"
@@ -381,8 +355,6 @@ func TestAcceptRefusedOnlyWhenNoLeaseCanExist(t *testing.T) {
 	}
 }
 
-// No retry starts later than 30 seconds before the lease deadline: the rest of
-// the lease belongs to provider work.
 func TestAcceptRetryStopsBeforeLeaseDeadline(t *testing.T) {
 	busy := acceptReply{503, "15", "dispatch_busy"}
 	offer := retryOffer(40 * time.Second)
@@ -391,12 +363,11 @@ func TestAcceptRetryStopsBeforeLeaseDeadline(t *testing.T) {
 	if _, err := client.Accept(context.Background(), offer); err == nil {
 		t.Fatal("busy acceptance authorized work")
 	}
-	// A retry would first wait out the 15-second Retry-After; five seconds
-	// leaves a slow runner's first TLS request room without hiding one.
+
 	if calls.Load() != 1 || time.Since(started) > 5*time.Second {
 		t.Fatalf("retried into the last 30 seconds: %d requests in %v", calls.Load(), time.Since(started))
 	}
-	// One-second waits fit twice before the margin, not three times.
+
 	unavailable := acceptReply{503, "", "network_unavailable"}
 	offer = retryOffer(acceptRetryMargin + 2500*time.Millisecond)
 	client, calls, _ = acceptRetryServer(t, offer, []acceptReply{unavailable, unavailable, unavailable, unavailable})
@@ -409,7 +380,6 @@ func TestAcceptRetryStopsBeforeLeaseDeadline(t *testing.T) {
 	}
 }
 
-// The real wait honours Retry-After plus jitter, and cancellation ends it.
 func TestAcceptRetryWaitsRetryAfterAndStopsOnCancel(t *testing.T) {
 	offer := retryOffer(time.Minute)
 	client, calls, arrivals := acceptRetryServer(t, offer, []acceptReply{{503, "1", "dispatch_busy"}})
@@ -422,8 +392,7 @@ func TestAcceptRetryWaitsRetryAfterAndStopsOnCancel(t *testing.T) {
 	}
 	client, calls, _ = acceptRetryServer(t, offer, []acceptReply{{503, "1", "dispatch_busy"}})
 	ctx, cancel := context.WithCancel(context.Background())
-	// Cancel only once the retry wait has begun: a fixed timer from the start
-	// could fire before a slow runner finishes the first TLS request.
+
 	var waiting time.Time
 	client.retryWait = func(time.Duration) time.Duration {
 		waiting = time.Now()
@@ -438,13 +407,9 @@ func TestAcceptRetryWaitsRetryAfterAndStopsOnCancel(t *testing.T) {
 	}
 }
 
-// The coordinator stamps a deadline up to its service's OfferLifetime ahead of
-// its own clock and delivers it within milliseconds. A node whose clock runs
-// slightly behind must still accept it; only a deadline beyond the skew margin
-// is unsafe.
 func TestValidOfferToleratesSlowLocalClock(t *testing.T) {
 	now := time.Now()
-	for _, service := range []string{"codex", "x_read", "reddit_read", "web"} {
+	for _, service := range []string{"x_read", "reddit_read", "web"} {
 		offer := Lease{Version: Version, ServiceType: service, JobID: "synthetic", Attempt: "attempt", Fence: "fence", AcceptanceRequired: true, SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64)}
 		lifetime := OfferLifetime(service)
 		for _, tc := range []struct {
@@ -460,24 +425,20 @@ func TestValidOfferToleratesSlowLocalClock(t *testing.T) {
 	}
 }
 
-// A web offer may run 300 s (its job deadline is creation + 298 s), so a
-// large page fits a slow uplink. An x_read offer may too: a search of four to
-// ten pages runs up to 298 s, and the offer need not say how many pages it
-// has. Codex keeps 120 s. The clock skew margin applies to all three.
 func TestValidOfferLifetimePerService(t *testing.T) {
 	now := time.Now()
 	web := readLeaseFixture(t, "lease-web-offer.json")
 	xRead := readLeaseFixture(t, "lease-x-pages10.json")
-	xRead.VerifierToken = "" // the offer form of the accepted fixture
+	xRead.VerifierToken = ""
 	redditRead := readLeaseFixture(t, "lease-reddit.json")
 	redditRead.VerifierToken = ""
 	redditRead.AcceptanceRequired = true
 	redditRead.SignedJobID = strings.Repeat("a", 64)
 	redditRead.RequestSHA256 = strings.Repeat("b", 64)
 	bare := Lease{Version: Version, ServiceType: "x_read", JobID: "synthetic", Attempt: "attempt", Fence: "fence", AcceptanceRequired: true, SignedJobID: strings.Repeat("a", 64), RequestSHA256: strings.Repeat("b", 64)}
-	codex := bare
-	codex.ServiceType = "codex"
-	if OfferLifetime("web") != 300*time.Second || OfferLifetime("x_read") != 300*time.Second || OfferLifetime("reddit_read") != 300*time.Second || OfferLifetime("codex") != 120*time.Second {
+	unknown := bare
+	unknown.ServiceType = "unknown"
+	if OfferLifetime("web") != 300*time.Second || OfferLifetime("x_read") != 300*time.Second || OfferLifetime("reddit_read") != 300*time.Second || OfferLifetime("unknown") != 0 {
 		t.Fatal("lifetimes")
 	}
 	for _, tc := range []struct {
@@ -499,9 +460,7 @@ func TestValidOfferLifetimePerService(t *testing.T) {
 		{bare, 121 * time.Second, true},
 		{bare, 298 * time.Second, true},
 		{bare, 306 * time.Second, false},
-		{codex, 121 * time.Second, true},
-		{codex, 130 * time.Second, false},
-		{codex, 298 * time.Second, false},
+		{unknown, 60 * time.Second, false},
 	} {
 		tc.offer.LeaseDeadline = now.Add(tc.ahead)
 		tc.offer.SettlementDeadline = tc.offer.LeaseDeadline

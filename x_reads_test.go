@@ -42,17 +42,15 @@ func TestLocalReadEvidence(t *testing.T) {
 func TestFullRegistryReadStatus(t *testing.T) {
 	d := privateTestDir(t)
 	s := runtimeStatus{Version: coordinator.Version, NodeID: "test-node", State: "running"}
-	for _, service := range []string{"codex", "x_read", "reddit_read"} {
+	for _, service := range []string{"x_read", "reddit_read"} {
 		for n := 0; n < maxProviderAccounts; n++ {
 			a := accountStatus{ID: fmt.Sprintf("same-local-account-id-%02d", n), Service: service, State: "ready", Capacity: 1, RestUntil: time.Now().UTC()}
-			if service != "codex" {
-				r := &worker.ProviderRead{HTTP: 200, Served: true, At: time.Now().Unix()}
-				a.Username = "test_user"
-				if service == "x_read" {
-					a.Reads = &worker.ProviderReads{Search: r, Profile: r, Post: r, Thread: r}
-				} else {
-					a.Reads = &worker.ProviderReads{Search: &worker.ProviderRead{HTTP: 403, At: r.At}, SubredditSearch: r, SubredditListing: r, PostInfo: r, PostComments: r}
-				}
+			r := &worker.ProviderRead{HTTP: 200, Served: true, At: time.Now().Unix()}
+			a.Username = "test_user"
+			if service == "x_read" {
+				a.Reads = &worker.ProviderReads{Search: r, Profile: r, Post: r, Thread: r}
+			} else {
+				a.Reads = &worker.ProviderReads{Search: &worker.ProviderRead{HTTP: 403, At: r.At}, SubredditSearch: r, SubredditListing: r, PostInfo: r, PostComments: r}
 			}
 			s.Accounts = append(s.Accounts, a)
 		}
@@ -66,10 +64,6 @@ func TestFullRegistryReadStatus(t *testing.T) {
 	}
 	for _, row := range got.Accounts {
 		switch row.Service {
-		case "codex":
-			if row.Reads != nil {
-				t.Fatal("unexpected results")
-			}
 		case "x_read":
 			if row.Reads == nil || row.Reads.Search.HTTP != 200 || row.Reads.Thread == nil {
 				t.Fatal("lost X evidence")

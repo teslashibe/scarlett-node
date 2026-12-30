@@ -8,9 +8,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
-// refreshRedditIdentities binds each current Reddit session to authenticated,
-// stamp-bound metadata. Unknown or duplicate identities add no admission slot.
-// Caller holds p.mu and has refreshed credential-local health first.
 func (p *servicePool) refreshRedditIdentities() {
 	p.redditIdentityError = false
 	if _, err := loadRedditIdentities(p.config.StateDir); err != nil && !os.IsNotExist(err) {

@@ -20,29 +20,24 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/attempts"
 	"github.com/teslashibe/scarlett-node/internal/config"
 	"github.com/teslashibe/scarlett-node/internal/coordinator"
+	"github.com/teslashibe/scarlett-node/internal/worker"
 )
 
 func communityOffer(t *testing.T) coordinator.Lease {
 	t.Helper()
-	l := testLease()
-	l.SettlementDeadline = l.LeaseDeadline
-	l.ServiceType = "codex"
-	l.AcceptanceRequired = true
-	l.SignedJobID = strings.Repeat("a", 64)
-	l.RequestSHA256 = strings.Repeat("b", 64)
-	l.CodexPayload = []byte(`{"type":"response.create","model":"gpt-5.6-luna","instructions":"You are a helpful assistant.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}],"stream":true,"store":false,"reasoning":{"effort":"low"},"text":{"verbosity":"low"}}`)
-	return l
+	return communityRedditOffer()
 }
 
 func TestCommunityAcceptanceBeforeProviderAndLostAcknowledgementRecovery(t *testing.T) {
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
 	for _, lost := range []bool{false, true} {
 		t.Run(map[bool]string{false: "acknowledged", true: "lost-acknowledgement"}[lost], func(t *testing.T) {
 			l := communityOffer(t)
-			dir := t.TempDir()
+			dir := privateTestDir(t)
 			marker := filepath.Join(dir, "synthetic-provider-calls")
 			prover := filepath.Join(dir, "synthetic-prover")
-			// A trusted local test helper writes proof_sent without contacting a provider.
-			script := "#!/bin/sh\nprintf 'called\\n' >> '" + marker + "'\nprintf '{\"status\":\"proof_sent\",\"verifier_sent_bytes\":0,\"verifier_received_bytes\":31,\"verifier_transport_layer\":\"tcp_payload\"}\\n'\n"
+			script := "#!/bin/sh\nprintf 'called\\n' >> '" + marker + "'\nprintf '{\"status\":\"proof_sent\",\"response\":\"" + syntheticRedditHTTPResponseBase64() + "\",\"verifier_sent_bytes\":0,\"verifier_received_bytes\":31,\"verifier_transport_layer\":\"tcp_payload\"}\\n'\n"
 			if err := os.WriteFile(prover, []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -56,7 +51,7 @@ func TestCommunityAcceptanceBeforeProviderAndLostAcknowledgementRecovery(t *test
 				}
 				if strings.HasSuffix(r.URL.Path, "/accept") {
 					pending, e := journal.Pending()
-					if e != nil || len(pending) != 1 || pending[0].ProviderAccountID != "selected-local-account" || pending[0].ProviderService != "codex" {
+					if e != nil || len(pending) != 1 || pending[0].ProviderAccountID != "selected-local-account" || pending[0].ProviderService != "reddit_read" {
 						t.Error("account was not pinned before acceptance")
 					}
 					acceptCalls.Add(1)
@@ -95,7 +90,7 @@ func TestCommunityAcceptanceBeforeProviderAndLostAcknowledgementRecovery(t *test
 					want, _ := json.Marshal(coordinator.Proven{Version: coordinator.Version, Attempt: l.Attempt, Fence: l.Fence})
 					pending, err := journal.Pending()
 					if err != nil || len(pending) != 1 || !bytes.Equal(body, want) || !bytes.Equal(pending[0].Body, want) || pending[0].SubmissionSHA256 != attempts.Hash(want) {
-						t.Error("local counters changed node-v1 body or hash", err)
+						t.Error("local counters changed node-v2 body or hash", err)
 					} else if traffic := pending[0].ProofTraffic; traffic == nil || !traffic.WorkerFinished || len(traffic.Samples) != 1 || traffic.Samples[0].State != "complete" || *traffic.Samples[0].SentBytes != 0 || *traffic.Samples[0].ReceivedBytes != 31 {
 						t.Error("accepted helper evidence not durable before submit")
 					}
@@ -105,15 +100,9 @@ func TestCommunityAcceptanceBeforeProviderAndLostAcknowledgementRecovery(t *test
 			defer server.Close()
 			client := coordinator.New(server.URL, "synthetic-credential")
 			client.HTTP = server.Client()
-			home := filepath.Join(dir, "codex")
-			if err := privateFixtureMkdir(home, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := writePrivateFixture(filepath.Join(home, "auth.json"), freshSyntheticCodexAuth(), 0600); err != nil {
-				t.Fatal(err)
-			}
-			cfg := config.Config{CodexHome: home, LocalAccountID: "selected-local-account", Executor: config.ExecutorServices, Services: []string{"codex"}, Profile: l.Profile, Verifier: "locally-configured.invalid:7047", Prover: prover, MaxInputBytes: 1024, MaxOutputTokens: 20, InferenceTimeout: 3 * time.Second}
-			code, err := submitLease(context.Background(), client, cfg, l, nil, journal)
+			session := writeSyntheticRedditSession(t, dir)
+			cfg := config.Config{RedditSession: session, LocalAccountID: "selected-local-account", Executor: config.ExecutorServices, Services: []string{"reddit_read"}, Profile: l.Profile, Verifier: "locally-configured.invalid:7047", Prover: prover, MaxInputBytes: 1024, InferenceTimeout: 3 * time.Second}
+			code, err := submitLease(context.Background(), client, cfg, l, journal)
 			if lost {
 				if err == nil || code != "" {
 					t.Fatal("lost acceptance was treated as execution")
@@ -137,7 +126,7 @@ func TestCommunityAcceptanceBeforeProviderAndLostAcknowledgementRecovery(t *test
 				t.Fatal("synthetic helper was not called once", e)
 			}
 			cfg.LocalAccountID = "different-local-account"
-			if _, err = submitLease(context.Background(), client, cfg, l, nil, journal); err == nil {
+			if _, err = submitLease(context.Background(), client, cfg, l, journal); err == nil {
 				t.Fatal("duplicate accepted lease executed")
 			}
 			pending, e := journal.Pending()
@@ -173,8 +162,8 @@ func TestCommunityAcceptanceBeforeProviderAndLostAcknowledgementRecovery(t *test
 func TestCommunityProviderRejectsLegacyUnfundedLease(t *testing.T) {
 	l := testLease()
 	j := testJournal(t, filepath.Join(t.TempDir(), "attempts"))
-	cfg := config.Config{Executor: config.ExecutorServices, Services: []string{"codex"}, Profile: l.Profile}
-	if code, err := submitLease(context.Background(), coordinator.New("https://unreachable.invalid", "synthetic"), cfg, l, nil, j); err == nil || code != "invalid_lease" {
+	cfg := config.Config{Executor: config.ExecutorServices, Services: []string{"reddit_read"}, Profile: l.Profile}
+	if code, err := submitLease(context.Background(), coordinator.New("https://unreachable.invalid", "synthetic"), cfg, l, j); err == nil || code != "invalid_lease" {
 		t.Fatal("legacy lease authorized provider work")
 	}
 	pending, err := j.Pending()
@@ -183,36 +172,33 @@ func TestCommunityProviderRejectsLegacyUnfundedLease(t *testing.T) {
 	}
 }
 
-func TestCodexAdmissionRechecksSelectedProfileBeforeAcceptance(t *testing.T) {
-	for _, change := range []string{"deleted", "replaced-expired", "replaced-unknown", "replaced-malformed", "replaced-too-short"} {
+func TestRedditAdmissionRechecksSelectedSessionBeforeAcceptance(t *testing.T) {
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
+	for _, change := range []string{"deleted", "replaced-session", "made-public"} {
 		t.Run(change, func(t *testing.T) {
 			p := multiPool(t)
-			selected, ok := p.acquireAccount("codex")
+			selected, ok := p.acquireAccount("reddit_read")
 			if !ok || selected.id != "one" {
 				t.Fatal("fresh account was not selected")
 			}
 			defer p.finishAccount(selected, "auth_required")
 			l := communityOffer(t)
-			path := filepath.Join(selected.config.CodexHome, "auth.json")
+			path := selected.config.RedditSession
 			var err error
 			switch change {
 			case "deleted":
 				err = os.Remove(path)
-			case "replaced-expired":
-				err = writePrivateFixture(path, syntheticCodexAuth(time.Now().Add(-time.Hour)), 0600)
-			case "replaced-unknown":
-				err = writePrivateFixture(path, []byte(`{"tokens":{"access_token":"synthetic-opaque","account_id":"synthetic"}}`), 0600)
-			case "replaced-malformed":
-				err = writePrivateFixture(path, []byte(`{"tokens":`), 0600)
-			case "replaced-too-short":
-				err = writePrivateFixture(path, syntheticCodexAuth(l.LeaseDeadline.Add(codexAdmissionClockMargin)), 0600)
+			case "replaced-session":
+				err = writePrivateFixture(path, []byte(redditCredential("changed")), 0600)
+			case "made-public":
+				err = makeFixturePublic(path)
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
 			var calls, rejects atomic.Int32
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				// The node rejects the offer it cannot cover, and nothing else.
 				var body coordinator.Rejection
 				if r.URL.Path == "/api/node/v1/jobs/"+l.JobID+"/reject" && json.NewDecoder(r.Body).Decode(&body) == nil && body.Reason == coordinator.RejectNoAccount && body.Attempt == l.Attempt && body.Fence == l.Fence {
 					rejects.Add(1)
@@ -227,17 +213,16 @@ func TestCodexAdmissionRechecksSelectedProfileBeforeAcceptance(t *testing.T) {
 			client.HTTP = server.Client()
 			j := testJournal(t, filepath.Join(privateTestDir(t), "attempts"))
 			c := selected.config
+			c.Executor = config.ExecutorServices
 			c.Profile = l.Profile
-			// An executable that would fail the test if invoked, even without a
-			// provider. Insufficient credentials must return before spawning it.
 			marker := filepath.Join(privateTestDir(t), "synthetic-provider-called")
 			c.Prover = marker + "-helper"
 			if err := os.WriteFile(c.Prover, []byte("#!/bin/sh\nprintf called > '"+marker+"'\nexit 1\n"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			code, err := submitLease(context.Background(), client, c, l, nil, j)
-			if code != codexLocalAuthExpired || err == nil || calls.Load() != 0 || rejects.Load() != 1 {
-				t.Fatal("invalid selected profile funded or submitted an offer")
+			code, err := submitLease(context.Background(), client, c, l, j)
+			if code != "service_unavailable" || err == nil || calls.Load() != 0 || rejects.Load() != 1 {
+				t.Fatal("invalid selected session funded or submitted an offer", code, err, calls.Load(), rejects.Load())
 			}
 			if _, err := os.Stat(marker); !os.IsNotExist(err) {
 				t.Fatal("provider helper executed without valid selected credentials")
@@ -246,13 +231,13 @@ func TestCodexAdmissionRechecksSelectedProfileBeforeAcceptance(t *testing.T) {
 			if err != nil || len(pending) != 0 {
 				t.Fatal("locally unaccepted offer became execution uncertainty")
 			}
-			// A healthy alternate profile must not substitute for the pinned one.
-			other, ok := p.acquireAccount("codex")
+			other, ok := p.acquireAccount("reddit_read")
 			if !ok || other.id != "two" {
 				t.Fatal("unrelated profile was blocked")
 			}
+			other.config.Executor = config.ExecutorServices
 			other.config.Profile = l.Profile
-			if _, err := submitLease(context.Background(), client, other.config, l, nil, j); err == nil || calls.Load() != 0 {
+			if _, err := submitLease(context.Background(), client, other.config, l, j); err == nil || calls.Load() != 0 {
 				t.Fatal("local rejection switched accounts or replayed acceptance")
 			}
 			p.finishAccount(other, "")
@@ -260,13 +245,15 @@ func TestCodexAdmissionRechecksSelectedProfileBeforeAcceptance(t *testing.T) {
 	}
 }
 
-func TestUnavailableCodexOfferNeverFundsThroughRejection(t *testing.T) {
-	p := poolFixture(t, "codex")
+func TestUnavailableRedditOfferNeverFundsThroughRejection(t *testing.T) {
+	worker.ResetRelayHaltForTests()
+	t.Cleanup(worker.ResetRelayHaltForTests)
+	p := poolFixture(t, "reddit_read")
 	c := p.config
 	c.Executor, c.Profile = config.ExecutorServices, "standard"
 	c.Credential, c.NodeID = "synthetic-credential", "synthetic-node"
 	c.JournalLimits = attempts.DefaultLimits()
-	if err := writePrivateFixture(filepath.Join(c.CodexHome, "auth.json"), syntheticCodexAuth(time.Now().Add(-time.Hour)), 0600); err != nil {
+	if err := os.Remove(c.RedditSession); err != nil {
 		t.Fatal(err)
 	}
 	reader, writer := io.Pipe()
@@ -278,8 +265,6 @@ func TestUnavailableCodexOfferNeverFundsThroughRejection(t *testing.T) {
 		if controlRoute(w, r) {
 			return
 		}
-		// No account can take the offer: the node rejects it at once, which
-		// funds nothing, instead of leaving it to expire.
 		var body coordinator.Rejection
 		if r.URL.Path == "/api/node/v1/jobs/"+l.JobID+"/reject" && json.NewDecoder(r.Body).Decode(&body) == nil && body.Reason == coordinator.RejectNoAccount {
 			rejects.Add(1)
@@ -293,11 +278,9 @@ func TestUnavailableCodexOfferNeverFundsThroughRejection(t *testing.T) {
 		}
 		var heartbeat coordinator.Heartbeat
 		if json.NewDecoder(r.Body).Decode(&heartbeat) != nil || heartbeat.Capacity != 0 || heartbeat.State != "exhausted" {
-			t.Error("expired account advertised usable capacity")
+			t.Error("missing account advertised usable capacity")
 		}
 		if heartbeats.Add(1) == 1 {
-			// Even an unsolicited offer delivered to a blocked node cannot
-			// trigger the rejection helper's funded acceptance.
 			json.NewEncoder(w).Encode(map[string]any{"leases": []coordinator.Lease{l}})
 		} else {
 			writer.Close()

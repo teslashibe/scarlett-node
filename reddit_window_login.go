@@ -29,8 +29,6 @@ type redditLoginTarget struct {
 	override string
 }
 
-// Match the routing precedence used by Reddit verification and reads. A
-// reconnect keeps its exact session override, even when defaults changed.
 func redditTarget(dir, id string, reconnect bool) (redditLoginTarget, string) {
 	var target redditLoginTarget
 	if !validAccountID(id) {
@@ -103,8 +101,6 @@ func redditWindowLoginCommand(input io.Reader, out io.Writer) error {
 	}, verifyRedditAccountSession)
 }
 
-// The owner pipe is held open for one operator action. EOF, timeout and closing
-// Chrome all end the operation without overwriting a saved account.
 func runRedditLogin(dir string, input io.Reader, out io.Writer, open redditOpener, verify redditSessionVerifier) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -143,7 +139,7 @@ func runRedditLogin(dir string, input io.Reader, out io.Writer, open redditOpene
 	if req.Action != "start" || !validAccountID(req.ID) {
 		return fail("invalid_input")
 	}
-	// One Reddit login lock for the window, password and batch sign-ins.
+
 	lock, err := localfs.LockPrivate(filepath.Join(dir, "reddit-login.lock"))
 	if err != nil {
 		return fail("login_busy")
@@ -200,8 +196,7 @@ func runRedditLogin(dir string, input io.Reader, out io.Writer, open redditOpene
 	if req.Reconnect {
 		args = []string{"reconnect", "reddit_read", req.ID}
 	}
-	// Guard the first verification immediately before provider I/O. The existing
-	// admission path checks identities, duplicate registrations and prior bytes.
+
 	first := true
 	bound := func(parent context.Context, s worker.RedditSession) (worker.VerifiedRedditIdentity, error) {
 		if first {

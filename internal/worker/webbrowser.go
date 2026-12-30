@@ -14,45 +14,28 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/diagnostics"
 )
 
-// BrowserTier is the node's hidden browser for web jobs in browser mode: the
-// bundled Scrapling helper driving the node's own verified Chrome for Testing
-// (internal/webruntime). main adapts the runtime's manager to it; tests use a
-// fake.
 type BrowserTier interface {
-	// Status is the tier's readiness now. It never blocks on the browser.
 	Status() BrowserStatus
-	// Prewarm starts the helper in the background if it is not running. It
-	// returns at once.
+
 	Prewarm()
-	// Fetch renders one page in a fresh browser context. ErrBrowserUnavailable
-	// means the page was never loaded: the tier was not ready or its helper
-	// could not start. Any other error is a failed fetch.
+
 	Fetch(ctx context.Context, req BrowserFetchRequest) (BrowserFetchResult, error)
 }
 
-// ErrBrowserUnavailable is a browser fetch that never ran.
 var ErrBrowserUnavailable = errors.New("browser tier unavailable")
 
-// BrowserStatus is the readiness of a BrowserTier. Ready means verified and
-// probed, not that a browser is running. Reason is one of the closed
-// heartbeat reasons when not ready.
 type BrowserStatus struct {
 	Ready    bool
 	Reason   string
 	Capacity int
-	// Version is the Chrome for Testing version, Engine the helper engine
-	// ("scrapling/0.4.15+scarlett.2") and UserAgent the pinned User-Agent the
-	// browser sends, which the proven re-fetch repeats.
+
 	Version, Engine, UserAgent string
-	// KillBytes is the browser tree size above which the node kills its
-	// browser, for the heartbeat; 0 when unknown.
+
 	KillBytes int64
-	// Solvers are the operator's captcha-solver providers the browser may
-	// use now (names only), for the heartbeat.
+
 	Solvers []string
 }
 
-// BrowserFetchRequest is one page for the helper (POST /v1/fetch).
 type BrowserFetchRequest struct {
 	URL            string `json:"url"`
 	Wait           string `json:"wait"`
@@ -63,58 +46,44 @@ type BrowserFetchRequest struct {
 	SolveChallenge bool   `json:"solve_challenge"`
 }
 
-// BrowserFetchResult is the helper's answer for one page. Cookies carry
-// values; everything else is safe to upload.
 type BrowserFetchResult struct {
-	Outcome string `json:"outcome"` // ok, timeout or failed
-	// Error is set when Outcome is not ok; too_large (the DOM was over the
-	// page ceiling, HTMLBytes is its size) and memory (the node killed the
-	// browser for memory, TreePeakBytes is how large it got) still let the
-	// job deliver the proven re-fetch.
+	Outcome string `json:"outcome"`
+
 	Error          string      `json:"error"`
 	FinalURL       string      `json:"final_url"`
 	StatusCode     int         `json:"status_code"`
 	Headers        [][2]string `json:"headers"`
 	SetCookieNames []string    `json:"set_cookie_names"`
 	ContentType    string      `json:"content_type"`
-	// HTMLPath is the DOM file of an ok result (empty DOM for a document
-	// that is not HTML), owned by the worker from Fetch on: it is deleted
-	// once uploaded or dropped. HTMLBytes and HTMLSHA256 describe it.
+
 	HTMLPath      string                        `json:"html_path"`
 	HTMLBytes     int64                         `json:"html_bytes"`
 	HTMLSHA256    string                        `json:"html_sha256"`
 	TreePeakBytes int64                         `json:"tree_peak_bytes"`
 	Cookies       []BrowserCookie               `json:"cookies"`
-	Challenge     string                        `json:"challenge"` // none, solved or unsolved
+	Challenge     string                        `json:"challenge"`
 	Redirects     []coordinator.BrowserRedirect `json:"redirects"`
 	StartedAtMS   int64                         `json:"started_at_ms"`
-	// Solver is "used", "needed" or "" (see coordinator.BrowserResult).
+
 	Solver string `json:"solver"`
 }
 
-// The browser failures that still produce a browser-result manifest.
 const (
 	BrowserErrorTooLarge = "too_large"
 	BrowserErrorMemory   = "memory"
 )
 
 const (
-	// webRefetchReserve is the part of a browser job kept after the browser
-	// phase for the proven re-fetch and the upload.
 	webRefetchReserve = 15 * time.Second
-	// webBrowserMinBudget is the shortest browser phase worth starting.
+
 	webBrowserMinBudget = 5 * time.Second
-	// webBrowserOverrun is how long past its own budget Go waits for the
-	// helper's answer before it gives up on the fetch.
+
 	webBrowserOverrun = time.Second
-	// webBrowserSettle bounds the wait for the upload and re-fetch to clean
-	// up once the report deadline has passed.
+
 	webBrowserSettle   = 2 * time.Second
 	maxBrowserFinalURL = 2048
 )
 
-// Upload bounds the coordinator validates; the node drops what would make it
-// refuse the whole copy.
 const (
 	maxBrowserHeaders     = 128
 	maxBrowserHeaderName  = 64
@@ -126,21 +95,13 @@ const (
 	maxBrowserContentType = 1024
 )
 
-// runBrowser serves a browser job (contract C.7). report is the deadline for
-// the job's report. The browser phase ends 15 s before it; then the upload of
-// the browser's result and the proven re-fetch run together, and the job is
-// proven if either the manifest was stored or the verifier holds a hop. A
-// DOM over the page ceiling, or a browser killed for memory, still runs the
-// re-fetch and posts a manifest saying so (dom too_large or memory), so the
-// coordinator can serve the re-fetch.
 func (w Web) runBrowser(ctx context.Context, l coordinator.Lease, plan webPlan, report time.Time) WebReport {
 	opts := *l.WebRequest.Browser
 	budget := min(time.Duration(opts.TimeoutMS)*time.Millisecond, time.Until(report.Add(-webRefetchReserve)))
 	if budget < webBrowserMinBudget {
 		return WebReport{Code: "expired"}
 	}
-	// The page's own host passes the egress guard before any browser work, so
-	// the browser is never started for a page the node would refuse.
+
 	_, host, err := canonicalWebURL(plan.URL)
 	if err != nil {
 		return WebReport{Code: "web_egress_denied"}
@@ -184,23 +145,20 @@ func (w Web) runBrowser(ctx context.Context, l coordinator.Lease, plan webPlan, 
 		browserCode = "web_browser_failed"
 	}
 	end(webDiagnosticOutcome(ctx, browserCode))
-	// What the manifest says about the DOM: uploaded, over the ceiling, or
-	// never rendered because the browser was killed for memory.
+
 	dom := ""
 	switch {
 	case browserCode == "" && res.HTMLPath != "" && res.HTMLBytes >= 0 && res.HTMLBytes <= coordinator.MaxBrowserHTMLBytes:
 		dom = coordinator.DOMOK
 	case browserCode == "":
-		// An ok answer without its DOM file is a broken helper.
+
 		browserCode = "web_browser_failed"
 	case err == nil && res.Error == BrowserErrorTooLarge && res.HTMLBytes > coordinator.MaxBrowserHTMLBytes:
 		dom = coordinator.DOMTooLarge
 	case err == nil && res.Error == BrowserErrorMemory && res.TreePeakBytes > 0:
 		dom = coordinator.DOMMemory
 	}
-	// The main document must be a public web page; otherwise the browser's
-	// result is dropped. The re-fetch still runs: the verifier authorizes its
-	// hops. A memory kill has no document to check.
+
 	upload := dom == coordinator.DOMMemory || dom != "" && res.StatusCode >= 100 && res.StatusCode <= 999
 	if dom != "" && dom != coordinator.DOMMemory && !browserFinalURLAllowed(res.FinalURL) {
 		upload = false
@@ -208,9 +166,7 @@ func (w Web) runBrowser(ctx context.Context, l coordinator.Lease, plan webPlan, 
 			browserCode = "web_browser_failed"
 		}
 	}
-	// No re-fetch follows a challenge the browser could not clear, or a main
-	// document answered 429: the site is limiting this node's address, and a
-	// second request from it seconds later only extends the limit.
+
 	refetch := res.Challenge != "unsolved" && res.StatusCode != http.StatusTooManyRequests
 
 	var (
@@ -246,8 +202,7 @@ func (w Web) runBrowser(ctx context.Context, l coordinator.Lease, plan webPlan, 
 			mu.Unlock()
 		}()
 	}
-	// Report once both are done, or at the report deadline: both run under
-	// it, so they end with it, and only their cleanup is waited for.
+
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 	select {
@@ -279,7 +234,6 @@ func (w Web) runBrowser(ctx context.Context, l coordinator.Lease, plan webPlan, 
 	return WebReport{Code: "web_browser_failed"}
 }
 
-// removeDOM deletes a DOM file and its gzip stream, if any.
 func removeDOM(path string) {
 	if path != "" {
 		_ = os.Remove(path)
@@ -287,9 +241,6 @@ func removeDOM(path string) {
 	}
 }
 
-// uploadBrowserResult builds the manifest, compresses the DOM (dom ok), sends
-// both and reports whether the coordinator stored the manifest. It deletes
-// the DOM file and its gzip stream when done.
 func (w Web) uploadBrowserResult(ctx context.Context, l coordinator.Lease, res BrowserFetchResult, dom string, status BrowserStatus, started time.Time, duration time.Duration, report time.Time) bool {
 	defer removeDOM(res.HTMLPath)
 	if w.Upload == nil {
@@ -301,8 +252,7 @@ func (w Web) uploadBrowserResult(ctx context.Context, l coordinator.Lease, res B
 		FinalURL: res.FinalURL, StatusCode: res.StatusCode, Headers: browserHeaders(res.Headers), SetCookieNames: browserCookieNames(res.SetCookieNames),
 		ContentType: browserContentType(res.ContentType), DOM: dom, Challenge: res.Challenge, TreePeakBytes: max(res.TreePeakBytes, 0),
 		Redirects: browserRedirects(res.Redirects), Browser: coordinator.BrowserInfo{Engine: status.Engine, Version: status.Version, UserAgent: status.UserAgent},
-		// Go's own clock bounds the browser phase: the start precedes the
-		// helper's and the duration covers it.
+
 		StartedAtMS: started.UnixMilli(), DurationMS: duration.Milliseconds(),
 	}
 	if result.Challenge != "solved" && result.Challenge != "unsolved" {
@@ -325,7 +275,7 @@ func (w Web) uploadBrowserResult(ctx context.Context, l coordinator.Lease, res B
 	case coordinator.DOMTooLarge:
 		result.HTMLBytes = res.HTMLBytes
 	case coordinator.DOMMemory:
-		// The browser died before the page finished: no document metadata.
+
 		result.FinalURL, result.StatusCode, result.Headers, result.SetCookieNames = "", 0, nil, nil
 		result.ContentType, result.Challenge, result.Redirects, result.Solver = "", "none", nil, ""
 	}
@@ -340,10 +290,6 @@ func (w Web) uploadBrowserResult(ctx context.Context, l coordinator.Lease, res B
 	return true
 }
 
-// browserFinalURLAllowed is the main-document rule: an absolute http or https
-// URL of at most 2048 bytes of printable ASCII, without userinfo, whose host
-// is not an X host. The coordinator applies the same rule to the final URL
-// and every redirect.
 func browserFinalURLAllowed(raw string) bool {
 	if len(raw) > maxBrowserFinalURL || !printableASCII(raw) {
 		return false
@@ -356,9 +302,6 @@ func browserFinalURLAllowed(raw string) bool {
 	return host != "" && !webHostUnder(host, webXHosts)
 }
 
-// browserHeaders keeps the response headers the coordinator accepts: token
-// names of at most 64 bytes, lowercased, printable ASCII values of at most
-// 4096 bytes, never set-cookie or cookie, at most 128 pairs and 65536 bytes.
 func browserHeaders(in [][2]string) [][2]string {
 	out := [][2]string{}
 	total := 0
@@ -393,8 +336,6 @@ func browserRedirects(in []coordinator.BrowserRedirect) []coordinator.BrowserRed
 	return out
 }
 
-// browserContentType keeps a content type the coordinator accepts: printable
-// ASCII of at most 1024 bytes; anything else is sent empty.
 func browserContentType(s string) string {
 	if len(s) > maxBrowserContentType || !printableASCII(s) {
 		return ""

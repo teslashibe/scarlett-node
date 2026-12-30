@@ -1,5 +1,3 @@
-// Build-time integrity verification of the packaged web browser runtime
-// archive; never extracts it and never starts Python or a browser.
 import {createHash} from 'node:crypto';
 import {readFileSync, lstatSync, realpathSync} from 'node:fs';
 import {join, resolve} from 'node:path';
@@ -22,7 +20,6 @@ function octal(block, at, length) {
  return parseInt(text, 8);
 }
 
-// Entries of an uncompressed POSIX/PAX tar: regular files only, in order.
 export function readTar(tar) {
  const entries = [];
  let at = 0, pax = null;
@@ -58,9 +55,6 @@ export function readTar(tar) {
  return entries;
 }
 
-// Checks web-runtime.json, the archive digest and size, the manifest-first
-// inventory (exact sizes and hashes, nothing unlisted or missing) and the
-// pinned browser files. Returns {pins, manifest}.
 export function verify(dir, expectedPlatform) {
  const pinsPath = join(dir, 'web-runtime.json');
  if (!lstatSync(pinsPath).isFile() || lstatSync(pinsPath).size > 65536) throw Error('Web runtime pins invalid');

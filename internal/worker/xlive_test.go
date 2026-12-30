@@ -19,27 +19,11 @@ import (
 	x "github.com/teslashibe/x-go"
 )
 
-// readOperations is every GraphQL operation x-go's read methods use; the
-// verifier's x.read allowlist must match it.
 var readOperations = []string{
 	"Viewer", "UserByRestId", "UserByScreenName", "UserTweets", "TweetResultByRestId", "TweetDetail", "SearchTimeline",
 	"Followers", "Following", "ListBySlug", "ListLatestTweetsTimeline", "ListMembers", "HomeTimeline", "HomeLatestTimeline",
 }
 
-// TestXLive pins an x.read job to the exact requests x-go builds for every read
-// method, then runs them through XTransport against a running verifier with a
-// real X session. Paginated methods follow the cursor to page 2, and search to
-// page 3, with each later page pinned to the cursor in the verifier's own copy
-// of the page before. Every pinned exchange must be fulfilled with a response
-// identical to what x-go parsed. A second job checks that live cheats are
-// rejected. It spends the session's X quota and never calls a write method.
-// SCARLETT_X_LIST_ID picks the public list to read.
-//
-//	SCARLETT_VERIFIER_TLS_CERT=/absolute/server.pem SCARLETT_VERIFIER_TLS_KEY=/absolute/private-key.pem \
-//	SCARLETT_VERIFIER_KEY=... scarlett-prover verifier
-//	SCARLETT_X_SESSION=path/to/session.json SCARLETT_PROVER=path/to/scarlett-prover \
-//	SCARLETT_VERIFIER=127.0.0.1:7047 SCARLETT_VERIFIER_API=http://127.0.0.1:7070 SCARLETT_VERIFIER_KEY=... \
-//	go test -tags xlive -run TestXLive -v ./internal/worker
 func TestXLive(t *testing.T) {
 	env := func(k string) string {
 		v := os.Getenv(k)
@@ -61,7 +45,6 @@ func TestXLive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
 
-	// @jack is 12; @jack follows only a handful of accounts, @elonmusk (44196397) over a thousand.
 	latest := x.WithSearchType(x.SearchLatest)
 	advanced := &x.AdvancedSearch{AllWords: "ethereum", Language: "en", ResultType: x.SearchLatest}
 	searchBitcoin := tweetRead(func(c *x.Client, cur string) (x.TweetPage, error) {
@@ -96,8 +79,7 @@ func TestXLive(t *testing.T) {
 			}
 			return nil, "", err
 		}},
-		// x-go (v1.13.0 through v1.18.8) sends listId to ListBySlug, which X rejects with HTTP 422;
-		// the rejection is still a proven exchange, but it never fulfils one.
+
 		{"GetList", 1, true, func(c *x.Client, _ string) ([]string, string, error) {
 			_, err := c.GetList(ctx, listID)
 			return nil, "", err
@@ -116,10 +98,6 @@ func TestXLive(t *testing.T) {
 		{"GetListMembers", 2, false, userRead(func(c *x.Client, cur string) (x.UserPage, error) { return c.GetListMembersPage(ctx, listID, 20, cur) })},
 	}
 
-	// Plan: record the requests x-go builds without sending them, the way a
-	// coordinator would pin a job. Client construction validates the session
-	// with Viewer and UserByRestId for the account, sent unproven here and
-	// pinned as the first two exchanges.
 	capt := &capture{forward: true}
 	planner, err := session.NewClient(ctx, x.WithHTTPClient(&http.Client{Timeout: time.Minute, Transport: capt}), x.WithRetry(1, time.Millisecond), x.WithMinRequestGap(0))
 	if err != nil {
@@ -145,7 +123,7 @@ func TestXLive(t *testing.T) {
 	var created struct{ Token string }
 	verifierAPI(t, ctx, http.MethodPost, api+"/v1/sessions", key, map[string]any{
 		"job_id": jobID, "attempt": "1", "ttl_seconds": 600,
-		"payload": map[string]any{"type": "x.read", "exchanges": p.specs, "max_attempts": len(p.specs) + 10},
+		"payload": map[string]any{"type": "x.read", "proof_mode": "relay", "proof_policy": "x-relay-v1", "exchanges": p.specs, "max_attempts": len(p.specs) + 10},
 	}, &created)
 
 	rec := &recorder{t: t, next: XTransport{Prover: prover, Verifier: verifierAddr, VerifierCA: os.Getenv("SCARLETT_VERIFIER_CA_FILE"), Token: created.Token}}
@@ -197,7 +175,7 @@ func TestXLive(t *testing.T) {
 			t.Errorf("no proven %s exchange", op)
 		}
 	}
-	// Only GetList's ListBySlug may stay pending, and only after a proven non-200.
+
 	listBySlug := firstPage["GetList"]
 	if status.Complete || len(status.Pending) != 1 || status.Pending[0] != listBySlug {
 		t.Errorf("pending exchanges %v (complete %v), want only %d (ListBySlug)", status.Pending, status.Complete, listBySlug)
@@ -219,18 +197,16 @@ func TestXLive(t *testing.T) {
 	t.Logf("%d pinned exchanges, %d fulfilled, %d proven: %s", len(p.specs), fulfilled, len(status.Exchanges), strings.Join(summary, " "))
 
 	t.Run("cheats", func(t *testing.T) {
-		// A two-page bitcoin search. The node tries a swapped search term, page 2
-		// before page 1, and page 2 with a cursor from another query, all of
-		// which X answers and the verifier must refuse to count.
+
 		cp := &plan{t: t, capture: capt}
 		cp.add("bitcoin page 1", func(cursor string) { searchBitcoin(planner, cursor) }, -1)
 		cp.add("bitcoin page 2", func(cursor string) { searchBitcoin(planner, cursor) }, 0)
 		cheatJob := jobID + "-cheats"
 		verifierAPI(t, ctx, http.MethodPost, api+"/v1/sessions", key, map[string]any{
 			"job_id": cheatJob, "attempt": "1", "ttl_seconds": 600,
-			"payload": map[string]any{"type": "x.read", "exchanges": cp.specs, "max_attempts": 8},
+			"payload": map[string]any{"type": "x.read", "proof_mode": "relay", "proof_policy": "x-relay-v1", "exchanges": cp.specs, "max_attempts": 8},
 		}, &created)
-		// The same client now proves its reads under the cheat job's token.
+
 		base, before := len(rec.bodies), rec.attempts
 		rec.t, rec.next = t, XTransport{Prover: prover, Verifier: verifierAddr, VerifierCA: os.Getenv("SCARLETT_VERIFIER_CA_FILE"), Token: created.Token}
 
@@ -273,8 +249,6 @@ func TestXLive(t *testing.T) {
 	})
 }
 
-// liveRead is one x-go read method. fetch gets page 1 for an empty cursor and
-// returns the item IDs and next cursor of paginated reads.
 type liveRead struct {
 	name    string
 	pages   int
@@ -296,7 +270,6 @@ func userRead(page func(c *x.Client, cursor string) (x.UserPage, error)) func(*x
 	}
 }
 
-// spec is one pinned exchange of an x.read job.
 type spec struct {
 	Operation    string          `json:"operation"`
 	QueryID      string          `json:"query_id"`
@@ -308,19 +281,6 @@ type spec struct {
 
 var errCaptured = errors.New("captured, not sent")
 
-// capture records the X GraphQL reads x-go makes. It forwards them unproven
-// while forward is set and otherwise fails them without sending anything.
-// Other requests, such as x-go's page and script fetches, go out unchanged.
-// TestXLiveRelay is the small live check for one proof mode: the four reads
-// the public catalog sells, each proven once, against the real x.com. It
-// spends exactly six X GraphQL requests: two unproven bootstrap reads that
-// x-go makes when a client is built, then four proven reads. One x-go client
-// does both, so there is no second bootstrap. SCARLETT_X_PROOF_MODE selects
-// relay (default) or mpc; run it twice to compare the modes on the same path.
-//
-//	SCARLETT_X_SESSION=... SCARLETT_PROVER=... SCARLETT_VERIFIER=127.0.0.1:7047 \
-//	SCARLETT_VERIFIER_API=http://127.0.0.1:7070 SCARLETT_VERIFIER_KEY=... \
-//	SCARLETT_X_PROOF_MODE=relay go test -tags xlive -count=1 -run 'TestXLiveRelay$' -v ./internal/worker
 func TestXLiveRelay(t *testing.T) {
 	env := func(k string) string {
 		v := os.Getenv(k)
@@ -334,8 +294,8 @@ func TestXLiveRelay(t *testing.T) {
 	if mode == "" {
 		mode = "relay"
 	}
-	if mode != "relay" && mode != "mpc" {
-		t.Fatalf("SCARLETT_X_PROOF_MODE %q is not relay or mpc", mode)
+	if mode != "relay" {
+		t.Fatalf("SCARLETT_X_PROOF_MODE %q is not relay", mode)
 	}
 	var session x.Session
 	data, err := os.ReadFile(sessionPath)
@@ -345,8 +305,6 @@ func TestXLiveRelay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	// One client. Construction sends Viewer and UserByRestId unproven; one
-	// retry only, so a failing read cannot silently spend more of the budget.
 	capt := &capture{forward: true}
 	client, err := session.NewClient(ctx, x.WithHTTPClient(&http.Client{Timeout: 5 * time.Minute, Transport: capt}), x.WithRetry(1, time.Millisecond), x.WithMinRequestGap(time.Second))
 	if err != nil {
@@ -356,7 +314,6 @@ func TestXLiveRelay(t *testing.T) {
 		t.Fatalf("session validation sent %d reads, want Viewer and UserByRestId", len(capt.got))
 	}
 
-	// Plan the four catalog reads without sending them.
 	capt.forward = false
 	p := &plan{t: t, capture: capt}
 	reads := []liveRead{
@@ -399,16 +356,12 @@ func TestXLiveRelay(t *testing.T) {
 		t.Fatalf("catalog reads not planned: %v", want)
 	}
 
-	payload := map[string]any{"type": "x.read", "exchanges": p.specs, "max_attempts": len(p.specs)}
-	if mode == "relay" {
-		payload["proof_mode"], payload["proof_policy"] = "relay", "x-relay-v1"
-	}
+	payload := map[string]any{"type": "x.read", "proof_mode": "relay", "proof_policy": "x-relay-v1", "exchanges": p.specs, "max_attempts": len(p.specs)}
 	jobID := fmt.Sprintf("xlive-%s-%d", mode, time.Now().UnixNano())
 	var created struct{ Token string }
 	verifierAPI(t, ctx, http.MethodPost, api+"/v1/sessions", key, map[string]any{"job_id": jobID, "attempt": "1", "ttl_seconds": 600, "payload": payload}, &created)
 
-	// The same client now proves its reads through the recorder.
-	rec := &recorder{t: t, next: XTransport{Prover: prover, Verifier: verifierAddr, VerifierCA: os.Getenv("SCARLETT_VERIFIER_CA_FILE"), Token: created.Token, Relay: mode == "relay"}}
+	rec := &recorder{t: t, next: XTransport{Prover: prover, Verifier: verifierAddr, VerifierCA: os.Getenv("SCARLETT_VERIFIER_CA_FILE"), Token: created.Token}}
 	capt.next = rec
 	for _, r := range reads {
 		start := time.Now()
@@ -443,8 +396,7 @@ func TestXLiveRelay(t *testing.T) {
 type capture struct {
 	forward bool
 	got     []spec
-	// next, when set, serves X reads after they are recorded, so one x-go
-	// client can plan and then prove without a second bootstrap.
+
 	next http.RoundTripper
 }
 
@@ -476,7 +428,6 @@ func (c *capture) RoundTrip(req *http.Request) (*http.Response, error) {
 	return nil, errCaptured
 }
 
-// plan builds a job's exchanges from captured x-go requests.
 type plan struct {
 	t       *testing.T
 	capture *capture
@@ -485,9 +436,6 @@ type plan struct {
 
 const cursorPlaceholder = "SCARLETT_CURSOR"
 
-// add pins the one X read call makes as the next exchange and returns its
-// index. With cursorFrom >= 0 the read is the page after that exchange: call
-// gets a placeholder cursor, which the exchange replaces with cursor_from.
 func (p *plan) add(name string, call func(cursor string), cursorFrom int) int {
 	p.t.Helper()
 	p.capture.got = nil
@@ -528,8 +476,6 @@ type xReadStatus struct {
 	Rejections []string `json:"rejections"`
 }
 
-// waitForVerifier returns the session status once the verifier has recorded
-// every attempt; the prover reports success before the verifier records it.
 func waitForVerifier(t *testing.T, ctx context.Context, api, jobID, key string, attempts int) xReadStatus {
 	t.Helper()
 	var status xReadStatus
@@ -542,7 +488,6 @@ func waitForVerifier(t *testing.T, ctx context.Context, api, jobID, key string, 
 	}
 }
 
-// checkPages requires two non-empty pages, a moved cursor and new items on the second page.
 func checkPages(t *testing.T, name string, first, second []string, cursor1, cursor2 string) {
 	t.Helper()
 	fresh := 0
@@ -578,7 +523,6 @@ func userIDs(users []x.User) []string {
 	return ids
 }
 
-// recorder keeps the proven response bodies x-go receives, in order.
 type recorder struct {
 	t           *testing.T
 	next        http.RoundTripper

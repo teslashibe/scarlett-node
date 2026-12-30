@@ -9,8 +9,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fakeCgroupRoot writes files (path relative to the root, contents) under a
-// new directory standing in for "/".
 func fakeCgroupRoot(t *testing.T, files map[string]string) string {
 	t.Helper()
 	root := t.TempDir()
@@ -28,10 +26,6 @@ func fakeCgroupRoot(t *testing.T, files map[string]string) string {
 
 const pod24 = uint64(24 << 30)
 
-// The cgroup limit is read from cgroup v2's memory.max at the process's own
-// cgroup and its ancestors (the tightest wins), else from cgroup v1's
-// memory.limit_in_bytes; "max", the v1 sentinel, junk and missing files are
-// no limit, and the walk never leaves /sys/fs/cgroup.
 func TestCgroupMemoryLimit(t *testing.T) {
 	const scope = "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice/cri-containerd-abc.scope"
 	v24, v16 := strconv.FormatUint(pod24, 10)+"\n", strconv.FormatUint(16<<30, 10)+"\n"
@@ -74,8 +68,6 @@ func TestCgroupMemoryLimit(t *testing.T) {
 	}
 }
 
-// The effective memory is min(host, limit); no limit, or one at or above
-// the host's memory, leaves the host's.
 func TestEffectiveMemory(t *testing.T) {
 	host := uint64(128 << 30)
 	for limit, want := range map[uint64]uint64{0: host, pod24: pod24, host: host, host + 1: host, 1 << 62: host, 16 << 30: 16 << 30} {
@@ -85,10 +77,6 @@ func TestEffectiveMemory(t *testing.T) {
 	}
 }
 
-// A 24 GiB pod on a 128 GiB host: the browser plans for 24 GiB,
-// passes the 8 GiB minimum, and at 4, 8 and 16 pages recycles and is killed
-// strictly inside the pod's limit. The host's memory alone would have put
-// the kill size at 32 GiB, above the limit.
 func TestPodThresholdsStayInsideTheCgroupLimit(t *testing.T) {
 	host := uint64(128 << 30)
 	root := fakeCgroupRoot(t, map[string]string{"proc/self/cgroup": "0::/\n", "sys/fs/cgroup/memory.max": strconv.FormatUint(pod24, 10) + "\n"})
@@ -110,8 +98,6 @@ func TestPodThresholdsStayInsideTheCgroupLimit(t *testing.T) {
 	}
 }
 
-// physicalMemory on this machine is the host's memory or a lower cgroup
-// limit, never more than the host's.
 func TestPhysicalMemoryIsBoundedByTheHost(t *testing.T) {
 	var info unix.Sysinfo_t
 	if err := unix.Sysinfo(&info); err != nil {

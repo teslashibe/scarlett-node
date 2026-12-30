@@ -7,8 +7,6 @@ import (
 	"testing"
 )
 
-// keys.go is generated from desktop/signing/identities.json; a pin can only
-// change together with the reviewed identities file.
 func TestReleasePinsMatchTheReviewedIdentities(t *testing.T) {
 	raw, err := os.ReadFile("../../desktop/signing/identities.json")
 	if err != nil {

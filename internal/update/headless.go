@@ -20,9 +20,6 @@ import (
 	"github.com/teslashibe/scarlett-node/internal/localfs"
 )
 
-// Layout is an installation made by the bundle's install.sh:
-// <root>/versions/<version>-<platform>/scarlett-node with <root>/current
-// linking to the active version directory.
 type Layout struct {
 	Root     string
 	Current  string
@@ -30,8 +27,6 @@ type Layout struct {
 	Platform string
 }
 
-// DetectLayout refuses anything but a binary inside an install.sh layout,
-// such as a desktop bundle, a container or a development build.
 func DetectLayout(exe string) (Layout, error) {
 	notLayout := fail(CodeNotInstalledLayout, errors.New("scarlett-node update works only for nodes installed with the bundle's install.sh"))
 	if !headlessPlatforms[Platform()] {
@@ -63,7 +58,6 @@ func DetectLayout(exe string) (Layout, error) {
 	return Layout{Root: root, Current: dir, Version: version, Platform: Platform()}, nil
 }
 
-// NodeStatus is the part of the node's status.json the updater reads.
 type NodeStatus struct {
 	State          string    `json:"state"`
 	UpdatedAt      time.Time `json:"updated_at"`
@@ -74,7 +68,6 @@ type NodeStatus struct {
 	NodeID         string    `json:"node_id"`
 }
 
-// Headless updates an install.sh installation.
 type Headless struct {
 	Layout   Layout
 	Bin      string
@@ -84,7 +77,7 @@ type Headless struct {
 	State    StateFile
 	Running  string
 	Platform string
-	// Node hooks, supplied by the CLI from the node's own local commands.
+
 	Status         func() (NodeStatus, error)
 	Drained        func() (bool, error)
 	Drain          func() error
@@ -99,7 +92,6 @@ type Headless struct {
 
 func (h *Headless) printf(format string, args ...any) { fmt.Fprintf(h.Out, format+"\n", args...) }
 
-// CheckResult is what `scarlett-node update check` reports.
 type CheckResult struct {
 	Current   string `json:"current"`
 	Latest    string `json:"latest"`
@@ -111,7 +103,6 @@ type CheckResult struct {
 	Changelog string `json:"changelog"`
 }
 
-// Check reads the manifest and the node's last release notice.
 func (h *Headless) Check(ctx context.Context) (CheckResult, *Manifest, error) {
 	m, err := h.Client.Manifest(ctx)
 	if err != nil {
@@ -130,14 +121,10 @@ func (h *Headless) Check(ctx context.Context) (CheckResult, *Manifest, error) {
 	return r, m, nil
 }
 
-// ApplyOptions select an automatic or an explicit install.
 type ApplyOptions struct {
-	// Auto applies the rollout window and skips failed versions.
 	Auto bool
 }
 
-// Apply downloads, verifies, drains, installs, restarts and checks one update,
-// rolling back to the previous version when the new one fails its checks.
 func (h *Headless) Apply(ctx context.Context, opts ApplyOptions) error {
 	lock, err := localfs.LockPrivate(filepath.Join(h.Layout.Root, ".update-lock"))
 	if err != nil {
@@ -226,8 +213,6 @@ func (h *Headless) Apply(ctx context.Context, opts ApplyOptions) error {
 	return nil
 }
 
-// due is when an optional update installs on this node: its first sighting
-// plus this node's fixed place in the rollout window.
 func (h *Headless) due(version string) (time.Time, error) {
 	nodeID := ""
 	if st, err := h.Status(); err == nil {
@@ -269,11 +254,6 @@ func (h *Headless) finish(owner, phase, reason, version string, failed bool) err
 	return err
 }
 
-// drainIdle pauses new work and waits until no accepted job is in flight. It
-// never stops or kills accepted work: after the timeout it resumes and gives up.
-// The in-flight count is trusted only from a status the node wrote after it
-// saw the pause ("draining"): a job accepted in the instant before the pause
-// is counted there, while an older status may not show it yet.
 func (h *Headless) drainIdle(ctx context.Context) (string, error) {
 	st, err := h.Status()
 	if err != nil || (st.State != "running" && st.State != "draining") || time.Since(st.UpdatedAt) > 2*time.Minute {
@@ -319,8 +299,6 @@ func (h *Headless) drainIdle(ctx context.Context) (string, error) {
 	}
 }
 
-// health requires the new binary to start and report its release and, when
-// the user service runs the node, a fresh running status from that release.
 func (h *Headless) health(ctx context.Context, version string) error {
 	out, err := exec.CommandContext(ctx, filepath.Join(h.Layout.Root, "current", "scarlett-node"), "update", "version").Output()
 	var reported struct {
@@ -362,8 +340,6 @@ func (h *Headless) restore(ctx context.Context, previous string) error {
 	return nil
 }
 
-// Rollback reinstalls the version that was active before the last update.
-// Like an update, it waits for accepted jobs to finish before restarting.
 func (h *Headless) Rollback(ctx context.Context) error {
 	lock, err := localfs.LockPrivate(filepath.Join(h.Layout.Root, ".update-lock"))
 	if err != nil {
@@ -408,7 +384,6 @@ func (h *Headless) Rollback(ctx context.Context) error {
 	return err
 }
 
-// previousVersion is the highest installed version below the active one.
 func previousVersion(l Layout) (string, error) {
 	entries, err := os.ReadDir(filepath.Join(l.Root, "versions"))
 	if err != nil {
@@ -450,9 +425,6 @@ func lastLine(s string) string {
 	return s
 }
 
-// extractBundle unpacks a verified bundle into a private directory. Entries
-// must be directories or regular files inside the bundle's single top
-// directory.
 func extractBundle(archive, dir string, t Target) (string, func(), error) {
 	work, err := os.MkdirTemp(dir, "extract-"+t.Version+"-")
 	if err != nil {
@@ -485,7 +457,7 @@ func extractBundle(archive, dir string, t Target) (string, func(), error) {
 			return bad("is invalid")
 		}
 		if strings.HasPrefix(filepath.Base(hdr.Name), "._") {
-			continue // AppleDouble metadata from a Mac tar, never bundle content
+			continue
 		}
 		name := filepath.FromSlash(strings.TrimSuffix(hdr.Name, "/"))
 		if name != top && !strings.HasPrefix(name, top+string(filepath.Separator)) || filepath.Clean(name) != name || strings.Contains(hdr.Name, "..") {
@@ -515,8 +487,7 @@ func extractBundle(archive, dir string, t Target) (string, func(), error) {
 				return bad("could not be extracted")
 			}
 		case tar.TypeSymlink, tar.TypeLink:
-			// Bundles hold only regular files (install.sh refuses links too).
-			// A link could also chain through another link out of the bundle.
+
 			return bad("has a link")
 		default:
 			return bad("has an unsupported entry")

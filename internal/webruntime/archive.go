@@ -1,9 +1,3 @@
-// Package webruntime supervises the node's web browser tier: the packaged
-// Python runtime (extracted from one pinned archive), the pinned Chrome for
-// Testing (downloaded and verified by the node), the loopback egress proxy and
-// deny listener, and the scarlett_web_helper process that renders pages.
-//
-// Nothing here logs a URL, host, header, cookie, page or path.
 package webruntime
 
 import (
@@ -29,15 +23,13 @@ const (
 	driverNodeVer    = "22.23.3"
 	maxPinsBytes     = 64 << 10
 	maxManifestBytes = 4 << 20
-	// Free space required before extracting or downloading, and at helper start.
-	minFreeBytes      = 3 << 29 // 1.5 GiB
+
+	minFreeBytes      = 3 << 29
 	minStartFreeBytes = 512 << 20
 )
 
-// Test hooks.
 var diskFree = freeBytes
 
-// Pins is web-runtime.json, shipped beside the archive in the resource directory.
 type Pins struct {
 	SchemaVersion    int    `json:"schemaVersion"`
 	Platform         string `json:"platform"`
@@ -53,7 +45,6 @@ type Pins struct {
 	BrowserZipSHA256 string `json:"browserZipSha256"`
 }
 
-// Manifest is the archive's first entry: the exact extracted tree.
 type Manifest struct {
 	SchemaVersion    int        `json:"schemaVersion"`
 	Platform         string     `json:"platform"`
@@ -67,14 +58,12 @@ type Manifest struct {
 	Files            []Entry    `json:"files"`
 }
 
-// DriverNode is the x-login runtime's Node that runs the Playwright driver.
 type DriverNode struct {
 	Path    string `json:"path"`
 	SHA256  string `json:"sha256"`
 	Version string `json:"version"`
 }
 
-// Entry is one regular file of the extracted runtime.
 type Entry struct {
 	Path   string `json:"path"`
 	SHA256 string `json:"sha256"`
@@ -82,7 +71,6 @@ type Entry struct {
 	Exec   bool   `json:"exec,omitempty"`
 }
 
-// Root is an extracted runtime with its parsed pins and browser pin.
 type Root struct {
 	Dir      string
 	Resource string
@@ -91,7 +79,6 @@ type Root struct {
 	Browser  BrowserPin
 }
 
-// Python is the interpreter's absolute path.
 func (r Root) Python() string {
 	return filepath.Join(r.Dir, filepath.FromSlash(r.Manifest.Interpreter))
 }
@@ -112,7 +99,6 @@ func nodeName() string {
 	return "node"
 }
 
-// readPins reads and checks web-runtime.json for this host.
 func readPins(resourceDir string) (Pins, error) {
 	var p Pins
 	info, err := os.Lstat(filepath.Join(resourceDir, "web-runtime.json"))
@@ -140,13 +126,6 @@ func readPins(resourceDir string) (Pins, error) {
 	return p, nil
 }
 
-// Ensure returns the extracted runtime for the packaged archive, extracting it
-// on first use into <state>/web-runtime/<archiveSha256[:16]>. Extraction
-// streams the archive once: the manifest must come first and match its pin,
-// every later entry must be a listed regular file with its exact size and
-// hash, nothing may be missing, and the whole archive must match its digest.
-// Only then is the staging directory renamed into place. Ensure does not hash
-// an existing extraction; Verify does.
 func Ensure(cfg Config) (Root, error) {
 	if !filepath.IsAbs(cfg.ResourceDir) || !filepath.IsAbs(cfg.StateDir) {
 		return Root{}, fail(ReasonRuntimeMissing, "fixed absolute resource and state paths required")
@@ -181,7 +160,7 @@ func Ensure(cfg Config) (Root, error) {
 		if err == nil {
 			return root, nil
 		}
-		// A damaged extraction is rebuilt from the verified archive.
+
 		if err = removeTree(final); err != nil {
 			return Root{}, fail(ReasonRuntimeInvalid, "damaged runtime could not be removed")
 		}
@@ -320,8 +299,6 @@ func parseManifest(raw []byte, pins Pins) (Manifest, error) {
 	return m, nil
 }
 
-// loadRoot parses an extracted runtime: the manifest against its pin, and
-// the pinned browser files against their manifest entries.
 func loadRoot(dir, resource string, pins Pins) (Root, error) {
 	root := Root{Dir: dir, Resource: resource, Pins: pins}
 	raw, err := readSmall(filepath.Join(dir, "manifest.json"), maxManifestBytes)
@@ -357,9 +334,6 @@ func readSmall(p string, limit int64) ([]byte, error) {
 	return os.ReadFile(p)
 }
 
-// Verify hashes the whole extracted runtime: no links or special files,
-// every listed file with its exact size and hash, nothing unlisted, and the
-// x-login Node the driver runs on equal to the manifest's pin.
 func Verify(root Root) error {
 	invalid := func(what string) error { return fail(ReasonRuntimeInvalid, what) }
 	raw, err := readSmall(filepath.Join(root.Dir, "manifest.json"), maxManifestBytes)
@@ -407,8 +381,6 @@ func Verify(root Root) error {
 	return nil
 }
 
-// verifyQuick is the per-start check: every listed file is present, regular,
-// with its exact size and (on Unix) its executable bit. It hashes nothing.
 func verifyQuick(root Root) error {
 	for _, e := range root.Manifest.Files {
 		info, err := os.Lstat(filepath.Join(root.Dir, filepath.FromSlash(e.Path)))
@@ -420,8 +392,6 @@ func verifyQuick(root Root) error {
 	return nil
 }
 
-// gcRuntimes removes every other extracted runtime version and any partial
-// extraction. Call it only once the current runtime's helper has started.
 func gcRuntimes(stateDir, keep string) error {
 	base := filepath.Join(stateDir, "web-runtime")
 	entries, err := os.ReadDir(base)

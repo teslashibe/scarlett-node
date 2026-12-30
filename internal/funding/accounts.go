@@ -24,9 +24,6 @@ func discriminator(data []byte, name string) bool {
 }
 func keyAt(data []byte, offset int) (k Key) { copy(k[:], data[offset:offset+32]); return }
 
-// CheckAccounts validates one consistent finalized account snapshot. All
-// addresses, owners, discriminators, mint/treasury pins and immutable job terms
-// must agree; a different escrow cannot stand in for this job's escrow.
 func CheckAccounts(t Trust, q Quote, kind byte, config, job, escrow Account) error {
 	if t.Validate() != nil || q.Version != 2 || q.Program != t.Program || q.Config != t.Config || q.Genesis != t.Genesis || kind > 1 || config.Owner != t.Program || job.Owner != t.Program || config.Executable || job.Executable || escrow.Executable || len(config.Data) != 338 || len(job.Data) != 218 || len(escrow.Data) != 165 || !discriminator(config.Data, "Config") || !discriminator(job.Data, "Job") {
 		return ErrInvalid

@@ -19,8 +19,6 @@ type pooledAccount struct {
 	spec               providerAccount
 	entry              *serviceEntry
 	removed            bool
-	renewing           *renewalAttempt
-	renewAfter         time.Time
 	identity           worker.VerifiedXIdentity
 	redditIdentity     worker.VerifiedRedditIdentity
 	redditReadIdentity worker.VerifiedRedditIdentity
@@ -38,7 +36,7 @@ type accountLease struct {
 	redditStamp    string
 	redditIdentity string
 	quotaUntil     time.Time
-	// browser marks a web lease that holds a browser slot too.
+
 	browser bool
 }
 type accountStatus struct {
@@ -53,7 +51,6 @@ type accountStatus struct {
 	Username  string                `json:"username,omitempty"`
 }
 type savedAccountHealth struct {
-	// Older readers ignore this optional marker and conservatively quarantine.
 	LocalAuthInvalid bool      `json:"local_auth_invalid,omitempty"`
 	State            string    `json:"state"`
 	Error            string    `json:"error,omitempty"`
@@ -93,11 +90,9 @@ func (p *servicePool) initAccounts() {
 		return
 	}
 	p.accounts = map[string]*pooledAccount{}
-	for _, kind := range []string{"codex", "x_read", "reddit_read"} {
-		path := p.config.CodexHome
-		if kind == "x_read" {
-			path = p.config.XSession
-		} else if kind == "reddit_read" {
+	for _, kind := range []string{"x_read", "reddit_read"} {
+		path := p.config.XSession
+		if kind == "reddit_read" {
 			path = p.config.RedditSession
 		}
 		p.accounts[kind+":legacy"] = &pooledAccount{spec: providerAccount{"legacy", kind, path, p.entries[kind].capacity}, entry: p.entries[kind]}
@@ -131,9 +126,7 @@ func (p *servicePool) initAccounts() {
 			p.healthError = true
 			return
 		}
-		// The marker only qualifies a local auth_required state. Drop it from any
-		// other state rather than reject the file: without it the account is
-		// quarantined conservatively, as an older reader would do.
+
 		if h.LocalAuthInvalid && (h.State != "auth_required" || h.Error != "auth_required") {
 			h.LocalAuthInvalid = false
 			p.saved[key] = h
@@ -148,7 +141,7 @@ func (p *servicePool) initAccounts() {
 	}
 }
 func validSavedKey(key string) bool {
-	for _, kind := range []string{"codex", "x_read", "reddit_read"} {
+	for _, kind := range []string{"x_read", "reddit_read"} {
 		prefix := kind + ":"
 		if len(key) > len(prefix) && key[:len(prefix)] == prefix {
 			return validAccountID(key[len(prefix):]) || key[len(prefix):] == "legacy"
@@ -179,9 +172,6 @@ func (p *servicePool) saveHealth() {
 	}
 }
 
-// refreshAccounts returns false only while using the legacy single-account
-// configuration. Once a private account file is observed, missing or invalid
-// replacements fail closed rather than silently re-enabling legacy accounts.
 func (p *servicePool) refreshAccounts(now time.Time) bool {
 	p.initAccounts()
 	if p.healthError {
@@ -229,12 +219,7 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 			}
 			p.accounts[key] = a
 		} else if a.spec.Path != spec.Path {
-			// A changed credential location drains the selected snapshot. Admission
-			// waits for its outstanding work, retaining cooldown under this local ID.
-			if a.entry.inFlight > 0 || a.renewing != nil {
-				if a.renewing != nil {
-					a.renewing.cancel()
-				}
+			if a.entry.inFlight > 0 {
 				continue
 			}
 			a.spec.Path = spec.Path
@@ -247,17 +232,12 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 	_, helperErr := exec.LookPath(p.config.Prover)
 	for key, a := range p.accounts {
 		if a.removed {
-			if a.renewing != nil {
-				a.renewing.cancel()
-			}
-			if a.entry.inFlight == 0 && a.renewing == nil {
+			if a.entry.inFlight == 0 {
 				delete(p.accounts, key)
 			}
 			continue
 		}
-		if a.renewing == nil {
-			refreshAccount(a, now, helperErr != nil)
-		}
+		refreshAccount(a, now, helperErr != nil)
 	}
 	p.refreshXIdentities(now)
 	p.refreshRedditIdentities()
@@ -276,7 +256,7 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 				continue
 			}
 			s.inFlight += a.entry.inFlight
-			held := p.renewalHolds(a) || kind == "x_read" && p.xRecoveryHolds(a)
+			held := kind == "x_read" && p.xRecoveryHolds(a)
 			identityUnavailable := kind == "x_read" && (p.xIdentityError || a.identity.ID == "" || a.duplicate) || kind == "reddit_read" && (p.redditIdentityError || a.redditIdentity.ID == "" || a.duplicate)
 			if !a.removed && !held && (a.entry.state == "ready" || a.entry.state == "configured") {
 				if kind == "x_read" {
@@ -304,10 +284,8 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 				unreachable = true
 			}
 		}
-		ceiling := p.config.CodexConcurrency
-		if kind == "x_read" {
-			ceiling = p.config.XConcurrency
-		} else if kind == "reddit_read" {
+		ceiling := p.config.XConcurrency
+		if kind == "reddit_read" {
 			ceiling = p.config.RedditConcurrency
 		}
 		s.capacity = min(ceiling, s.inFlight+available)
@@ -334,13 +312,8 @@ func (p *servicePool) refreshAccounts(now time.Time) bool {
 }
 func refreshAccount(a *pooledAccount, now time.Time, helperMissing bool) {
 	s := a.entry
-	path, open := a.spec.Path, localfs.OpenPrivate
-	if a.spec.Service == "codex" {
-		// codex-cli and open-agent-api write auth.json with an inherited Windows
-		// DACL; X sessions are written by the node itself.
-		path, open = filepath.Join(path, "auth.json"), localfs.OpenPrivateInherited
-	}
-	f, e := open(path)
+	path := a.spec.Path
+	f, e := localfs.OpenPrivate(path)
 	var info os.FileInfo
 	if e == nil {
 		info, e = f.Stat()
@@ -353,16 +326,11 @@ func refreshAccount(a *pooledAccount, now time.Time, helperMissing bool) {
 		configured = true
 	}
 	configured = configured && (a.spec.Service != "x_read" || worker.XConfigured(path)) && (a.spec.Service != "reddit_read" || worker.RedditConfigured(path))
-	if a.spec.Service == "codex" {
-		configured = configured && codexAdmissionValid(a.spec.Path, codexAdmissionWindow(now))
-	}
 	wasLocalInvalid := s.localAuthInvalid
 	stampChanged := stamp != s.stamp
 	if s.state == "" || stampChanged {
 		s.stamp = stamp
 		s.localAuthInvalid = false
-		// Credential changes can repair authentication, but do not erase a known
-		// quota cooldown (including one restored after a process restart).
 		if s.restUntil.IsZero() || !now.Before(s.restUntil) {
 			s.lastError = ""
 			s.state = "configured"
@@ -371,15 +339,11 @@ func refreshAccount(a *pooledAccount, now time.Time, helperMissing bool) {
 		}
 	}
 	if !configured {
-		// Preserve real provider denial even as its unchanged credential ages.
-		if stampChanged || s.state != "auth_required" || s.localAuthInvalid {
-			s.localAuthInvalid = a.spec.Service == "codex"
-		}
 		s.state, s.lastError = "auth_required", "auth_required"
 		return
 	}
 	if s.state == "auth_required" && s.localAuthInvalid {
-		// Only local evaluation sets this marker, and it no longer holds.
+
 		s.localAuthInvalid = false
 		if s.restUntil.IsZero() || !now.Before(s.restUntil) {
 			s.state, s.lastError = "configured", ""
@@ -389,7 +353,7 @@ func refreshAccount(a *pooledAccount, now time.Time, helperMissing bool) {
 	}
 	if !s.restUntil.IsZero() && !now.Before(s.restUntil) {
 		s.restUntil = time.Time{}
-		// A quota timer cannot repair an independent authentication failure.
+
 		if s.state != "auth_required" {
 			s.state, s.lastError = "configured", ""
 		}
@@ -412,11 +376,11 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 	now := time.Now()
 	p.refresh(now)
 	if kind == "web" {
-		// A browser-mode web lease asks for operation "browser".
+
 		return p.acquireWebLocked(len(operation) == 1 && operation[0] == "browser")
 	}
 	s := p.entries[kind]
-	if s == nil || !s.enabled || p.healthError || p.accountsError {
+	if s == nil || !s.enabled || p.healthError || p.accountsError || worker.RelayHalted() {
 		return nil, false
 	}
 	capacity := s.capacity
@@ -498,7 +462,7 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 		idx := (p.next[kind] + offset) % len(keys)
 		a := p.accounts[keys[idx]]
 		e := a.entry
-		if p.renewalHolds(a) || e.inFlight >= e.capacity || e.state != "configured" && e.state != "ready" {
+		if e.inFlight >= e.capacity || e.state != "configured" && e.state != "ready" {
 			continue
 		}
 		stamp := ""
@@ -538,9 +502,7 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 	p.next[kind] = (chosenIdx + 1) % len(keys)
 	c := p.config
 	c.LocalAccountID = a.spec.ID
-	if kind == "codex" {
-		c.CodexHome = a.spec.Path
-	} else if kind == "x_read" {
+	if kind == "x_read" {
 		c.XSession = a.spec.Path
 		c.ExpectedXStamp, c.ExpectedXIdentity = chosenStamp, a.identity.ID
 		c.XMinGap = p.xWarmupStageGap(a.identity.ID, now)
@@ -565,9 +527,6 @@ func (p *servicePool) acquireAccount(kind string, operation ...string) (*account
 	return lease, true
 }
 
-// bindCoordinatorLease attaches public coordinator identifiers to the selected
-// account's occupied slot. It runs before worker execution; references remain
-// until its report returns and finishAccount releases the account.
 func (p *servicePool) bindCoordinatorLease(account *accountLease, l coordinator.Lease) {
 	if account == nil || l.ServiceType != account.kind {
 		return
@@ -575,7 +534,7 @@ func (p *servicePool) bindCoordinatorLease(account *accountLease, l coordinator.
 	ref := coordinator.ActiveLease{JobID: l.JobID, Attempt: l.Attempt, Fence: l.Fence}
 	if !ref.Valid() {
 		return
-	} // Opaque legacy or synthetic identifiers stay additive.
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.activeCoordinatorLeases == nil {
@@ -619,7 +578,7 @@ func (p *servicePool) finishAccount(l *accountLease, code string) {
 	if l.kind == "x_read" && l.xIdentity == "" && (code == "x_rate_limited" || code == "capacity_unavailable") {
 		p.refresh(time.Now())
 		if l.xStamp == "" || l.account.spec.Path != l.config.XSession || worker.XSessionStamp(l.account.spec.Path) != l.xStamp {
-			return // An unverified user cannot transfer quota to replacement credentials.
+			return
 		}
 	}
 	if l.kind == "x_read" && l.xIdentity != "" && (code == "x_rate_limited" || code == "capacity_unavailable") {
@@ -632,9 +591,7 @@ func (p *servicePool) finishAccount(l *accountLease, code string) {
 		}
 	}
 	if l.kind == "x_read" && code == "auth_required" {
-		// Login can replace credentials while an admitted job finishes. Drain
-		// its slot, then refresh before deciding whether its refusal still
-		// describes this account's current path and exact valid contents.
+
 		p.refresh(time.Now())
 		if l.xStamp == "" || l.account.spec.Path != l.config.XSession || worker.XSessionStamp(l.account.spec.Path) != l.xStamp {
 			return
@@ -646,23 +603,16 @@ func (p *servicePool) finishAccount(l *accountLease, code string) {
 			return
 		}
 	}
-	// Authenticated quota follows the admitted user across replacement.
-	// Without verified identity, quota applies only to the admitted credentials.
+
 	p.settle(l.account, code, false, l.quotaUntil)
 }
 
-// xValidated applies the outcome of an X client build that asked X to
-// validate the session at path: "" when the client was installed, otherwise
-// the failure code. A failure moves the account exactly as a failed job
-// would, so a session the node already knows is refused or unreachable is not
-// advertised until a funded job finds out again.
 func (p *servicePool) xValidated(path, stamp, code string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	defer p.notifyAvailability()
 	p.refresh(time.Now())
-	// A login may replace this path while the observer waits for p.mu. Apply
-	// the old result only to the exact content that produced it.
+
 	if stamp == "" || worker.XSessionStamp(path) != stamp {
 		return
 	}
@@ -677,9 +627,6 @@ func (p *servicePool) xValidated(path, stamp, code string) {
 	}
 }
 
-// xSessionPaths is every X session path the pool still holds, including
-// accounts that are removed but still draining, so a client is only evicted
-// once no job can be using it.
 func (p *servicePool) xSessionPaths() map[string]bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -693,37 +640,19 @@ func (p *servicePool) xSessionPaths() map[string]bool {
 	return keep
 }
 
-// settle moves an account's state for one outcome: a finished job's result
-// code or, with validation set, an X client build's. Caller holds p.mu.
 func (p *servicePool) settle(a *pooledAccount, code string, validation bool, knownReset ...time.Time) {
 	s := a.entry
 	if validation && code == "" {
-		// A validated session is ready for work. It repairs nothing a job
-		// reported: an authentication failure waits for a changed session file
-		// and a rest runs its time. The keeper repeats this on every check, so
-		// only a change is written.
 		if s.state == "configured" && s.restUntil.IsZero() {
 			s.state = "ready"
 			p.saveHealth()
 		}
 		return
 	}
-	if code == codexLocalAuthExpired {
-		// Local evidence only, so renewal may repair it. It never overrides a
-		// provider denial already recorded for this credential.
-		if s.state != "auth_required" {
-			s.state, s.lastError, s.localAuthInvalid = "auth_required", "auth_required", a.spec.Service == "codex"
-		}
-		p.saveHealth()
-		return
-	}
-	// An older concurrent result cannot repair an authoritative auth failure.
 	if s.state == "auth_required" && code != "auth_required" {
 		p.saveHealth()
 		return
 	}
-	// An older transient result cannot shorten an authoritative quota reset or
-	// replace its exhausted state, including when another attempt finishes later.
 	if (code == "prover_error" || code == "x_request_failed" || code == "reddit_request_failed") && s.state == "exhausted" && time.Now().Before(s.restUntil) {
 		p.saveHealth()
 		return
@@ -735,9 +664,6 @@ func (p *servicePool) settle(a *pooledAccount, code string, validation bool, kno
 			s.state = "ready"
 		}
 	case "relay_misuse":
-		// The verifier misbehaved, not this account. Keep the account ready
-		// for MPC-TLS work; the node-wide halt (worker.HaltRelay) is what
-		// stops relay, and the code stays in lastError so status shows why.
 		if s.state != "auth_required" && s.restUntil.IsZero() {
 			s.state = "ready"
 		}
@@ -765,8 +691,6 @@ func (p *servicePool) settle(a *pooledAccount, code string, validation bool, kno
 	p.saveHealth()
 }
 
-// Bind each result to the exact login selected before acceptance. A late
-// completion from a removed or replaced session cannot update the new one.
 func (p *servicePool) redditObserver(a *pooledAccount, login worker.VerifiedRedditIdentity) func(string, int, bool) {
 	return func(operation string, status int, served bool) {
 		p.mu.Lock()
@@ -842,15 +766,11 @@ func (p *servicePool) accountStatus() []accountStatus {
 		if p.accountsError {
 			state, capacity, lastError = "unreachable", 0, "prover_error"
 		}
-		if p.renewalHolds(a) {
-			state, capacity, lastError = "unreachable", 0, ""
-		}
 		if a.removed {
 			state = "draining"
 			capacity = 0
 		}
-		// Report temporary identity holds without persisting them as
-		// credential failures or modifying any in-flight lease.
+
 		restUntil := a.entry.restUntil
 		if a.spec.Service == "x_read" && (state == "ready" || state == "configured") {
 			if next := p.xFirstReadAt(a, now, p.xReadyAt(a, now)); next.After(now) {
@@ -864,7 +784,7 @@ func (p *servicePool) accountStatus() []accountStatus {
 		out = append(out, accountStatus{ID: a.spec.ID, Service: a.spec.Service, State: state, Capacity: capacity, InFlight: a.entry.inFlight, LastError: lastError, RestUntil: restUntil, Username: username})
 		if a.spec.Service == "x_read" && !a.removed {
 			reads := worker.DefaultXClients().ObservedReads(a.spec.Path, a.identity)
-			// A search-only hold can coexist with available profiles and posts.
+
 			if next := p.xReadyAt(a, now, "search"); a.identity.ID != "" && next.After(now) && next.After(restUntil) {
 				reads.SearchRestUntil = next.UTC().Unix()
 			}
@@ -900,8 +820,7 @@ func (p *servicePool) cooldown(lease *accountLease) func(time.Duration) {
 		if wait < 15*time.Minute {
 			wait = 15 * time.Minute
 		}
-		// Outside the bounded scheduling window, require operator attention rather
-		// than resuming earlier than an authoritative provider reset.
+
 		if wait > 30*24*time.Hour {
 			if a.spec.Service == "x_read" && identity != "" {
 				p.recordXCooldown(identity, time.Time{}, true)
@@ -938,7 +857,7 @@ func (p *servicePool) blockAccounts() {
 	p.accountsError = true
 	for kind, s := range p.entries {
 		if kind == "web" {
-			continue // No account file governs web.
+			continue
 		}
 		inFlight := 0
 		for _, a := range p.accounts {
@@ -947,7 +866,7 @@ func (p *servicePool) blockAccounts() {
 			}
 		}
 		s.inFlight, s.capacity = inFlight, inFlight
-		// A legacy account shares this entry; the forced state is not local expiry.
+
 		s.localAuthInvalid = false
 		if s.enabled {
 			s.state, s.lastError = "unreachable", "prover_error"

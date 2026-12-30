@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-# Launch the app from a self-signed-stable DMG on a disposable Mac runner. This
-# exercises hardened runtime and library validation for the signed bundle; it
-# starts no node work, pairing or provider login. CI copies carry no quarantine,
-# so Gatekeeper approval is a separate, manual check.
-#
-# Before launching, the shipped bytes are checked against the signer's
-# neighbouring <name>.evidence.json (which the release assembler checks against
-# desktop/signing/identities.json): the DMG digest, the DMG signature, and the
-# app and sidecars inside the DMG, each with its pinned designated requirement.
-# The signer verified the app before packaging; this proves what was packaged.
-#
-# usage: smoke-macos-dmg.sh <absolute signed .dmg> <new absolute work directory>
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -83,7 +71,6 @@ if ! pgrep -x scarlett-node-desktop > /dev/null; then
 fi
 echo 'Signed app is running after 20 seconds'
 
-# Ask the app to quit normally, without letting an Apple Event prompt hang CI.
 osascript -e 'quit app "Scarlett Node"' > /dev/null 2>&1 &
 quitter=$!
 for _ in $(seq 1 30); do

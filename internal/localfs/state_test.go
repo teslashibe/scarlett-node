@@ -62,7 +62,7 @@ func TestCreateDirClaimsOnlyNewPrivateDirectories(t *testing.T) {
 	if err := EnsureDir(parent); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(parent, "codex-1")
+	path := filepath.Join(parent, "profile-1")
 	if err := CreateDir(path); err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestCreateDirClaimsOnlyNewPrivateDirectories(t *testing.T) {
 	if err := CreateDir(path); !errors.Is(err, fs.ErrExist) {
 		t.Fatal("existing directory was claimed again", err)
 	}
-	file := filepath.Join(parent, "codex-2")
+	file := filepath.Join(parent, "profile-2")
 	if err := os.WriteFile(file, []byte("retained synthetic file"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -82,8 +82,8 @@ func TestCreateDirClaimsOnlyNewPrivateDirectories(t *testing.T) {
 	if raw, err := os.ReadFile(file); err != nil || string(raw) != "retained synthetic file" {
 		t.Fatal("existing file changed", err)
 	}
-	unclean := parent + string(filepath.Separator) + "x" + string(filepath.Separator) + ".." + string(filepath.Separator) + "codex-3"
-	for _, invalid := range []string{"relative", unclean, filepath.Join(parent, "missing", "codex-4")} {
+	unclean := parent + string(filepath.Separator) + "x" + string(filepath.Separator) + ".." + string(filepath.Separator) + "profile-3"
+	for _, invalid := range []string{"relative", unclean, filepath.Join(parent, "missing", "profile-4")} {
 		if err := CreateDir(invalid); err == nil || errors.Is(err, fs.ErrExist) {
 			t.Fatal("invalid or parentless directory was claimed or reported as taken", err)
 		}
