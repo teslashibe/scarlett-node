@@ -636,15 +636,14 @@ func TestRolling24hUnopenedSessionsRestBelowSixAndHaltAtSix(t *testing.T) {
 		dayCount := len(relayRest.unopenedDay)
 		relayRest.until = now.Add(-time.Second)
 		relayRest.Unlock()
-		if dayCount != 3 || RelayHalted() {
-			t.Fatalf("session during rest counted toward 24h window: count %d halted %v", dayCount, RelayHalted())
+		if dayCount != 4 || RelayHalted() {
+			t.Fatalf("session during rest did not count toward 24h window: count %d halted %v", dayCount, RelayHalted())
 		}
-		noteRelayUnopenedAt(now)
-		noteRelayUnopenedAt(now)
+		noteRelayUnopenedAt(now.Add(20 * time.Second))
 		if RelayHalted() {
 			t.Fatal("five unopened sessions within 24h halted relay early")
 		}
-		noteRelayUnopenedAt(now)
+		noteRelayUnopenedAt(now.Add(30 * time.Second))
 		if !RelayHalted() || RelayHaltReason() != relayUnopenedHaltText {
 			t.Fatalf("sixth unopened session within 24h: halted %v reason %q", RelayHalted(), RelayHaltReason())
 		}

@@ -858,6 +858,9 @@ impl Framer {
             return Err(FrameError::Invalid);
         }
         line.truncate(line.len() - 2);
+        if line.contains(&b'\r') {
+            return Err(FrameError::Invalid);
+        }
         Ok((used, Some(line)))
     }
 

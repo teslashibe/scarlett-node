@@ -72,9 +72,7 @@ fn ferret_config() -> FerretConfig {
 
 fn wipe_blocks(blocks: &mut [Block]) {
     for blk in blocks {
-        let mut raw = blk.to_bytes();
-        raw.zeroize();
-        *blk = Block::from(raw);
+        blk.as_mut().zeroize();
     }
 }
 
@@ -166,18 +164,14 @@ impl FerretReceiverChannel {
         drop(base.queue_send_ot(&seeds[..]).map_err(|e| anyhow::anyhow!("base OT: {e}"))?);
         let co_payload = base.send(decode(payload)?).map_err(|e| anyhow::anyhow!("base OT: {e}"))?;
         let mut frames = vec![(self.wires.co_payload, encode(&co_payload)?)];
-        let cfg = ferret_config();
         let mut kos_recv = kos::Receiver::new(kos::ReceiverConfig::default()).setup(*seeds);
         for pair in seeds.iter_mut() {
             wipe_blocks(pair);
         }
-        let temp_ferret = ferret::Receiver::new(Block::ZERO, cfg, kos::Receiver::new(kos::ReceiverConfig::default()).setup([[Block::ZERO; 2]; kos::CSP]));
-        temp_ferret.alloc_bootstrap().map_err(|e| anyhow::anyhow!("Ferret bootstrap calculation: {e}"))?;
         let bootstrap_needed = mpz_ot_core::ferret::REGULAR_PARAMS[0].t
             * ((mpz_ot_core::ferret::REGULAR_PARAMS[0].n / mpz_ot_core::ferret::REGULAR_PARAMS[0].t).ilog2() as usize)
             + mpz_ot_core::ferret::REGULAR_PARAMS[0].k
             + 128;
-        drop(temp_ferret);
         kos_recv.alloc(bootstrap_needed).map_err(|e| anyhow::anyhow!("KOS bootstrap alloc: {e}"))?;
         while kos_recv.wants_extend() {
             let ext = kos_recv.extend().map_err(|e| anyhow::anyhow!("KOS bootstrap extend: {e}"))?;

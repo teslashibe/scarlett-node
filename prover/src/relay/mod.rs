@@ -15,4 +15,4 @@ pub const VERSION: u8 = 1;
 pub const TRANSPORT: u8 = 2;
 pub const MAX_REQUEST: usize = (1 << 14) - 1;
 pub const MAX_RECORD: usize = MAX_REQUEST + 1;
-pub const MAX_HIDDEN_BITS: usize = 8 * MAX_REQUEST;
+pub const MAX_HIDDEN_BITS: usize = 32_768;

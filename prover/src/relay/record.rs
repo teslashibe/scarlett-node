@@ -149,6 +149,9 @@ impl Keys {
     }
 
     pub fn seal(&mut self, kind: u8, content: &[u8]) -> Result<Vec<u8>> {
+        if content.len().saturating_add(17) > MAX_CIPHERTEXT {
+            bail!("TLS plaintext exceeds maximum record size");
+        }
         let mut inner = content.to_vec();
         inner.push(kind);
         let header = aad(inner.len());

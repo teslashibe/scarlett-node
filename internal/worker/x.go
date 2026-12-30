@@ -119,19 +119,14 @@ var relayRest struct {
 }
 
 func noteRelayUnopened() {
-	noteRelayUnopenedAt(time.Now().Round(0))
+	noteRelayUnopenedAt(time.Now())
 }
 
 func noteRelayUnopenedAt(now time.Time) {
-	now = now.Round(0)
 	if RelayHalted() {
 		return
 	}
 	relayRest.Lock()
-	if relayRestingLocked(now) {
-		relayRest.Unlock()
-		return
-	}
 	day := relayRest.unopenedDay[:0]
 	for _, at := range relayRest.unopenedDay {
 		if age := now.Sub(at); age >= 0 && age < relayUnopenedHaltSpan {
@@ -143,6 +138,10 @@ func noteRelayUnopenedAt(now time.Time) {
 		relayRest.unopened, relayRest.unopenedDay, relayRest.until, relayRest.length = nil, nil, time.Time{}, 0
 		relayRest.Unlock()
 		HaltRelay(relayUnopenedHaltText)
+		return
+	}
+	if relayRestingLocked(now) {
+		relayRest.Unlock()
 		return
 	}
 	recent := relayRest.unopened[:0]

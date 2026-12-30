@@ -497,7 +497,9 @@ fn validate_receipt(kind: &Kind, status: &Status, in_flight: usize) -> Result<()
             {
                 bail!("invalid web receipt completion");
             }
-            if *complete != attestation.is_some() || attestation.as_ref().is_some_and(|a| !valid_attestation(a)) {
+            if (!hops.is_empty()) != attestation.is_some()
+                || attestation.as_ref().is_some_and(|a| !valid_attestation(a))
+            {
                 bail!("invalid web receipt attestation");
             }
             Ok(())
@@ -1467,7 +1469,7 @@ fn admit(shared: &Shared, token: &str, reused: bool) -> Result<Admission> {
     }
     if Instant::now() >= entry.expires {
         s.by_token.remove(token);
-        if !matches!(entry.kind, Kind::Web(_)) {
+        if entry.in_flight == 0 && !matches!(entry.kind, Kind::Web(_)) && !matches!(entry.status, Status::XRead { complete: true, .. }) {
             entry.status = Status::Expired;
         }
         s.commit(&key)?;
@@ -1591,12 +1593,19 @@ async fn handle(shared: Shared, socket: crate::control::Socket, waiting: Waiting
         let limit = config.session_limit.min(expires.saturating_duration_since(Instant::now()));
         match job {
             Job::X(specs, ProofMode::Relay, fulfilled) => {
-                let proof = relay_read(&mut conn, config.relay_tls.clone(), &specs, &fulfilled)
-                    .await
-                    .inspect_err(|e| println!("verifier: job {job_id} relay session failed: {}", loggable(e)));
-                let outcome = match tokio::time::timeout(limit, async { proof }).await {
-                    Ok(Ok((exchange, sent_bytes, received_bytes))) => Ok((specs.outcome(&exchange), exchange, sent_bytes, received_bytes)),
-                    Ok(Err(_)) => Err("proof_rejected".into()),
+                let outcome = match tokio::time::timeout(
+                    limit,
+                    relay_read(&mut conn, config.relay_tls.clone(), &specs, &fulfilled),
+                )
+                .await
+                {
+                    Ok(Ok((exchange, sent_bytes, received_bytes))) => {
+                        Ok((specs.outcome(&exchange), exchange, sent_bytes, received_bytes))
+                    }
+                    Ok(Err(e)) => {
+                        println!("verifier: job {job_id} relay session failed: {}", loggable(&e));
+                        Err("proof_rejected".into())
+                    }
                     Err(_) => Err("session_timeout".into()),
                 };
                 let mut guard = sessions.lock().unwrap();
@@ -1607,8 +1616,10 @@ async fn handle(shared: Shared, socket: crate::control::Socket, waiting: Waiting
                 if let Some(entry) = s.by_job.get_mut(&key) {
                     entry.in_flight = entry.in_flight.saturating_sub(1);
                     if Instant::now() >= entry.expires {
-                        entry.status = Status::Expired;
                         s.by_token.retain(|_, k| *k != key);
+                        if entry.in_flight == 0 && matches!(entry.status, Status::XRead { complete: false, .. }) {
+                            entry.status = Status::Expired;
+                        }
                         s.commit(&key)?;
                         return Ok(());
                     }
@@ -1825,32 +1836,32 @@ async fn web_hop(
                     hops.push(record);
                     *pending = next_url;
                     entry.in_flight = 0;
+                    let (jid, att) = key.split_once('\n').context("invalid receipt key")?;
+                    let inputs: Vec<WebHopInput<'_>> = hops
+                        .iter()
+                        .map(|h| WebHopInput {
+                            body_bytes: h.body_bytes,
+                            body_sha256: &h.body_sha256,
+                            cert_chain_sha256: &h.cert_chain_sha256,
+                            index: h.index,
+                            leaf_cert_sha256: &h.leaf_cert_sha256,
+                            response_sha256: &h.response_sha256,
+                            server_name: &h.server_name,
+                            status_code: h.status_code,
+                            url: &h.url,
+                        })
+                        .collect();
+                    *attestation = Some(config.signer.sign_web_read(
+                        jid,
+                        att,
+                        &fence,
+                        expires_ms,
+                        &req_sha,
+                        &inputs,
+                        now_ms(),
+                    )?);
                     if is_final {
                         *complete = true;
-                        let (jid, att) = key.split_once('\n').context("invalid receipt key")?;
-                        let inputs: Vec<WebHopInput<'_>> = hops
-                            .iter()
-                            .map(|h| WebHopInput {
-                                body_bytes: h.body_bytes,
-                                body_sha256: &h.body_sha256,
-                                cert_chain_sha256: &h.cert_chain_sha256,
-                                index: h.index,
-                                leaf_cert_sha256: &h.leaf_cert_sha256,
-                                response_sha256: &h.response_sha256,
-                                server_name: &h.server_name,
-                                status_code: h.status_code,
-                                url: &h.url,
-                            })
-                            .collect();
-                        *attestation = Some(config.signer.sign_web_read(
-                            jid,
-                            att,
-                            &fence,
-                            expires_ms,
-                            &req_sha,
-                            &inputs,
-                            now_ms(),
-                        )?);
                         s.by_token.retain(|_, k| k != key);
                     }
                     s.commit(key)?;
@@ -2941,7 +2952,7 @@ use subtle::ConstantTimeEq;
         let next = "https://www.example.com/next?q=%7e";
         assert_eq!((first.status_code, first.is_final, first.next_url.as_deref()), (301, false, Some(next)));
         let view = view(&s).await;
-        assert!(view.get("attestation").is_none());
+        assert!(view.get("attestation").is_some());
         assert_eq!((view["complete"].as_bool(), view["next_url"].as_str(), view["remaining_sessions"].as_u64()), (Some(false), Some(next), Some(5)));
         assert_eq!(read_body(&s, "1", None).await.0, StatusCode::NOT_FOUND);
         assert_eq!(tokens(&s), 1);
@@ -3126,14 +3137,14 @@ use subtle::ConstantTimeEq;
             rejections: vec![],
             rejection: None,
             body_released_at_ms: None,
-            attestation: None,
+            attestation: Some(sample_attestation()),
         };
         assert!(validate_receipt(&kind, &pending, 0).is_ok());
-        let mut pending_with_att = pending.clone();
-        if let Status::WebRead { attestation, .. } = &mut pending_with_att {
-            *attestation = Some(sample_attestation());
+        let mut pending_no_att = pending.clone();
+        if let Status::WebRead { attestation, .. } = &mut pending_no_att {
+            *attestation = None;
         }
-        assert!(validate_receipt(&kind, &pending_with_att, 0).is_err());
+        assert!(validate_receipt(&kind, &pending_no_att, 0).is_err());
     }
 
     #[tokio::test]

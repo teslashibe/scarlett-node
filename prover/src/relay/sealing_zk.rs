@@ -1109,13 +1109,21 @@ pub struct TranscriptTracker {
     client_finished: Option<[u8; 58]>,
 }
 
+const MAX_TRACKER_HANDSHAKE: usize = 64 << 10;
+
 impl TranscriptTracker {
     pub fn on_client_plaintext(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.client_buf.len().saturating_add(bytes.len()) > MAX_TRACKER_HANDSHAKE {
+            bail!("client handshake buffer exceeded limit");
+        }
         self.client_buf.extend_from_slice(bytes);
         while self.client_buf.len() >= 4 {
             let msg_len = ((self.client_buf[1] as usize) << 16)
                 | ((self.client_buf[2] as usize) << 8)
                 | (self.client_buf[3] as usize);
+            if msg_len > MAX_TRACKER_HANDSHAKE {
+                bail!("client handshake message exceeded limit");
+            }
             if self.client_buf.len() < 4 + msg_len {
                 break;
             }
@@ -1131,6 +1139,9 @@ impl TranscriptTracker {
     pub fn on_server_plaintext(&mut self, bytes: &[u8]) -> Result<()> {
         if self.sh_hash.is_some() {
             return Ok(());
+        }
+        if self.server_buf.len().saturating_add(bytes.len()) > MAX_TRACKER_HANDSHAKE {
+            bail!("server handshake buffer exceeded limit");
         }
         self.server_buf.extend_from_slice(bytes);
         while self.server_buf.len() >= 4 {
