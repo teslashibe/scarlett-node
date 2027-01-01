@@ -80,6 +80,9 @@ use crate::{
     xprove::{MAX_RECV, MAX_SENT},
 };
 
+#[path = "verifier_reddit.rs"]
+mod verifier_reddit;
+
 const MAX_TTL: Duration = Duration::from_secs(600);
 
 /// A durable X job pins one to ten exchanges (a search of up to ten pages),
@@ -430,7 +433,10 @@ fn validate_receipt(kind: &Kind, status: &Status, in_flight: usize) -> Result<()
                     done.push((record.index, &record.exchange, cursors));
                 }
             }
-            let expected: Vec<_> = (0..specs.len()).filter(|i| !done.iter().any(|(k, _, _)| k == i)).collect();
+            let expected: Vec<_> = match specs {
+                ReadSpecs::X(..) => (0..specs.len()).filter(|i| !done.iter().any(|(k, _, _)| k == i)).collect(),
+                ReadSpecs::Reddit(reddit_specs, _) => verifier_reddit::expected_pending(reddit_specs, &done),
+            };
             if pending != &expected || *complete != expected.is_empty() {
                 bail!("invalid X receipt completion");
             }
@@ -4314,6 +4320,9 @@ async fn handle(shared: Shared, socket: crate::control::Socket, waiting: Waiting
                         println!("verifier: job {job_id} proved {} {} for exchange {} (HTTP {})", specs.provider(), record.exchange.operation, record.index, record.exchange.http_status);
                         if record.fulfilled {
                             pending.retain(|&i| i != record.index);
+                            if let ReadSpecs::Reddit(reddit_specs, _) = &specs {
+                                verifier_reddit::prune_exhausted(reddit_specs, pending, record.index, &record.cursors);
+                            }
                         }
                         exchanges.push(record);
                         if pending.is_empty() {
