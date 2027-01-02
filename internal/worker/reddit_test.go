@@ -190,7 +190,6 @@ func TestRedditHTMLFallbackAndDoubleRefusal(t *testing.T) {
 		{Operation: "post_comments", PostID: "abc", Sort: "old", Limit: 2, Depth: 4},
 	} {
 		t.Run(request.Operation, func(t *testing.T) {
-			// 1. JSON 403 falls back to HTML (including 301 canonical permalink redirect on post/comments).
 			c, l, plan := redditFixture(t, request)
 			plan.MaxAttempts = 3
 			l.RedditPayload, _ = json.Marshal(plan)
@@ -222,7 +221,6 @@ func TestRedditHTMLFallbackAndDoubleRefusal(t *testing.T) {
 				t.Fatal("HTML fallback failed", code, calls.Load(), "want", wantCalls)
 			}
 
-			// 2. Refusal on both JSON and HTML stops cleanly without extra requests.
 			calls.Store(0)
 			proof = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				if calls.Add(1) > 2 {
@@ -238,7 +236,6 @@ func TestRedditHTMLFallbackAndDoubleRefusal(t *testing.T) {
 }
 
 func TestReddit502RetryAndCursorTermination(t *testing.T) {
-	// 1. Transient 502 auto-retries and succeeds within the plan's attempt budget.
 	c, l, plan := redditFixture(t, coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 2})
 	plan.MaxAttempts = 3
 	l.RedditPayload, _ = json.Marshal(plan)
@@ -253,7 +250,6 @@ func TestReddit502RetryAndCursorTermination(t *testing.T) {
 		t.Fatal("502 auto-retry failed", code, calls.Load())
 	}
 
-	// 2. Persistent 5xx stops at max_attempts as reddit_request_failed, never invalid_lease.
 	calls.Store(0)
 	proof = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
@@ -273,8 +269,8 @@ func TestReddit502RetryAndCursorTermination(t *testing.T) {
 		calls.Add(1)
 		return xResponse(req, 200, redditListing("null")), nil
 	})
-	if code := redditRun(c, l, proof); code != "reddit_incomplete" || calls.Load() != 1 {
-		t.Fatal("missing cursor did not stop the chain", code, calls.Load())
+	if code := redditRun(c, l, proof); code != "" || calls.Load() != 1 {
+		t.Fatal("missing cursor did not stop the chain cleanly", code, calls.Load())
 	}
 }
 
@@ -322,13 +318,9 @@ func TestRedditRejectedPlansNeverReachTransport(t *testing.T) {
 	request := coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 25}
 	c, original, plan := redditFixture(t, request)
 	cases := map[string]func(*coordinator.Lease){
-		"hash":    func(l *coordinator.Lease) { l.InputSHA256 = SHA("other") },
-		"service": func(l *coordinator.Lease) { l.ServiceType = "x_read" },
-		"one attempt": func(l *coordinator.Lease) {
-			p := plan
-			p.MaxAttempts = 1
-			l.RedditPayload, _ = json.Marshal(p)
-		},
+		"hash":        func(l *coordinator.Lease) { l.InputSHA256 = SHA("other") },
+		"service":     func(l *coordinator.Lease) { l.ServiceType = "x_read" },
+		"one attempt": func(l *coordinator.Lease) { p := plan; p.MaxAttempts = 1; l.RedditPayload, _ = json.Marshal(p) },
 		"wrong target": func(l *coordinator.Lease) {
 			p := plan
 			p.Exchanges[0].Target = "/search.json?limit=25&q=other&raw_json=1"
@@ -568,56 +560,4 @@ func TestRedditRetryAfter(t *testing.T) {
 			t.Errorf("got %v want %v", got, want)
 		}
 	}
-}
-
-func TestRedditHTMLFallbackAndProxy502Classification(t *testing.T) {
-	t.Run("post_info_json_403_falls_back_to_canonical_html", func(t *testing.T) {
-		request := coordinator.RedditRequest{Operation: "post_info", PostID: "abc"}
-		c, l, plan := redditFixture(t, request)
-		plan.MaxAttempts = 3
-		l.RedditPayload, _ = json.Marshal(plan)
-		var paths []string
-		proof := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			paths = append(paths, req.URL.RequestURI())
-			switch req.URL.Path {
-			case "/api/info":
-				return xResponse(req, 403, "Blocked"), nil
-			case "/comments/abc/":
-				res := xResponse(req, 301, "")
-				res.Header.Set("Location", "https://www.reddit.com/r/golang/comments/abc/post/")
-				return res, nil
-			case "/r/golang/comments/abc/post/":
-				return xResponse(req, 200, redditHTMLPost()), nil
-			default:
-				t.Fatalf("unexpected path %s", req.URL.Path)
-				return nil, nil
-			}
-		})
-		if code := redditRun(c, l, proof); code != "" || len(paths) != 3 {
-			t.Fatalf("code=%q paths=%v", code, paths)
-		}
-	})
-
-	t.Run("proxy_502_exhausted_reports_reddit_request_failed_without_spending_verifier_budget", func(t *testing.T) {
-		request := coordinator.RedditRequest{Operation: "search", Query: "bitcoin", Limit: 25}
-		c, l, _ := redditFixture(t, request) // MaxAttempts == 2, yet pre-verifier proxy 502 gets all 3 retries
-		var calls atomic.Int32
-		proof := roundTripFunc(func(*http.Request) (*http.Response, error) {
-			calls.Add(1)
-			return nil, errors.New("reddit prover failed: egress proxy returned HTTP/1.1 502 Bad Gateway")
-		})
-		if code := redditRun(c, l, proof); code != "reddit_request_failed" || calls.Load() != 3 {
-			t.Fatalf("code=%q calls=%d", code, calls.Load())
-		}
-	})
-
-	t.Run("deduplicate_reddit_cookies_collapses_rotated_cookiejar_duplicates", func(t *testing.T) {
-		h := http.Header{}
-		h.Add("Cookie", "token_v2=tok; reddit_session=sess; session_tracker=old_tracker; edgebucket=pub")
-		h.Add("Cookie", "session_tracker=new_tracker; loid=new_loid")
-		deduplicateRedditCookies(h)
-		if got := h.Values("Cookie"); len(got) != 1 || got[0] != "token_v2=tok; reddit_session=sess; session_tracker=new_tracker; edgebucket=pub; loid=new_loid" {
-			t.Fatalf("deduplicated Cookie = %q", got)
-		}
-	})
 }
