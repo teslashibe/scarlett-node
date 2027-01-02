@@ -1,0 +1,6 @@
+auto: false
+checks:
+  - name: go-test
+    run: go test -count=1 ./internal/coordinator/... ./internal/worker/...
+  - name: prover-test
+    run: cd prover && cargo test
