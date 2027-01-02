@@ -80,6 +80,9 @@ use crate::{
     xprove::{MAX_RECV, MAX_SENT},
 };
 
+#[path = "verifier_reddit.rs"]
+mod verifier_reddit;
+
 const MAX_TTL: Duration = Duration::from_secs(600);
 
 /// A durable X job pins one to ten exchanges (a search of up to ten pages),
@@ -430,7 +433,10 @@ fn validate_receipt(kind: &Kind, status: &Status, in_flight: usize) -> Result<()
                     done.push((record.index, &record.exchange, cursors));
                 }
             }
-            let expected: Vec<_> = (0..specs.len()).filter(|i| !done.iter().any(|(k, _, _)| k == i)).collect();
+            let expected = match specs {
+                ReadSpecs::X(..) => (0..specs.len()).filter(|i| !done.iter().any(|(k, _, _)| k == i)).collect(),
+                ReadSpecs::Reddit(reddit_specs, _) => verifier_reddit::expected_pending(reddit_specs.as_slice(), &done),
+            };
             if pending != &expected || *complete != expected.is_empty() {
                 bail!("invalid X receipt completion");
             }
@@ -1034,6 +1040,52 @@ mod durable_tests {
             assert_eq!(exchanges[0].cursors, vec!["t3_next"]);
         } else {
             panic!("lost partial Reddit receipt");
+        }
+    }
+    #[tokio::test]
+    async fn marks_remaining_cursor_pages_exhausted_when_page_has_no_cursor() {
+        let dir = Temp::new();
+        let s = shared(&dir.0);
+        let target = "/r/femfraglab/new.json?limit=25&raw_json=1";
+        let payload = json!({"type":"reddit.read","exchanges":[
+            {"operation":"subreddit_listing","host":"www.reddit.com","target":target},
+            {"operation":"subreddit_listing","host":"www.reddit.com","target":target,"cursor_from":0},
+            {"operation":"subreddit_listing","host":"www.reddit.com","target":target,"cursor_from":1}
+        ],"max_attempts":6,"proof_mode":"relay","proof_policy":"reddit-relay-v1"});
+        let mut r = request(now_ms() + 30_000);
+        r.payload = payload;
+        assert_eq!(create(State(s.clone()), headers(), Json(r)).await.0, StatusCode::CREATED);
+        let sent = format!("GET {target} HTTP/1.1\r\nHost: www.reddit.com\r\nConnection: close\r\n\r\n");
+        let body = json!({"kind":"Listing","data":{"after":null,"children":[]}}).to_string();
+        let received = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let exchange = redditpolicy::check("www.reddit.com", sent.as_bytes(), &[], received.as_bytes(), &[]).unwrap();
+        let (fulfilled, cursors) = redditpolicy::outcome(&exchange);
+        assert!(fulfilled && cursors.is_empty());
+        {
+            let mut sessions = s.1.lock().unwrap();
+            let key = job_key("synthetic", "1");
+            let e = sessions.by_job.get_mut(&key).unwrap();
+            let Kind::X(ReadSpecs::Reddit(reddit_specs, _), _) = &e.kind else {
+                panic!("expected reddit job");
+            };
+            if let Status::XRead { complete, remaining_attempts, pending, exchanges, .. } = &mut e.status {
+                *remaining_attempts -= 1;
+                verifier_reddit::clear_fulfilled(reddit_specs.as_slice(), pending, 0, &cursors);
+                exchanges.push(XRecord { index: 0, fulfilled, exchange, cursors, sent_bytes: 100, received_bytes: 100, duration_ms: 1 });
+                if pending.is_empty() {
+                    *complete = true;
+                }
+            }
+            sessions.commit(&key).unwrap();
+        }
+        drop(s);
+        let s = shared(&dir.0);
+        let sessions = s.1.lock().unwrap();
+        let entry = &sessions.by_job[&job_key("synthetic", "1")];
+        if let Status::XRead { complete, remaining_attempts, pending, rejections, .. } = &entry.status {
+            assert!(*complete && *remaining_attempts == 5 && pending.is_empty() && rejections.is_empty());
+        } else {
+            panic!("lost exhausted Reddit receipt");
         }
     }
     #[tokio::test]
@@ -4313,7 +4365,10 @@ async fn handle(shared: Shared, socket: crate::control::Socket, waiting: Waiting
                     Ok(record) => {
                         println!("verifier: job {job_id} proved {} {} for exchange {} (HTTP {})", specs.provider(), record.exchange.operation, record.index, record.exchange.http_status);
                         if record.fulfilled {
-                            pending.retain(|&i| i != record.index);
+                            match &specs {
+                                ReadSpecs::X(..) => pending.retain(|&i| i != record.index),
+                                ReadSpecs::Reddit(reddit_specs, _) => verifier_reddit::clear_fulfilled(reddit_specs.as_slice(), pending, record.index, &record.cursors),
+                            }
                         }
                         exchanges.push(record);
                         if pending.is_empty() {
